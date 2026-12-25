@@ -232,6 +232,14 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         private set
     var aiStereoFeatureEnabled by mutableStateOf(vault.readGlobalCinemaPrefs()?.aiStereoFeatureEnabled ?: false)
         private set
+    var separateCinemaWindow by mutableStateOf(vault.readGlobalCinemaPrefs()?.separateCinemaWindow ?: true)
+        private set
+    /**
+     * Latched per playback session so toggling `独立影院窗口` in Settings while a video is already
+     * playing in `PureVideoCinema` never spawns a second concurrent inline `Cinema()` inside Browse.
+     */
+    var activePlaybackUsesSeparateWindow by mutableStateOf(separateCinemaWindow)
+        private set
 
     /**
      * Cross-screen Bilibili interaction cache (`"$sourceId:$bvid"` -> [EntryInteractionState])
@@ -274,6 +282,16 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         aiStereoFeatureEnabled = enabled
         val existing = vault.readGlobalCinemaPrefs() ?: GlobalCinemaPrefs()
         vault.writeGlobalCinemaPrefs(existing.copy(aiStereoFeatureEnabled = enabled))
+    }
+
+    fun updateSeparateCinemaWindow(enabled: Boolean) {
+        if (separateCinemaWindow == enabled) return
+        separateCinemaWindow = enabled
+        if (target == null) {
+            activePlaybackUsesSeparateWindow = enabled
+        }
+        val existing = vault.readGlobalCinemaPrefs() ?: GlobalCinemaPrefs()
+        vault.writeGlobalCinemaPrefs(existing.copy(separateCinemaWindow = enabled))
     }
 
     fun selectFileViewMode(mode: FileViewMode) {
@@ -1111,6 +1129,21 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         }
         val sh = shelf
         val src = sh.source
+        // Clicking the exact video already playing in the independent Cinema window never resets
+        // progress or re-resolves streams; simply collapse Browse back to pure single-screen Cinema.
+        if (
+            activePlaybackUsesSeparateWindow &&
+                isSameEntryAsActiveTarget(
+                    current = target,
+                    source = src,
+                    entry = e,
+                    explicitStartMs = at,
+                    preferredTitleId = preferred,
+                )
+        ) {
+            CinemaWindowHub.onSameTargetSelectedInDualWindow()
+            return
+        }
         val prefQn = vault.get("bili_pref_qn").toIntOrNull() ?: 0
         val prefAudio = vault.get("bili_pref_audio").toIntOrNull() ?: 0
         val effectiveQueue =
@@ -1168,6 +1201,15 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
 
     private fun ready(t: PlaybackTarget, at: Long? = null, carrySpeed: Float? = null) {
         cancel()
+        if (activePlaybackUsesSeparateWindow && at == null && isSamePlaybackTarget(target, t)) {
+            if (t.prewarmToken.isNotBlank() && t.prewarmToken != target?.prewarmToken) {
+                PrewarmedMvcRegistry.release(t.prewarmToken)
+            }
+            CinemaWindowHub.onSameTargetSelectedInDualWindow()
+            return
+        }
+        val useSeparate = if (target == null) separateCinemaWindow else activePlaybackUsesSeparateWindow
+        activePlaybackUsesSeparateWindow = useSeparate
         start = at
         pendingPlaySpeed = carrySpeed
         if (t.titles.size > 1) {
@@ -1186,7 +1228,7 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
             playerGlowMarginDp = 0f
             playerControlsVisible = true
             lastDriftRecoverySig = ""
-            target =
+            val resolvedTarget =
                 if (keepToken == t.prewarmToken) t
                 else
                     PlaybackTarget(
@@ -1215,6 +1257,10 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
                         isLive = t.isLive,
                         liveRoomId = t.liveRoomId,
                     )
+            target = resolvedTarget
+            if (useSeparate) {
+                CinemaWindowHub.onNewTargetReadyForDualWindow(resolvedTarget)
+            }
         }
     }
 
@@ -1238,7 +1284,7 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         playerGlowMarginDp = 0f
         playerControlsVisible = true
         lastDriftRecoverySig = ""
-        target =
+        val selectedTarget =
             PlaybackTarget(
                 t.source,
                 t.item,
@@ -1253,5 +1299,18 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
                 seriesSeasons = t.seriesSeasons,
                 selectedSeasonId = t.selectedSeasonId,
             )
+        if (activePlaybackUsesSeparateWindow && preservedStart == null && isSamePlaybackTarget(target, selectedTarget)) {
+            if (handoffToken.isNotBlank() && handoffToken != target?.prewarmToken) {
+                PrewarmedMvcRegistry.release(handoffToken)
+            }
+            CinemaWindowHub.onSameTargetSelectedInDualWindow()
+            return
+        }
+        val useSeparate = if (target == null) separateCinemaWindow else activePlaybackUsesSeparateWindow
+        activePlaybackUsesSeparateWindow = useSeparate
+        target = selectedTarget
+        if (useSeparate) {
+            CinemaWindowHub.onNewTargetReadyForDualWindow(selectedTarget)
+        }
     }
 }

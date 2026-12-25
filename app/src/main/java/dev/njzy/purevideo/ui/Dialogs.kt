@@ -54,9 +54,10 @@ fun Field(
     val shape = RoundedCornerShape(14.dp)
     val group = remember { SpatialHoverEffectGroup.obtain() }
     val focusToken = remember { Any() }
+    val shortcutScopeId = LocalWindowShortcutScope.current
     val focusRequester = remember { FocusRequester() }
-    DisposableEffect(focusToken) {
-        onDispose { KeyboardShortcutRegistry.setTextInputFocused(focusToken, false) }
+    DisposableEffect(focusToken, shortcutScopeId) {
+        onDispose { KeyboardShortcutRegistry.setTextInputFocused(focusToken, false, scopeId = shortcutScopeId) }
     }
     LaunchedEffect(autoFocus) {
         if (autoFocus) {
@@ -98,6 +99,7 @@ fun Field(
                         KeyboardShortcutRegistry.setTextInputFocused(
                             focusToken,
                             focusState.isFocused,
+                            scopeId = shortcutScopeId,
                         )
                     },
             singleLine = true,
@@ -699,6 +701,13 @@ fun Dialogs(l: Library, local: () -> Unit) {
                                 Modifier.fillMaxWidth(),
                                 verticalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
+                                SettingToggleRow(
+                                    title = "独立影院窗口",
+                                    subtitle = "开播进入独立影院窗，播放中可随时唤出片库切流不中断",
+                                    checked = l.separateCinemaWindow,
+                                ) { enabled ->
+                                    l.updateSeparateCinemaWindow(enabled)
+                                }
                                 SettingToggleRow(
                                     title = "摘下头显自动暂停",
                                     subtitle = "仅在取下头显或息屏时自动暂停，透视打开其他应用不中断",

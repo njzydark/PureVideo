@@ -1,5 +1,6 @@
 package dev.njzy.purevideo.ui
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.os.SystemClock
@@ -37,7 +38,9 @@ import com.pico.spatial.ui.platform.LocalStageUpperLimbRenderModelManager
 import com.pico.spatial.ui.platform.ability.UpperLimbRenderMode
 import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
 import com.pico.spatial.ui.platform.containers.OpenStageResult
+import com.pico.spatial.ui.platform.containers.SpatialNavigator
 import com.pico.spatial.ui.platform.containers.StageStyle
+import com.pico.spatial.ui.platform.containers.closeStage as closeSpatialStage
 import dev.njzy.purevideo.core.model.CinemaEnvMode
 import dev.njzy.purevideo.core.model.Prefs
 import dev.njzy.purevideo.core.model.resolveCinemaEnvMode
@@ -1794,8 +1797,42 @@ fun CinemaEnvironmentStage() {
 }
 
 /**
- * App-scoped orchestrator mounted in HomePage (outliving individual Cinema sessions so exiting
- * back to Browse can smoothly lift the curtain and guarantee full return to SpaceState.SHARED_SPACE).
+ * Process-wide Stage teardown helper that safely closes PureVideo's single Stage (with or without
+ * a live `SpatialNavigator`) and verifies PICO Spatial Runtime actually returns to `SpaceState.SHARED_SPACE`.
+ */
+suspend fun closeCinemaStageAndVerifySharedSpace(
+    context: Context,
+    navigator: SpatialNavigator? = null,
+) =
+    withContext(NonCancellable) {
+        suspend fun invokeClose() {
+            if (navigator != null) {
+                runCatching { navigator.closeStage() }
+            } else {
+                runCatching { closeSpatialStage() }
+            }
+        }
+        invokeClose()
+        for (attempt in 0 until 8) {
+            delay(40L)
+            val state = runCatching { context.getSelfSpaceState() }.getOrNull()
+            if (state == SpaceState.SHARED_SPACE) {
+                CinemaEnvironmentState.activeStageKind = ActiveStageKind.NONE
+                Log.i("PureVideoEnv", "closeAllCinemaStages verified SpaceState.SHARED_SPACE (attempt=${attempt + 1})")
+                return@withContext
+            }
+            if (attempt == 2 || attempt == 5) {
+                invokeClose()
+            }
+        }
+        CinemaEnvironmentState.activeStageKind = ActiveStageKind.NONE
+        val finalState = runCatching { context.getSelfSpaceState() }.getOrNull()
+        Log.i("PureVideoEnv", "closeAllCinemaStages finished -> spaceState=$finalState")
+    }
+
+/**
+ * App-scoped orchestrator mounted in CinemaWindowRoot (dual-window mode) or HomePage (single-window
+ * fallback), guaranteeing a single Stage lifecycle that always returns cleanly to `SpaceState.SHARED_SPACE`.
  */
 @Composable
 fun CinemaEnvironmentStageController() {
@@ -1805,26 +1842,7 @@ fun CinemaEnvironmentStageController() {
     val destroyScope = rememberCoroutineScope()
 
     suspend fun closeAllCinemaStagesAndVerifySharedSpace() =
-        withContext(NonCancellable) {
-            runCatching { navigator.closeStage() }
-            // Verify PICO Spatial Runtime actually transitions back to SHARED_SPACE so the system
-            // immersion slider is NEVER left locked after exiting Pure Black / Dimmed mode.
-            for (attempt in 0 until 8) {
-                delay(40L)
-                val state = runCatching { context.getSelfSpaceState() }.getOrNull()
-                if (state == SpaceState.SHARED_SPACE) {
-                    CinemaEnvironmentState.activeStageKind = ActiveStageKind.NONE
-                    Log.i("PureVideoEnv", "closeAllCinemaStages verified SpaceState.SHARED_SPACE (attempt=${attempt + 1})")
-                    return@withContext
-                }
-                if (attempt == 2 || attempt == 5) {
-                    runCatching { navigator.closeStage() }
-                }
-            }
-            CinemaEnvironmentState.activeStageKind = ActiveStageKind.NONE
-            val finalState = runCatching { context.getSelfSpaceState() }.getOrNull()
-            Log.i("PureVideoEnv", "closeAllCinemaStages finished -> spaceState=$finalState")
-        }
+        closeCinemaStageAndVerifySharedSpace(context, navigator)
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->

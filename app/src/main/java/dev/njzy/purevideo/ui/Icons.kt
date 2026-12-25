@@ -855,4 +855,35 @@ object PVIcons {
             }
             .build()
     }
+
+    /** Spatial 2×2 rounded media library grid glyph for summoning/collapsing Browse during playback. */
+    val MediaLibrary: ImageVector by lazy {
+        ImageVector.Builder("MediaLibrary", 24.dp, 24.dp, 24f, 24f)
+            .apply {
+                fun addRoundedTile(x: Float, y: Float, s: Float, r: Float) {
+                    path(
+                        stroke = SolidColor(Color.White),
+                        strokeLineWidth = 1.8f,
+                        strokeLineCap = StrokeCap.Round,
+                        strokeLineJoin = StrokeJoin.Round,
+                    ) {
+                        moveTo(x + r, y)
+                        lineTo(x + s - r, y)
+                        quadTo(x + s, y, x + s, y + r)
+                        lineTo(x + s, y + s - r)
+                        quadTo(x + s, y + s, x + s - r, y + s)
+                        lineTo(x + r, y + s)
+                        quadTo(x, y + s, x, y + s - r)
+                        lineTo(x, y + r)
+                        quadTo(x, y, x + r, y)
+                        close()
+                    }
+                }
+                addRoundedTile(4.0f, 4.0f, 6.6f, 1.7f)
+                addRoundedTile(13.4f, 4.0f, 6.6f, 1.7f)
+                addRoundedTile(4.0f, 13.4f, 6.6f, 1.7f)
+                addRoundedTile(13.4f, 13.4f, 6.6f, 1.7f)
+            }
+            .build()
+    }
 }

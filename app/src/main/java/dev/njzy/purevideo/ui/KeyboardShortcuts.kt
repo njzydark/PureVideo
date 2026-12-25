@@ -471,9 +471,10 @@ enum class ShortcutDispatchOutcome {
 }
 
 /**
- * Pure JVM dispatcher managing LIFO foreground shortcut handlers, multi-field text-input focus
- * tracking, and paired ACTION_DOWN / ACTION_UP consumption so consumed shortcuts never double-fire
- * into Compose clickable / BackHandler on key-up.
+ * Pure JVM dispatcher managing per-window-scope (`windowScopeId`, e.g. `"browse"` / `"cinema"`)
+ * LIFO foreground shortcut handlers, multi-field text-input focus tracking, and paired
+ * ACTION_DOWN / ACTION_UP consumption so dual spatial windows NEVER steal shortcuts or IME focus
+ * from each other and consumed shortcuts never double-fire into Compose clickable / BackHandler.
  */
 class KeyboardShortcutDispatcher {
     private data class Registration(
@@ -482,67 +483,102 @@ class KeyboardShortcutDispatcher {
         val handler: (ShortcutKeyInput, Boolean) -> ShortcutDispatchOutcome,
     )
 
-    private val registrations = mutableListOf<Registration>()
-    private val focusedTextFieldTokens = mutableSetOf<Any>()
-    private val consumedDownKeys = mutableSetOf<Int>()
+    private class WindowBucket {
+        val registrations = mutableListOf<Registration>()
+        val focusedTextFieldTokens = mutableSetOf<Any>()
+        val consumedDownKeys = mutableSetOf<Int>()
+    }
+
+    private val buckets = mutableMapOf<String, WindowBucket>()
+
+    private fun bucket(windowScopeId: String): WindowBucket =
+        buckets.getOrPut(windowScopeId) { WindowBucket() }
 
     val activeScopeName: String?
-        get() = registrations.lastOrNull()?.scopeName
+        get() = activeScopeName(WINDOW_SCOPE_BROWSE)
+
+    fun activeScopeName(windowScopeId: String): String? =
+        buckets[windowScopeId]?.registrations?.lastOrNull()?.scopeName
 
     val isTextInputFocused: Boolean
-        get() = focusedTextFieldTokens.isNotEmpty()
+        get() = isTextInputFocused(WINDOW_SCOPE_BROWSE)
+
+    fun isTextInputFocused(windowScopeId: String): Boolean =
+        buckets[windowScopeId]?.focusedTextFieldTokens?.isNotEmpty() == true
 
     fun register(
         token: Any,
         scopeName: String,
+        windowScopeId: String = WINDOW_SCOPE_BROWSE,
         handler: (ShortcutKeyInput, Boolean) -> ShortcutDispatchOutcome,
     ) {
-        registrations.removeAll { it.token === token }
-        registrations.add(Registration(token, scopeName, handler))
-        consumedDownKeys.clear()
+        val b = bucket(windowScopeId)
+        b.registrations.removeAll { it.token === token }
+        b.registrations.add(Registration(token, scopeName, handler))
+        b.consumedDownKeys.clear()
     }
 
-    fun unregister(token: Any) {
-        if (registrations.removeAll { it.token === token }) {
-            consumedDownKeys.clear()
+    fun unregister(token: Any, windowScopeId: String? = null) {
+        if (windowScopeId != null) {
+            val b = buckets[windowScopeId] ?: return
+            if (b.registrations.removeAll { it.token === token }) {
+                b.consumedDownKeys.clear()
+            }
+            return
+        }
+        buckets.values.forEach { b ->
+            if (b.registrations.removeAll { it.token === token }) {
+                b.consumedDownKeys.clear()
+            }
         }
     }
 
-    fun setTextInputFocused(token: Any, focused: Boolean) {
+    fun setTextInputFocused(
+        token: Any,
+        focused: Boolean,
+        windowScopeId: String = WINDOW_SCOPE_BROWSE,
+    ) {
+        val b = bucket(windowScopeId)
         if (focused) {
-            focusedTextFieldTokens.add(token)
+            b.focusedTextFieldTokens.add(token)
         } else {
-            focusedTextFieldTokens.remove(token)
+            b.focusedTextFieldTokens.remove(token)
         }
     }
 
-    fun clearConsumedKeys() {
-        consumedDownKeys.clear()
+    fun clearConsumedKeys(windowScopeId: String? = null) {
+        if (windowScopeId != null) {
+            buckets[windowScopeId]?.consumedDownKeys?.clear()
+        } else {
+            buckets.values.forEach { it.consumedDownKeys.clear() }
+        }
     }
 
     fun dispatch(
         input: ShortcutKeyInput,
         hostTextEditorFocused: Boolean = false,
         hasWindowFocus: Boolean = true,
+        windowScopeId: String = WINDOW_SCOPE_BROWSE,
     ): Boolean {
+        val b = buckets[windowScopeId] ?: return false
         if (!hasWindowFocus) {
-            consumedDownKeys.clear()
+            b.consumedDownKeys.clear()
             return false
         }
         if (!input.isActionDown) {
-            return consumedDownKeys.remove(input.keyCode)
+            return b.consumedDownKeys.remove(input.keyCode)
         }
 
-        val active = registrations.lastOrNull() ?: return false
-        val textFocused = hostTextEditorFocused || focusedTextFieldTokens.isNotEmpty()
+        val active = b.registrations.lastOrNull() ?: return false
+        val textFocused = hostTextEditorFocused || b.focusedTextFieldTokens.isNotEmpty()
         return when (active.handler(input, textFocused)) {
             ShortcutDispatchOutcome.CONSUMED -> {
-                consumedDownKeys.add(input.keyCode)
+                b.consumedDownKeys.add(input.keyCode)
                 true
             }
             ShortcutDispatchOutcome.IGNORED_REPEAT -> {
                 // Keep swallowing held-down repeats for keys whose initial DOWN we already consumed
-                input.repeatCount > 0 && input.keyCode in consumedDownKeys
+                input.repeatCount > 0 && input.keyCode in b.consumedDownKeys
             }
             ShortcutDispatchOutcome.PASS_THROUGH -> false
         }
@@ -551,44 +587,59 @@ class KeyboardShortcutDispatcher {
 
 /**
  * Process-wide singleton bridge connecting [dev.njzy.purevideo.platform.LaunchActivity.dispatchKeyEvent]
- * to whichever foreground page (`Browse` or `Cinema`) is currently mounted via `DisposableEffect`.
+ * and [dev.njzy.purevideo.platform.CinemaWindowActivity.dispatchKeyEvent] to each window's isolated
+ * foreground page (`Browse` under `"browse"` and `Cinema` under `"cinema"` or `"browse"` in single-window mode).
  */
 object KeyboardShortcutRegistry {
     private const val TAG = "PureVideoKey"
     private val dispatcher = KeyboardShortcutDispatcher()
 
     val isTextInputFocused: Boolean
-        get() = dispatcher.isTextInputFocused
+        get() = dispatcher.isTextInputFocused(WINDOW_SCOPE_BROWSE)
+
+    fun isTextInputFocused(scopeId: String): Boolean = dispatcher.isTextInputFocused(scopeId)
 
     fun register(
         token: Any,
         scopeName: String,
+        scopeId: String = WINDOW_SCOPE_BROWSE,
         handler: (ShortcutKeyInput, Boolean) -> ShortcutDispatchOutcome,
     ) {
-        dispatcher.register(token, scopeName, handler)
-        Log.d(TAG, "Registered shortcut handler: $scopeName (active=${dispatcher.activeScopeName})")
+        dispatcher.register(token, scopeName, windowScopeId = scopeId, handler = handler)
+        Log.d(
+            TAG,
+            "Registered shortcut handler: $scopeName [window=$scopeId] (active=${dispatcher.activeScopeName(scopeId)})",
+        )
     }
 
-    fun unregister(token: Any) {
-        dispatcher.unregister(token)
-        Log.d(TAG, "Unregistered shortcut handler (active=${dispatcher.activeScopeName})")
+    fun unregister(token: Any, scopeId: String? = null) {
+        dispatcher.unregister(token, windowScopeId = scopeId)
+        Log.d(
+            TAG,
+            "Unregistered shortcut handler [window=${scopeId ?: "any"}]",
+        )
     }
 
-    fun setTextInputFocused(token: Any, focused: Boolean) {
-        dispatcher.setTextInputFocused(token, focused)
+    fun setTextInputFocused(
+        token: Any,
+        focused: Boolean,
+        scopeId: String = WINDOW_SCOPE_BROWSE,
+    ) {
+        dispatcher.setTextInputFocused(token, focused, windowScopeId = scopeId)
     }
 
-    fun clearConsumedKeys() {
-        dispatcher.clearConsumedKeys()
+    fun clearConsumedKeys(scopeId: String? = null) {
+        dispatcher.clearConsumedKeys(windowScopeId = scopeId)
     }
 
     fun dispatch(
         event: KeyEvent,
         hostTextEditorFocused: Boolean = false,
         hasWindowFocus: Boolean = true,
+        scopeId: String = WINDOW_SCOPE_BROWSE,
     ): Boolean {
         if (!hasWindowFocus) {
-            dispatcher.clearConsumedKeys()
+            dispatcher.clearConsumedKeys(windowScopeId = scopeId)
             return false
         }
         val action = event.action
@@ -597,6 +648,7 @@ object KeyboardShortcutRegistry {
             input = event.toShortcutKeyInput(),
             hostTextEditorFocused = hostTextEditorFocused,
             hasWindowFocus = true,
+            windowScopeId = scopeId,
         )
     }
 }
@@ -604,11 +656,12 @@ object KeyboardShortcutRegistry {
 private class ShortcutWindowCallbackWrapper(
     private val window: Window,
     private val delegate: Window.Callback,
+    private val scopeId: String,
 ) : Window.Callback by delegate {
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val windowFocused = runCatching { window.decorView.hasWindowFocus() }.getOrDefault(false)
         if (!windowFocused) {
-            KeyboardShortcutRegistry.clearConsumedKeys()
+            KeyboardShortcutRegistry.clearConsumedKeys(scopeId)
             return delegate.dispatchKeyEvent(event)
         }
         val focused = window.currentFocus
@@ -618,6 +671,7 @@ private class ShortcutWindowCallbackWrapper(
                 event = event,
                 hostTextEditorFocused = hostTextFocused,
                 hasWindowFocus = true,
+                scopeId = scopeId,
             )
         ) {
             return true
@@ -627,7 +681,7 @@ private class ShortcutWindowCallbackWrapper(
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         if (!hasFocus) {
-            KeyboardShortcutRegistry.clearConsumedKeys()
+            KeyboardShortcutRegistry.clearConsumedKeys(scopeId)
         }
         delegate.onWindowFocusChanged(hasFocus)
     }
@@ -635,14 +689,12 @@ private class ShortcutWindowCallbackWrapper(
 
 /**
  * Bridges key events from PICO OS 6 `Augment` / `BasicSheet` secondary dialog windows into
- * [KeyboardShortcutRegistry]. On PICO Spatial SDK 6.3.4, every `Augment` and `BasicSheet`
- * is hosted in its own focusable `DialogWindowProvider` (`ty=98` sub-window) which receives
- * hardware keyboard / remote key events directly instead of `LaunchActivity.dispatchKeyEvent`.
+ * [KeyboardShortcutRegistry], strictly isolated to the owning window's [scopeId].
  */
 @Composable
-fun AttachKeyboardShortcutWindowBridge() {
+fun AttachKeyboardShortcutWindowBridge(scopeId: String = LocalWindowShortcutScope.current) {
     val view = LocalView.current
-    DisposableEffect(view) {
+    DisposableEffect(view, scopeId) {
         val window = (view.parent as? DialogWindowProvider)?.window
         val originalCallback = window?.callback
         if (
@@ -652,7 +704,7 @@ fun AttachKeyboardShortcutWindowBridge() {
         ) {
             return@DisposableEffect onDispose {}
         }
-        val wrapped = ShortcutWindowCallbackWrapper(window, originalCallback)
+        val wrapped = ShortcutWindowCallbackWrapper(window, originalCallback, scopeId)
         window.callback = wrapped
         onDispose {
             if (window.callback === wrapped) {

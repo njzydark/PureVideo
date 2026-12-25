@@ -1,15 +1,33 @@
 package dev.njzy.purevideo
 
+import android.util.Log
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
 import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.defaultColorScheme
 import com.pico.spatial.ui.foundation.dsl.DefaultWindowContainer
+import com.pico.spatial.ui.foundation.dsl.Form
+import com.pico.spatial.ui.foundation.dsl.Placement
 import com.pico.spatial.ui.foundation.dsl.SpatialAppScope
 import com.pico.spatial.ui.foundation.dsl.Stage
+import com.pico.spatial.ui.foundation.dsl.WindowContainer
+import com.pico.spatial.ui.foundation.dsl.WindowContainerSize
+import com.pico.spatial.ui.foundation.dsl.WorldScale
 import com.pico.spatial.ui.platform.ability.UpperLimbRenderMode
+import com.pico.spatial.ui.platform.resize.CaptionBarType
+import com.pico.spatial.ui.platform.resize.ContainerResizeRestriction
+import com.pico.spatial.ui.platform.resize.ContainerResizeType
+import dev.njzy.purevideo.platform.CinemaWindowActivity
+import dev.njzy.purevideo.ui.BROWSE_WINDOW_ID
+import dev.njzy.purevideo.ui.BrowsePlacementPreference
 import dev.njzy.purevideo.ui.CINEMA_DIM_STAGE_ID
+import dev.njzy.purevideo.ui.CINEMA_WINDOW_ID
 import dev.njzy.purevideo.ui.CinemaEnvironmentStage
+import dev.njzy.purevideo.ui.CinemaWindowHub
+import dev.njzy.purevideo.ui.CinemaWindowRoot
 import dev.njzy.purevideo.ui.HomePage
+import dev.njzy.purevideo.ui.PureVideoAppStore
+import dev.njzy.purevideo.ui.computeTargetPlayerWindowSize
 
 private val PureVideoObsidianScheme =
     defaultColorScheme(
@@ -32,6 +50,68 @@ fun mainApp(scope: SpatialAppScope) =
     with(scope) {
         DefaultWindowContainer {
             PicoTheme(colorScheme = PureVideoObsidianScheme) { HomePage() }
+        }
+        // Merge dynamic size & cinema-relative placement onto the default Browse window ("PureVideo")
+        WindowContainer(
+            id = BROWSE_WINDOW_ID,
+            form = Form.Planar,
+            properties = {
+                val lib = PureVideoAppStore.peekLibrary()
+                if (lib != null) {
+                    defaultSize = WindowContainerSize(lib.browseWidthDp.dp, lib.browseHeightDp.dp, 0.dp)
+                }
+                resizeType = ContainerResizeType.ContentSize
+                defaultResizeRestriction = ContainerResizeRestriction.NonUniformResizable
+                enableMaterialBackground = true
+                defaultCaptionBarType = CaptionBarType.Default
+                worldScale = WorldScale.Dynamic
+                placement = {
+                    val cinemaProxy = containers.firstOrNull { it.id == CINEMA_WINDOW_ID }
+                    val forceCentered = CinemaWindowHub.preferCenteredBrowse
+                    val pref = CinemaWindowHub.browsePlacement
+                    val chosen =
+                        if (forceCentered || cinemaProxy == null) {
+                            Placement.none()
+                        } else {
+                            when (pref) {
+                                BrowsePlacementPreference.RIGHT -> Placement.right(cinemaProxy, offset = 28.dp)
+                                BrowsePlacementPreference.LEFT -> Placement.left(cinemaProxy, offset = 28.dp)
+                                BrowsePlacementPreference.BOTTOM -> Placement.bottom(cinemaProxy, offset = 28.dp)
+                                BrowsePlacementPreference.NONE -> Placement.none()
+                            }
+                        }
+                    Log.i(
+                        "PureVideoMultiWin",
+                        "Browse placement evaluated: forceCentered=$forceCentered pref=$pref cinemaProxy=${cinemaProxy?.id}:${cinemaProxy?.tag} containers=${containers.map { "${it.id}:${it.tag}" }}",
+                    )
+                    chosen
+                }
+            },
+        ) {
+            PicoTheme(colorScheme = PureVideoObsidianScheme) { HomePage() }
+        }
+        WindowContainer(
+            id = CINEMA_WINDOW_ID,
+            form = Form.Planar,
+            properties = {
+                val lib = PureVideoAppStore.peekLibrary()
+                val targetSize =
+                    computeTargetPlayerWindowSize(
+                        preferredWidthDp = lib?.screenWidthDp ?: 1600,
+                        videoAspect = lib?.playerVideoAspect ?: (16f / 9f),
+                        glowMarginDp = lib?.playerGlowMarginDp ?: 0f,
+                    )
+                defaultSize = WindowContainerSize(targetSize.widthDp.dp, targetSize.heightDp.dp, 0.dp)
+                resizeType = ContainerResizeType.ContentSize
+                defaultResizeRestriction = ContainerResizeRestriction.UniformResizable
+                enableMaterialBackground = false
+                defaultCaptionBarType = CaptionBarType.Default
+                worldScale = WorldScale.Dynamic
+                targetActivity = CinemaWindowActivity::class.java
+                placement = { Placement.none() }
+            },
+        ) {
+            PicoTheme(colorScheme = PureVideoObsidianScheme) { CinemaWindowRoot() }
         }
         Stage(
             id = CINEMA_DIM_STAGE_ID,

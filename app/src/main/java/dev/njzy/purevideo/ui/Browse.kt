@@ -82,6 +82,7 @@ import com.pico.spatial.ui.foundation.hover.spatialHoverEffectGroup
 import com.pico.spatial.ui.foundation.hover.tween
 import com.pico.spatial.ui.foundation.window.Augment
 import com.pico.spatial.ui.foundation.window.AugmentContentAlignment
+import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
 import com.pico.spatial.ui.platform.containers.LocalWindowContainerParamsUpdater
 import com.pico.spatial.ui.platform.containers.WindowContainerScope
 import com.pico.spatial.ui.platform.resize.CaptionBarType
@@ -2970,7 +2971,15 @@ fun Browse(l: Library) {
     }
 
     // Optional background theme music on Emby/Jellyfin Detail pages (auto-releases on leave or playback)
-    if (detail && l.s.isMediaServer && p.themeAudioUrl.isNotBlank() && l.target == null) {
+    if (
+        shouldPlayDetailThemeAudio(
+            isDetail = detail,
+            isMediaServer = l.s.isMediaServer,
+            themeAudioUrl = p.themeAudioUrl,
+            hasActiveCinemaTarget = l.target != null,
+            userMuted = l.themeMusicMuted,
+        )
+    ) {
         DetailThemeAudioPlayer(
             source = l.s,
             themeAudioUrl = p.themeAudioUrl,
@@ -3963,9 +3972,15 @@ fun WindowContainerScope.HomePage() {
     val ctx = LocalContext.current
     val density = LocalDensity.current
     val hostView = LocalView.current
+    val navigator = LocalSpatialNavigator.current
     val paramsUpdater = LocalWindowContainerParamsUpdater.current
-    val scope = rememberCoroutineScope()
-    val l = remember { Library(ctx, scope) }
+    val l = remember { PureVideoAppStore.getOrCreateLibrary(ctx) }
+
+    DisposableEffect(Unit) {
+        CinemaWindowHub.onBrowseWindowMounted()
+        onDispose {}
+    }
+
     val picker =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { u ->
             if (u != null)
@@ -4017,10 +4032,42 @@ fun WindowContainerScope.HomePage() {
         }
     }
 
-    LaunchedEffect(Unit) { l.load() }
+    // Load only once per process so reopening Browse after closing in SHARED_SPACE preserves 100% state with zero network reload
+    LaunchedEffect(Unit) {
+        if (PureVideoAppStore.consumeInitialLoad()) {
+            l.load()
+        }
+    }
 
     val t = l.target
-    val isPlayer = t != null
+    val isCinemaActive = t != null
+    val dualWindowSession = l.activePlaybackUsesSeparateWindow
+    val isPlayer = isCinemaActive && !dualWindowSession
+
+    // Dual-window mode: open/reuse independent Cinema window whenever a new target becomes ready
+    val openCinemaSeq = CinemaWindowHub.pendingOpenCinemaSeq
+    var lastHandledOpenCinemaSeq by remember { mutableIntStateOf(openCinemaSeq) }
+    LaunchedEffect(openCinemaSeq, dualWindowSession, t?.key) {
+        if (openCinemaSeq != lastHandledOpenCinemaSeq) {
+            lastHandledOpenCinemaSeq = openCinemaSeq
+            if (dualWindowSession && t != null) {
+                CinemaWindowHub.openOrFocusCinemaWindow(ctx, navigator, reason = "browse-target-ready")
+            }
+        }
+    }
+
+    // Dual-window mode: clicking the already-playing video in Browse returns directly to Cinema without resetting progress
+    val hideBrowseSeq = CinemaWindowHub.pendingHideBrowseSeq
+    var lastHandledHideBrowseSeq by remember { mutableIntStateOf(hideBrowseSeq) }
+    LaunchedEffect(hideBrowseSeq, dualWindowSession, t?.key) {
+        if (hideBrowseSeq != lastHandledHideBrowseSeq) {
+            lastHandledHideBrowseSeq = hideBrowseSeq
+            if (dualWindowSession && t != null) {
+                CinemaWindowHub.returnToCinemaFromBrowse(ctx, navigator)
+            }
+        }
+    }
+
     if (BuildConfig.IN_APP_UPDATE_ENABLED) {
         val lifecycleOwner = LocalLifecycleOwner.current
         val updateEligible by l.updateManager.eligible.collectAsState()
@@ -4031,8 +4078,8 @@ fun WindowContainerScope.HomePage() {
         val updateSoundEnabled by l.updateManager.soundEnabled.collectAsState()
 
         // Schedule silent update check 3s after first entering Browse (only when official open-source release is eligible & enabled)
-        LaunchedEffect(isPlayer, updateEligible, updateAutoCheckEnabled) {
-            if (shouldScheduleSilentUpdateCheck(updateEligible, isPlayer, updateAutoCheckEnabled)) {
+        LaunchedEffect(isCinemaActive, updateEligible, updateAutoCheckEnabled) {
+            if (shouldScheduleSilentUpdateCheck(updateEligible, isCinemaActive, updateAutoCheckEnabled)) {
                 l.updateManager.scheduleSilentCheckOnBrowseEntry()
             }
         }
@@ -4040,7 +4087,7 @@ fun WindowContainerScope.HomePage() {
         // Play a single restrained crystalline chime at most once per discovered version (never during playback or when muted)
         LaunchedEffect(
             updateState,
-            isPlayer,
+            isCinemaActive,
             updateEligible,
             updateSkippedVersion,
             updateNotifiedVersion,
@@ -4051,7 +4098,7 @@ fun WindowContainerScope.HomePage() {
             if (
                 shouldPlayUpdateDiscoveryChime(
                     isEligible = updateEligible,
-                    isPlayer = isPlayer,
+                    isPlayer = isCinemaActive,
                     releaseVersion = ver,
                     notifiedVersion = updateNotifiedVersion,
                     skippedVersion = updateSkippedVersion,
@@ -4064,11 +4111,11 @@ fun WindowContainerScope.HomePage() {
         }
 
         // Auto-resume APK install when returning from system Unknown App Sources settings
-        val latestIsPlayer by rememberUpdatedState(isPlayer)
+        val latestIsCinemaActive by rememberUpdatedState(isCinemaActive)
         DisposableEffect(lifecycleOwner) {
             val observer = LifecycleEventObserver { _, event ->
                 if (event == Lifecycle.Event.ON_RESUME) {
-                    l.updateManager.onActivityResumed(isPlayer = latestIsPlayer)
+                    l.updateManager.onActivityResumed(isPlayer = latestIsCinemaActive)
                 }
             }
             lifecycleOwner.lifecycle.addObserver(observer)
@@ -4253,13 +4300,17 @@ fun WindowContainerScope.HomePage() {
         }
     }
 
-    CinemaEnvironmentStageController()
+    if (!dualWindowSession) {
+        CinemaEnvironmentStageController()
+    }
 
-    LaunchedEffect(isPlayer) {
+    LaunchedEffect(isPlayer, dualWindowSession) {
         if (!isPlayer) {
-            l.playerControlsVisible = true
-            l.lastDriftRecoverySig = ""
-            CinemaEnvironmentState.publishTarget(CinemaEnvTarget.Off)
+            if (!dualWindowSession) {
+                l.playerControlsVisible = true
+                l.lastDriftRecoverySig = ""
+                CinemaEnvironmentState.publishTarget(CinemaEnvTarget.Off)
+            }
         }
         runCatching { paramsUpdater.toggleMaterialBackground(!isPlayer) }
     }
@@ -4299,7 +4350,11 @@ fun WindowContainerScope.HomePage() {
         val shortcutToken = Any()
         val scrollGate = RepeatThrottleGate(80L)
         var browseScrollJob: Job? = null
-        KeyboardShortcutRegistry.register(shortcutToken, "Browse") { input, textFocused ->
+        KeyboardShortcutRegistry.register(
+            shortcutToken,
+            "Browse",
+            scopeId = WINDOW_SCOPE_BROWSE,
+        ) { input, textFocused ->
             val f = l.frame
             val p = f.page
             val detail = f.detail != null
@@ -4424,12 +4479,13 @@ fun WindowContainerScope.HomePage() {
         }
         onDispose {
             browseScrollJob?.cancel()
-            KeyboardShortcutRegistry.unregister(shortcutToken)
+            KeyboardShortcutRegistry.unregister(shortcutToken, scopeId = WINDOW_SCOPE_BROWSE)
         }
     }
 
     // Keep windowConstraints 100% static across Browse <-> Player so PICO OS 6 never fires
     // an asynchronous BOUNDARY_CHANGED that overwrites programmatic resizes!
+    CompositionLocalProvider(LocalWindowShortcutScope provides WINDOW_SCOPE_BROWSE) {
     BoxWithConstraints(
         Modifier.windowConstraints(
                 minWidth = 480.dp,
@@ -4469,6 +4525,13 @@ fun WindowContainerScope.HomePage() {
                             .silentClick("关闭更多媒体库") { l.navOverflowOpen = false }
                     )
                 }
+                if (dualWindowSession && t != null && l.sheet.isEmpty() && l.error.isEmpty()) {
+                    BrowseNowPlayingPill(
+                        title = t.item.name,
+                        onReturnToCinema = { CinemaWindowHub.returnToCinemaFromBrowse(ctx, navigator) },
+                        modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 22.dp),
+                    )
+                }
             }
         } else {
             key(t) { Cinema(l, t) }
@@ -4487,5 +4550,85 @@ fun WindowContainerScope.HomePage() {
         }
 
         if (l.sheet != "" || l.error != "") Dialogs(l, local)
+    }
+    }
+}
+
+/**
+ * Restrained floating now-playing capsule shown at the bottom of Browse while the independent
+ * Cinema window is playing — keeps the 3-island TopNavBar 100% untouched.
+ */
+@Composable
+private fun BrowseNowPlayingPill(
+    title: String,
+    onReturnToCinema: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val capsuleShape = CircleShape
+    val group = remember { SpatialHoverEffectGroup.obtain() }
+    Box(
+        modifier
+            .height(44.dp)
+            .spatialHoverEffectGroup(group)
+            .silentClick("正在播放 · 回到影院") { onReturnToCinema() }
+            .spatialHoverEffect {
+                animation(tween(durationMillis = 150, easing = FastOutSlowInEasing)) {
+                    scale(if (it.isActive) 1.035f else 1f)
+                }
+            }
+            .frostedGlassIsland(capsuleShape, PVColors.navIslandGradient),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier.matchParentSize()
+                .spatialHoverEffect {
+                    animation(tween(durationMillis = 140, easing = FastOutSlowInEasing)) {
+                        alpha(if (it.isActive) 1f else 0f)
+                    }
+                }
+                .clip(capsuleShape)
+                .background(Color.White.copy(alpha = 0.12f))
+        )
+        Row(
+            Modifier.padding(start = 16.dp, end = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(9.dp),
+        ) {
+            Box(
+                Modifier.size(7.dp)
+                    .clip(CircleShape)
+                    .background(PVColors.accent)
+            )
+            PVText(
+                text = "正在播放 · $title",
+                style =
+                    PicoTheme.typography.labelLarge.copy(
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                    ),
+                color = PVColors.textPrimary,
+                maxLines = 1,
+                modifier = Modifier.widthIn(max = 260.dp),
+            )
+            Box(
+                Modifier.height(26.dp)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.14f))
+                    .border(0.75.dp, Color.White.copy(alpha = 0.24f), CircleShape)
+                    .padding(horizontal = 11.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                PVText(
+                    text = "回到影院",
+                    style =
+                        PicoTheme.typography.labelMedium.copy(
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                    color = Color.White,
+                    maxLines = 1,
+                )
+            }
+        }
     }
 }

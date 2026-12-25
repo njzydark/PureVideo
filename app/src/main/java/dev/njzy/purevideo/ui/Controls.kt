@@ -30,8 +30,13 @@ import com.pico.spatial.ui.foundation.window.Augment
 import com.pico.spatial.ui.foundation.window.AugmentContentAlignment
 import androidx.compose.foundation.border
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
 import com.pico.spatial.ui.foundation.hover.SpatialHoverEffectGroup
 import com.pico.spatial.ui.foundation.hover.spatialHoverEffectGroup
+import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
 import dev.njzy.puremvc.MvcStreamLayout
 import dev.njzy.purevideo.core.model.CINEMA_SCENE_CATALOG
 import dev.njzy.purevideo.core.model.CinemaEnvMode
@@ -101,8 +106,13 @@ private fun formatSpeedLabel(spd: Float): String =
 
 @Composable
 fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
-    val barWidth = (windowWidth - 80.dp).coerceIn(600.dp, 696.dp)
+    val ctx = LocalContext.current
+    val navigator = LocalSpatialNavigator.current
+    val barWidth = (windowWidth - 80.dp).coerceIn(600.dp, 704.dp)
     val hasChapters = a.t.title != null || a.t.item.chapters.isNotEmpty()
+    val dualWindow = a.l.activePlaybackUsesSeparateWindow
+    val browseVisible = CinemaWindowHub.isBrowseVisible
+    var libraryButtonHovered by remember { mutableStateOf(false) }
     val activePopover = a.activePopover
     var rememberedDim by remember {
         mutableFloatStateOf(if (a.p.envDim > 0.05f) a.p.envDim else 0.60f)
@@ -156,7 +166,8 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
             a.panel.isEmpty() &&
             a.leftPanel != "选集" &&
             a.candidate == null &&
-            tapPreviewMs == null
+            tapPreviewMs == null &&
+            !libraryButtonHovered
 
     // Narrow, sleek, strictly symmetric Dark Obsidian Spatial Glass playback capsule.
     // Anchored tightly at bottomBarOffsetY with ZERO permanent invisible overhang above it so
@@ -192,19 +203,19 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                     .padding(horizontal = 22.dp, vertical = 11.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                // Row 1: Ultra-minimal header — lightweight back circle + title + cinema-grade micro-badges + speed button
+                // Row 1: Ultra-minimal header — lightweight exit/back circle + title + cinema-grade micro-badges + speed button
                 Row(
                     Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     GlassIconButton(
-                        icon = icons.ArrowBack,
-                        label = "返回",
+                        icon = if (dualWindow) icons.Close else icons.ArrowBack,
+                        label = if (dualWindow) "关闭播放" else "返回",
                         size = 32.dp,
                         iconSize = 17.dp,
                     ) {
-                        a.l.target = null
+                        a.exitCinema()
                     }
                     PVText(
                         a.t.item.name,
@@ -503,17 +514,59 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     // Left fixed-weight zone
+                    val isBiliFiveLeft =
+                        dualWindow && a.t.source.caps.comments && !a.t.isLive && a.t.externalSubs.isNotEmpty()
+                    val leftBtnSize = if (isBiliFiveLeft) 35.dp else 38.dp
+                    val leftBtnIconSize = if (isBiliFiveLeft) 18.dp else 19.dp
+                    val leftSpacing = if (isBiliFiveLeft) 5.dp else 6.dp
                     Row(
                         Modifier.weight(1f),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.Start),
+                        horizontalArrangement = Arrangement.spacedBy(leftSpacing, Alignment.Start),
                     ) {
+                        if (dualWindow) {
+                            val libLabel =
+                                if (browseVisible) "收起片库" else "展开片库 · 不中断播放"
+                            Box(
+                                Modifier.pointerInput(Unit) {
+                                    awaitPointerEventScope {
+                                        while (true) {
+                                            val ev = awaitPointerEvent(PointerEventPass.Main)
+                                            when (ev.type) {
+                                                PointerEventType.Enter -> {
+                                                    libraryButtonHovered = true
+                                                    a.touch()
+                                                }
+                                                PointerEventType.Exit -> libraryButtonHovered = false
+                                            }
+                                        }
+                                    }
+                                }
+                            ) {
+                                GlassIconButton(
+                                    icon = PVIcons.MediaLibrary,
+                                    label = libLabel,
+                                    size = leftBtnSize,
+                                    iconSize = leftBtnIconSize,
+                                    active = browseVisible,
+                                    subtle = !browseVisible,
+                                ) {
+                                    a.activePopover = BottomPopover.NONE
+                                    if (!browseVisible) {
+                                        // Clear right-side wing so Browse on the right opens completely unobstructed
+                                        a.panel = ""
+                                    }
+                                    CinemaWindowHub.toggleBrowseWindowFromCinema(ctx, navigator)
+                                    a.touch()
+                                }
+                            }
+                        }
                         if (a.t.source.caps.comments) {
                             GlassIconButton(
                                 icon = PVIcons.SidePanel,
                                 label = if (a.t.isLive) "实时弹幕流" else "选集与侧边弹幕",
-                                size = 38.dp,
-                                iconSize = 19.dp,
+                                size = leftBtnSize,
+                                iconSize = leftBtnIconSize,
                                 active = a.leftPanel.isNotEmpty(),
                                 subtle = a.leftPanel.isEmpty(),
                             ) {
@@ -524,8 +577,8 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                                 GlassIconButton(
                                     icon = PVIcons.Comments,
                                     label = "评论",
-                                    size = 38.dp,
-                                    iconSize = 19.dp,
+                                    size = leftBtnSize,
+                                    iconSize = leftBtnIconSize,
                                     active = a.panel == "评论",
                                     subtle = a.panel != "评论",
                                 ) {
@@ -536,8 +589,8 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                             GlassIconButton(
                                 icon = PVIcons.Danmaku,
                                 label = if (a.p.dm) "关闭弹幕" else "开启弹幕",
-                                size = 38.dp,
-                                iconSize = 19.dp,
+                                size = leftBtnSize,
+                                iconSize = leftBtnIconSize,
                                 active = a.p.dm,
                                 subtle = !a.p.dm,
                             ) {
@@ -556,8 +609,8 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                                 GlassIconButton(
                                     icon = icons.Subtitles,
                                     label = "字幕",
-                                    size = 38.dp,
-                                    iconSize = 19.dp,
+                                    size = leftBtnSize,
+                                    iconSize = leftBtnIconSize,
                                     active = a.panel == "字幕",
                                     subtle = a.panel != "字幕",
                                 ) {
@@ -569,8 +622,8 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                             GlassIconButton(
                                 icon = icons.Subtitles,
                                 label = "字幕",
-                                size = 38.dp,
-                                iconSize = 19.dp,
+                                size = leftBtnSize,
+                                iconSize = leftBtnIconSize,
                                 active = a.panel == "字幕",
                                 subtle = a.panel != "字幕",
                             ) {
@@ -580,8 +633,8 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                             GlassIconButton(
                                 icon = PVIcons.AudioWave,
                                 label = "音轨",
-                                size = 38.dp,
-                                iconSize = 19.dp,
+                                size = leftBtnSize,
+                                iconSize = leftBtnIconSize,
                                 active = a.panel == "音轨",
                                 subtle = a.panel != "音轨",
                             ) {
@@ -595,8 +648,8 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                                 GlassIconButton(
                                     icon = icons.List,
                                     label = "选集",
-                                    size = 38.dp,
-                                    iconSize = 19.dp,
+                                    size = leftBtnSize,
+                                    iconSize = leftBtnIconSize,
                                     active = a.leftPanel == "选集",
                                     subtle = a.leftPanel != "选集",
                                 ) {
@@ -607,8 +660,8 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                                 GlassIconButton(
                                     icon = icons.List,
                                     label = "章节",
-                                    size = 38.dp,
-                                    iconSize = 19.dp,
+                                    size = leftBtnSize,
+                                    iconSize = leftBtnIconSize,
                                     active = a.panel == "章节",
                                     subtle = a.panel != "章节",
                                 ) {
@@ -744,6 +797,51 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // Restrained hover tooltip above the Library toggle button (mounted ONLY while hovered, non-touchable)
+    if (
+        dualWindow &&
+            libraryButtonHovered &&
+            !a.locked &&
+            activePopover == BottomPopover.NONE &&
+            a.candidate == null &&
+            tapPreviewMs == null
+    ) {
+        val tipShape = RoundedCornerShape(14.dp)
+        val tipText = if (browseVisible) "收起片库" else "展开片库 · 不中断播放"
+        Augment(
+            anchor = NormalizedPoint3D(0.5f, 1f, 0f),
+            alignment = AugmentContentAlignment.BottomCenter,
+            offset = DpOffset3D(-(barWidth / 2f - 42.dp), (offsets.bottomBarOffsetY - 10f).dp, 40.dp),
+            cornerRadius = 0.dp,
+            enableMaterialBackground = false,
+        ) {
+            MakeAugmentNonTouchable("LibraryButtonTooltip")
+            Box(
+                Modifier.height(30.dp)
+                    .clip(tipShape)
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(Color(0xE80B0D12), Color(0xEE06070A))
+                        )
+                    )
+                    .border(0.75.dp, PVColors.specularRim, tipShape)
+                    .padding(horizontal = 13.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                PVText(
+                    text = tipText,
+                    style =
+                        PicoTheme.typography.labelMedium.copy(
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                    color = PVColors.textPrimary,
+                    maxLines = 1,
+                )
             }
         }
     }
