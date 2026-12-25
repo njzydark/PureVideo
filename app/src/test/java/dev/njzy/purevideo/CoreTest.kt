@@ -7213,7 +7213,7 @@ class CoreTest {
                     ],
                     "episodes": [
                         {"id": 9001, "aid": 1001, "cid": 2001, "title": "1", "long_title": "初入江湖", "cover": "//i0.hdslb.com/ep1.jpg", "duration": 1440000, "badge": ""},
-                        {"id": 9002, "aid": 1002, "cid": 2002, "title": "2", "long_title": "七玄门试炼", "cover": "http://i0.hdslb.com/ep2.jpg", "duration": 1500, "badge": "会员"}
+                        {"id": 9002, "aid": 1002, "cid": 2002, "title": "2", "long_title": "七玄门试炼", "cover": "http://i0.hdslb.com/ep2.jpg", "duration": 1500000, "badge": "会员"}
                     ],
                     "section": [
                         {
@@ -7251,6 +7251,44 @@ class CoreTest {
         assertEquals("ss:42001", page.selectedSeasonId)
         assertEquals("ep:9002", page.focusEpisodeId)
         assertEquals(2, page.sections.size)
+    }
+
+    @Test
+    fun biliPgcSeasonKeepsShortPreviewDurationInMilliseconds() {
+        // 间谍过家家 includes next-episode previews in the main list.
+        val result =
+            JSONObject(
+                """{
+                    "season_id": 41410,
+                    "episodes": [
+                        {"id": 508404, "title": "1", "duration": 1451000},
+                        {"id": 511074, "title": "3", "badge": "预告", "duration": 11000}
+                    ]
+                }"""
+            )
+
+        assertEquals(listOf(1_451_000L, 11_000L), parsePgcSeasonDetail(result).episodes.map { it.duration })
+    }
+
+    @Test
+    fun biliPgcSeasonKeepsShortBonusPvDurationsInMilliseconds() {
+        // Short PVs from 兽电战队强龙者 (ss46698) and 假面骑士圣刃 (ss47985).
+        val result =
+            JSONObject(
+                """{
+                    "section": [{
+                        "title": "PV",
+                        "episodes": [
+                            {"id": 790038, "title": "5s PV", "duration": 7000},
+                            {"id": 790036, "title": "15s PV", "duration": 19000},
+                            {"id": 826376, "title": "15s PV", "duration": 16000}
+                        ]
+                    }]
+                }"""
+            )
+
+        val previews = parsePgcSeasonDetail(result).bonusSections.single().entries
+        assertEquals(listOf(7_000L, 19_000L, 16_000L), previews.map { it.duration })
     }
 
     @Test

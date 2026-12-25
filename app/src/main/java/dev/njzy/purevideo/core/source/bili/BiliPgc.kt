@@ -16,16 +16,6 @@ private val REDIRECT_EP_REGEX = Regex("""/bangumi/play/ep(\d+)""")
 fun extractRedirectEpId(redirectUrl: String): String? =
     REDIRECT_EP_REGEX.find(redirectUrl.trim())?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
 
-/**
- * Normalizes PGC episode durations: `pgc/view/web/season` typically returns milliseconds (e.g. 1440000),
- * while some endpoints return seconds (e.g. 1440). Values >= 20_000 are treated as ms; smaller positive
- * values are scaled to ms.
- */
-internal fun normalizePgcDurationMs(rawDuration: Long): Long {
-    if (rawDuration <= 0L) return 0L
-    return if (rawDuration >= 20_000L) rawDuration else rawDuration * 1000L
-}
-
 private fun parsePgcEpisodeObject(ep: JSONObject, seasonId: String): Entry? {
     val epId = ep.optLong("id", 0L).takeIf { it > 0L } ?: ep.optLong("ep_id", 0L)
     if (epId <= 0L) return null
@@ -46,7 +36,8 @@ private fun parsePgcEpisodeObject(ep: JSONObject, seasonId: String): Entry? {
     val cid = ep.optLong("cid", 0L).takeIf { it > 0L }?.toString().orEmpty()
     val aid = ep.optLong("aid", 0L).takeIf { it > 0L }?.toString().orEmpty()
     val cover = normalizeBiliPic(ep.optString("cover"))
-    val durMs = normalizePgcDurationMs(ep.optLong("duration", 0L))
+    // pgc/view/web/season reports episode durations in milliseconds, including short previews.
+    val durMs = ep.optLong("duration", 0L).coerceAtLeast(0L)
     return Entry(
         id = "ep:$epId",
         name = stripHtmlTags(displayTitle),
