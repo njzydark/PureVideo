@@ -55,6 +55,7 @@ import dev.njzy.purevideo.player.HdrBadgeKind
 import dev.njzy.purevideo.player.formatSpeed
 import dev.njzy.purevideo.player.formatVideoResolutionBadge
 import dev.njzy.purevideo.player.tracks
+import androidx.compose.ui.platform.LocalContext
 import java.util.Locale
 
 internal enum class BottomPopover {
@@ -228,6 +229,7 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                                 if (a.autoStereo.autoRightFirst) "3D · RL"
                                 else "3D · 反眼"
                             a.p.mode != "2D" -> "3D"
+                            a.p.aiStereoEnabled -> "AI 3D"
                             else -> null
                         }
                     val (canonW, canonH) = a.canonicalVideoDimensions
@@ -1400,6 +1402,57 @@ fun Adjust(a: Session, offsets: PlayerAugmentOffsets) {
                                     }
                                 }
 
+                                HairlineHorizontalDivider()
+                            }
+
+                            // 2B. Real-Time AI 2D-to-3D (only shown when enabled in top Settings & playing 2D video)
+                            if (a.l.aiStereoFeatureEnabled && !isMvcDisc && !a.isMvc3d && p.mode == "2D") {
+                                ObsidianSectionHeader("原生 2D 转 3D（Mono2Stereo）")
+                                val live = a.aiStereoStats
+                                val sub =
+                                    when {
+                                        p.aiStereoEnabled && live?.error != null -> live.error
+                                        p.aiStereoEnabled && live != null && live.avgInferMs > 0f ->
+                                            "${live.backendLabel} · ${live.activeWidth}×${live.activeHeight} · ${"%.1f".format(Locale.US, live.avgInferMs)} ms · ${"%.0f".format(Locale.US, live.depthFps)} FPS"
+                                        p.aiStereoEnabled && live != null ->
+                                            "${live.backendLabel} · ${live.activeWidth}×${live.activeHeight} · 正在处理首帧"
+                                        p.aiStereoEnabled ->
+                                            "正在初始化系统 Mono2Stereo 管线..."
+                                        else ->
+                                            "与 B3110 系统播放器同源的立体管线 · 支持 HDR 与羽化柔光 · 仅本次播放生效"
+                                    }
+                                SettingToggleRow(
+                                    title = "开启实时 2D 转 3D",
+                                    subtitle = sub,
+                                    checked = p.aiStereoEnabled,
+                                ) { on ->
+                                    a.p = a.p.copy(aiStereoEnabled = on)
+                                    a.touch()
+                                }
+                                if (p.aiStereoEnabled) {
+                                    val modeIndex =
+                                        when {
+                                            p.aiStereoStrength < 0.36f -> 0
+                                            p.aiStereoStrength < 0.72f -> 1
+                                            else -> 2
+                                        }
+                                    ObsidianSegmentedControl(
+                                        options = listOf("柔和", "标准", "强烈"),
+                                        selectedIndex = modeIndex,
+                                        onSelect = { idx ->
+                                            a.p =
+                                                a.p.copy(
+                                                    aiStereoStrength =
+                                                        when (idx) {
+                                                            0 -> 0.20f
+                                                            1 -> 0.50f
+                                                            else -> 0.90f
+                                                        },
+                                                )
+                                            a.touch()
+                                        },
+                                    )
+                                }
                                 HairlineHorizontalDivider()
                             }
 

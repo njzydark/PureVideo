@@ -87,6 +87,7 @@ import dev.njzy.purevideo.core.source.bili.isDecoderOrFormatPlaybackError
 import dev.njzy.purevideo.core.source.bili.resolveInteractionOutcome
 import dev.njzy.purevideo.core.source.bili.selectNextDecodeFallback
 import dev.njzy.purevideo.player.*
+import dev.njzy.purevideo.player.stereo.AiStereoLiveStats
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 import kotlinx.coroutines.*
@@ -282,6 +283,8 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
     var pcm by mutableStateOf("未确认")
     var spatialDiag by mutableStateOf("未确认")
     var eyesSurfaceFormat by mutableStateOf<EyesSurfaceFormat?>(null)
+    var aiStereoStats by mutableStateOf<AiStereoLiveStats?>(null)
+    var aiStereoSeekEpoch by mutableIntStateOf(0)
     var cue by mutableStateOf(listOf<Cue>())
     var assBitmap by mutableStateOf<Bitmap?>(null)
     var assActive by mutableStateOf(false)
@@ -335,6 +338,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
     var w by mutableIntStateOf(1920)
     var h by mutableIntStateOf(1080)
     var ratio by mutableFloatStateOf(16 / 9f)
+    var sourceFps by mutableFloatStateOf(0f)
     var detectedCropLeft by mutableFloatStateOf(0f)
     var detectedCropTop by mutableFloatStateOf(0f)
     var detectedCropRight by mutableFloatStateOf(0f)
@@ -399,6 +403,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         decodedColorTransfer = Format.NO_VALUE
         decodedColorRange = Format.NO_VALUE
         codecToneMappedToSdr = false
+        sourceFps = 0f
         resolutionTracker.reset(seedSourceW, seedSourceH)
         syncResolutionStateFromTracker()
         info = resolutionTracker.sourceInfo("未确认")
@@ -419,6 +424,12 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         }
         syncResolutionStateFromTracker()
         val f = fmt ?: lastVideoFormat
+        val fps =
+            when {
+                f != null && f.frameRate.isFinite() && f.frameRate > 0f -> f.frameRate
+                else -> 0f
+            }
+        sourceFps = if (fps in 1f..120f) fps else 0f
         val analyzed =
             mergeHdrColorInfo(
                 sampleMimeType = f?.sampleMimeType,
@@ -1300,6 +1311,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         retryController.setSeekPosition(target)
         ended = false
         pgsCache.onSeekStarted(target, now)
+        aiStereoSeekEpoch++
         exo?.seekTo(target)
         mvc?.seekToMs(target)
         touch()
@@ -1326,6 +1338,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         retryController.setSeekPosition(target)
         ended = false
         pgsCache.onSeekStarted(target, now)
+        aiStereoSeekEpoch++
         val m = mvc
         if (m != null) m.seekToChapter(chapterIndex) else exo?.seekTo(target)
         touch()
@@ -2677,6 +2690,7 @@ fun Cinema(l: Library, t: PlaybackTarget) {
             ratio = a.ratio,
             videoW = a.w,
             videoH = a.h,
+            videoFps = a.sourceFps,
             isMvc3d = useMvc,
             hdrColor = a.hdrColor,
             toneMapDecision = a.toneMapDecision,
@@ -2687,6 +2701,7 @@ fun Cinema(l: Library, t: PlaybackTarget) {
             cropRightFrac = effectiveCropRight,
             cropBottomFrac = effectiveCropBottom,
             allow2dAutoCrop = true,
+            aiStereoSeekEpoch = a.aiStereoSeekEpoch,
             onDetectedBars = { leftF, topF, rightF, botF ->
                 if (isAutoCropEnabledForMode(a.p, a.isMvc3d) && a.p.aspect == 0) {
                     if (
@@ -2703,6 +2718,18 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                 }
             },
             onEyesSurfaceFormat = { fmt -> a.eyesSurfaceFormat = fmt },
+            onAiStereoStats = { st -> a.aiStereoStats = st },
+            onAiStereoFailure = { reason ->
+                android.util.Log.w(
+                    "PureVideoMono2Stereo",
+                    "AI 2D→3D init failed, fallback to 2D: $reason",
+                )
+                if (a.p.aiStereoEnabled) {
+                    a.p = a.p.copy(aiStereoEnabled = false)
+                }
+                a.aiStereoStats = null
+                a.flashShortcutHud("2D 转 3D 开启失败，已恢复 2D 播放")
+            },
             onScreenTap = { a.onScreenTap() },
             ready = { newOut ->
                 if (!a.isMvc3d) {

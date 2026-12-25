@@ -23,6 +23,9 @@ val releaseSigningProps = Properties().apply {
 android {
     namespace = "dev.njzy.purevideo"
     compileSdk = 35
+    // Instrumented tests compile and run against the signed R8 release app so device verification
+    // exercises the exact production code path and bundled Mono2Stereo native pipeline.
+    testBuildType = "release"
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
@@ -38,6 +41,9 @@ android {
         versionName = "1.0.42"
 
         testInstrumentationRunner = "dev.njzy.purevideo.DiscTestRunner"
+        // Share the release keep rules with the instrumentation APK so reflection-free test calls
+        // still resolve the same unobfuscated entry points in both APKs.
+        testProguardFiles("proguard-rules.pro")
         ndk { abiFilters.add("arm64-v8a") }
         externalNativeBuild {
             cmake {
@@ -65,6 +71,19 @@ android {
             keepDebugSymbols += "**/*.so"
             // Unify libedge264mvc.so to the 16 KiB-aligned version shipped by PureMvc.aar
             pickFirsts += "lib/arm64-v8a/libedge264mvc.so"
+            // Keep only the B3110 AArch64 QNN HTP V81 runtime shipped with the native Mono2Stereo pipeline;
+            // prune unused QNN architectures, the online HTP compiler, GPU backend and DSP Skel.
+            excludes += listOf(
+                "**/libQnnDsp*.so",
+                "**/libQnnGpu.so",
+                "**/libQnnHtpPrepare.so",
+                "**/libQnnHtpV68*.so",
+                "**/libQnnHtpV69*.so",
+                "**/libQnnHtpV73*.so",
+                "**/libQnnHtpV75*.so",
+                "**/libQnnHtpV79*.so",
+                "**/libQnnHtpV81Skel.so",
+            )
         }
     }
 

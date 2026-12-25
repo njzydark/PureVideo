@@ -78,6 +78,8 @@ import dev.njzy.purevideo.player.shouldBypassEyesForHdrPassthrough
 import dev.njzy.purevideo.player.shouldUseDolbyVisionFp16
 import dev.njzy.purevideo.player.shouldUseDolbyVisionScrgbLinear
 import dev.njzy.purevideo.player.shouldUsePureBlackZeroCopyVignette
+import dev.njzy.purevideo.player.stereo.AiStereoLiveStats
+import dev.njzy.purevideo.player.stereo.AiStereoProcessor
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlinx.coroutines.Dispatchers
@@ -132,6 +134,7 @@ fun Screen(
     ratio: Float,
     videoW: Int,
     videoH: Int,
+    videoFps: Float = 0f,
     isMvc3d: Boolean,
     hdrColor: HdrColorInfo = HdrColorInfo.Unknown,
     toneMapDecision: ToneMapDecision,
@@ -142,8 +145,11 @@ fun Screen(
     cropRightFrac: Float = 0f,
     cropBottomFrac: Float = 0f,
     allow2dAutoCrop: Boolean = true,
+    aiStereoSeekEpoch: Int = 0,
     onDetectedBars: ((Float, Float, Float, Float) -> Unit)? = null,
     onEyesSurfaceFormat: ((EyesSurfaceFormat?) -> Unit)? = null,
+    onAiStereoStats: ((AiStereoLiveStats?) -> Unit)? = null,
+    onAiStereoFailure: ((String) -> Unit)? = null,
     onScreenTap: () -> Unit = {},
     ready: (Output?) -> Unit,
     failed: () -> Unit,
@@ -454,13 +460,12 @@ fun Screen(
                 }
             }
 
+            val aiStereoActive = !isMvc3d && !p.native && p.mode == "2D" && p.aiStereoEnabled
             val surfaceModeKey =
-                when (p.mode) {
-                    "3D MVC",
-                    "HSBS",
-                    "FSBS" -> "SBS"
-                    "HOU",
-                    "FOU" -> "OU"
+                when {
+                    aiStereoActive -> "SBS"
+                    p.mode == "3D MVC" || p.mode == "HSBS" || p.mode == "FSBS" -> "SBS"
+                    p.mode == "HOU" || p.mode == "FOU" -> "OU"
                     else -> "MONO"
                 }
             val stereoLayoutInt =
@@ -473,13 +478,14 @@ fun Screen(
             // tone-mapping/calibration are enabled; bypass 100% zero-copy when HDR passthrough has no Eyes-dependent effects!
             val needsMedia3Processor =
                 !isMvc3d &&
+                    !aiStereoActive &&
                     !bypassEyesForHdrPassthrough &&
                     (hasActiveSpatialEffectsForEyes || toneMapDecision.needsEyesForColor)
             val transparentVideo =
                 shouldUseTransparentVideoMaterial(
-                    isMvc3d = isMvc3d,
+                    isMvc3d = isMvc3d || aiStereoActive,
                     featherActive = featherActive,
-                    usePureBlackZeroCopyVignette = usePureBlackZeroCopyVignette,
+                    usePureBlackZeroCopyVignette = if (aiStereoActive) false else usePureBlackZeroCopyVignette,
                 )
             val shaderTransfer =
                 if (toneMapDecision.useGpuToneMap) toneMapDecision.shaderTransfer
@@ -502,14 +508,32 @@ fun Screen(
                 needsMedia3Processor && shouldUseDolbyVisionFp16(hdrColor)
             val useDolbyVisionBt2020Scrgb =
                 needsMedia3Processor && shouldUseDolbyVisionScrgbLinear(hdrColor)
+            val aiToneTransfer =
+                if (hdrColor.isHdr && !hdrColor.codecToneMappedToSdr) hdrColor.effectiveTransfer
+                else ShaderTransfer.SDR
+            val aiToneBt2020 =
+                hdrColor.isHdr && !hdrColor.codecToneMappedToSdr && hdrColor.effectiveBt2020
+            val aiHdrPassthroughTransfer =
+                if (
+                    aiStereoActive &&
+                        colorMode == ColorMappingMode.PASSTHROUGH &&
+                        aiToneTransfer != ShaderTransfer.SDR
+                ) {
+                    aiToneTransfer
+                } else {
+                    ShaderTransfer.SDR
+                }
+            val aiHdrPassthroughBt2020 =
+                aiHdrPassthroughTransfer != ShaderTransfer.SDR && aiToneBt2020
 
             val featherNorm =
-                if (usePureBlackZeroCopyVignette) 0f else effectiveFeatherNormForGeometry
+                if (usePureBlackZeroCopyVignette && !aiStereoActive) 0f else effectiveFeatherNormForGeometry
             val vignetteFeatherNorm =
-                if (usePureBlackZeroCopyVignette) effectiveFeatherNormForGeometry else 0f
+                if (usePureBlackZeroCopyVignette && !aiStereoActive) effectiveFeatherNormForGeometry else 0f
 
             key(
                 surfaceModeKey,
+                aiStereoActive,
                 needsMedia3Processor,
                 needsEyesSwap,
                 transparentVideo,
@@ -518,10 +542,14 @@ fun Screen(
                 useDolbyVisionFp16,
                 useDolbyVisionBt2020Scrgb,
                 usePureBlackZeroCopyVignette,
+                aiToneTransfer,
+                aiToneBt2020,
+                aiHdrPassthroughTransfer,
             ) {
                 val videoEntity = remember { Entity() }
-                val vignetteEntity = remember { if (usePureBlackZeroCopyVignette) Entity() else null }
+                val vignetteEntity = remember { if (usePureBlackZeroCopyVignette && !aiStereoActive) Entity() else null }
                 val eyesRef = remember { arrayOfNulls<Eyes>(1) }
+                val aiStereoRef = remember { arrayOfNulls<AiStereoProcessor>(1) }
                 var activeSurface by remember { mutableStateOf<Surface?>(null) }
                 var entityInScene by remember { mutableStateOf(false) }
 
@@ -569,12 +597,33 @@ fun Screen(
                         rawAspect = rawBaseAspect,
                         passthroughBt2020 = hdrPassthroughBt2020,
                     )
+                    aiStereoRef[0]?.updateConfig(
+                        strength = p.aiStereoStrength,
+                        feather = featherNorm,
+                        corner = cornerNorm,
+                        sampleAmbientColor = glowActive || envTintActive,
+                        aspect = aspect,
+                        transfer = aiToneTransfer,
+                        bt2020 = aiToneBt2020,
+                        cropLeft = cropLeftFrac,
+                        cropTop = cropTopFrac,
+                        cropRight = cropRightFrac,
+                        cropBottom = cropBottomFrac,
+                        videoFps = videoFps,
+                    )
+                }
+
+                LaunchedEffect(aiStereoSeekEpoch) {
+                    if (aiStereoSeekEpoch > 0) {
+                        aiStereoRef[0]?.invalidateDepth()
+                    }
                 }
 
                 DisposableEffect(videoEntity) {
                     var texture: SurfaceRenderTexture? = null
                     var surface: Surface? = null
                     var eyes: Eyes? = null
+                    var aiStereo: AiStereoProcessor? = null
                     var vignetteTex: TextureResource? = null
                     var vignetteMat: UnlitMaterial? = null
                     var vignetteMesh: MeshResource? = null
@@ -617,10 +666,10 @@ fun Screen(
                                     "appliedDepth=(test=${runCatching { material.getDepthTest() }.getOrNull()},write=${runCatching { material.getDepthWrite() }.getOrNull()})")
                                     .format(cornerRadiusMeter),
                             )
-                            // Pre-size 3D MVC Full-Width SBS SurfaceRenderTexture (3840x1080, 3 buffers) from Frame 0
-                            // so native EGL never has to destroy & recreate the window surface mid-stream.
+                            // Pre-size 3D MVC and AI 2D-to-3D Full-Width SBS SurfaceRenderTexture (3840x1080, 3 buffers)
+                            // from Frame 0 so each eye receives full horizontal clarity without surface recreation.
                             val srt =
-                                if (isMvc3d) SurfaceRenderTexture(3840, 1080, 3)
+                                if (isMvc3d || aiStereoActive) SurfaceRenderTexture(3840, 1080, 3)
                                 else SurfaceRenderTexture()
                             texture = srt
                             srt.toGlobal()
@@ -741,7 +790,43 @@ fun Screen(
                                     "shaderTransfer=$shaderTransfer hdrPassthroughTransfer=$hdrPassthroughTransfer " +
                                     "dvFp16=$useDolbyVisionFp16 dvBt2020Scrgb=$useDolbyVisionBt2020Scrgb",
                             )
-                            if (needsMedia3Processor) {
+                            if (aiStereoActive) {
+                                onEyesSurfaceFormat?.invoke(null)
+                                aiStereo =
+                                    AiStereoProcessor(
+                                        context = ctx.applicationContext,
+                                        output = srf,
+                                        videoW = videoW.coerceAtLeast(16),
+                                        videoH = videoH.coerceAtLeast(16),
+                                        initialAspect = aspect,
+                                        initialStrength = p.aiStereoStrength,
+                                        initialFeather = featherNorm,
+                                        initialCorner = cornerNorm,
+                                        initialSampleAmbient = glowActive || envTintActive,
+                                        initialToneMapTransfer = aiToneTransfer,
+                                        initialToneMapBt2020 = aiToneBt2020,
+                                        hdrPassthroughTransfer = aiHdrPassthroughTransfer,
+                                        initialHdrPassthroughBt2020 = aiHdrPassthroughBt2020,
+                                        useDolbyVisionBt2020Scrgb = shouldUseDolbyVisionScrgbLinear(hdrColor),
+                                        initialCropLeft = cropLeftFrac,
+                                        initialCropTop = cropTopFrac,
+                                        initialCropRight = cropRightFrac,
+                                        initialCropBottom = cropBottomFrac,
+                                        initialVideoFps = videoFps,
+                                        onStats = { st -> onAiStereoStats?.invoke(st) },
+                                        onAmbientPalette = { pal -> rawAmbientRef.set(pal) },
+                                        onAmbientField = { field -> rawAmbientFieldRef.set(field) },
+                                        onInitFailure = { reason -> onAiStereoFailure?.invoke(reason) },
+                                    ) {
+                                        if (it == null) {
+                                            if (onAiStereoFailure == null) failed()
+                                        } else {
+                                            activeSurface = it
+                                        }
+                                    }
+                                aiStereoRef[0] = aiStereo
+                            } else if (needsMedia3Processor) {
+                                onAiStereoStats?.invoke(null)
                                 eyes =
                                     Eyes(
                                         output = srf,
@@ -776,6 +861,7 @@ fun Screen(
                                 eyesRef[0] = eyes
                             } else {
                                 onEyesSurfaceFormat?.invoke(null)
+                                onAiStereoStats?.invoke(null)
                                 activeSurface = srf
                             }
                         }
@@ -786,6 +872,9 @@ fun Screen(
                         entityInScene = false
                         ready(null)
                         eyesRef[0] = null
+                        aiStereoRef[0] = null
+                        onAiStereoStats?.invoke(null)
+                        runCatching { aiStereo?.close() }
                         runCatching { eyes?.close() }
                         runCatching { surface?.release() }
                         runCatching { vignetteEntity?.destroy() }
@@ -801,6 +890,7 @@ fun Screen(
                 LaunchedEffect(
                     videoEntity,
                     entityInScene,
+                    aiStereoActive,
                     needsMedia3Processor,
                     videoW,
                     videoH,
@@ -813,7 +903,7 @@ fun Screen(
                     if (!entityInScene) return@LaunchedEffect
                     runCatching {
                         val vc = videoEntity.components[VideoComponent::class.java] ?: return@LaunchedEffect
-                        if (!needsMedia3Processor) {
+                        if (!needsMedia3Processor && !aiStereoActive) {
                             val pxRect =
                                 computeVideoTrimMarginRect(
                                     videoW = videoW,

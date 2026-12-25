@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-set -eu
+set -euo pipefail
 
 # Deterministic PureVideo release verification gate:
-# 1. Runs offline JVM unit tests (CoreTest) and archives XML
+# 1. Runs offline release JVM unit tests (CoreTest) and archives XML
 # 2. Verifies aapt2 badging (package, SDK, versionCode/versionName)
 # 3. Verifies APK Signature Scheme v3 via apksigner
 # 4. Verifies 16 KiB ZIP alignment via zipalign -c -P 16 4
@@ -26,9 +26,9 @@ NDK_READELF="$(find "$SDK_ROOT"/ndk -name 'llvm-readelf' | sort -V | tail -n 1)"
 mkdir -p "$EVID"
 
 if [ "$SKIP_TESTS" -eq 0 ]; then
-  echo "=== [1/5] JVM Unit Tests (CoreTest, offline) ==="
-  (cd "$ROOT" && ./gradlew :app:testDebugUnitTest --offline)
-  cp "$ROOT/app/build/test-results/testDebugUnitTest/TEST-dev.njzy.purevideo.CoreTest.xml" \
+  echo "=== [1/5] Release JVM Unit Tests (CoreTest, offline) ==="
+  (cd "$ROOT" && ./gradlew :app:testReleaseUnitTest --offline)
+  cp "$ROOT/app/build/test-results/testReleaseUnitTest/TEST-dev.njzy.purevideo.CoreTest.xml" \
      "$EVID/TEST-dev.njzy.purevideo.CoreTest.xml"
   grep -E '<testsuite ' "$EVID/TEST-dev.njzy.purevideo.CoreTest.xml"
 else
@@ -37,6 +37,10 @@ fi
 
 if [ ! -f "$APK" ]; then
   echo "ERROR: Release APK not found at $APK. Run: ./gradlew :app:assembleRelease --offline" >&2
+  exit 1
+fi
+if [ -z "$NDK_READELF" ] || [ ! -x "$NDK_READELF" ]; then
+  echo "ERROR: llvm-readelf not found under $SDK_ROOT/ndk" >&2
   exit 1
 fi
 

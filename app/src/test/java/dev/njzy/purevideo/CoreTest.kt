@@ -9494,4 +9494,211 @@ class CoreTest {
         assertTrue("lane 0 should sit in the lower half of the strip (${lane0.topY})", lane0.topY > 280f)
         assertTrue("lane 1 should stack above lane 0 (${lane1.topY} < ${lane0.topY})", lane1.topY < lane0.topY)
     }
+
+    @Test
+    fun mono2StereoPlanFrameRateMetadataAndPrefsContracts() {
+        // 1. Decode plan mirrors the B3110 system player's size policy.
+        val hd = dev.njzy.purevideo.player.stereo.resolveMono2StereoDecodePlan(1920, 1080, 60f)!!
+        assertEquals(1920, hd.inputWidth)
+        assertEquals(1080, hd.inputHeight)
+        assertEquals(3840, hd.outputWidth)
+        assertEquals(1080, hd.outputHeight)
+
+        val highFps4k = dev.njzy.purevideo.player.stereo.resolveMono2StereoDecodePlan(3840, 2160, 60f)!!
+        assertEquals(2560, highFps4k.inputWidth)
+        assertEquals(1440, highFps4k.inputHeight)
+        assertEquals(5120, highFps4k.outputWidth)
+        assertEquals(1440, highFps4k.outputHeight)
+
+        val cinema4k = dev.njzy.purevideo.player.stereo.resolveMono2StereoDecodePlan(3840, 2160, 24f)!!
+        assertEquals(3840, cinema4k.inputWidth)
+        assertEquals(2160, cinema4k.inputHeight)
+        assertEquals(7680, cinema4k.outputWidth)
+        assertNull(dev.njzy.purevideo.player.stereo.resolveMono2StereoDecodePlan(4097, 1080, 30f))
+        assertNull(dev.njzy.purevideo.player.stereo.resolveMono2StereoDecodePlan(4096, 4096, 24f))
+
+        // 2. DECODER_TRACK is positive; TIMESTAMP_STATISTICS is negative; both cap at 60.
+        val fpsSource = dev.njzy.purevideo.player.stereo.Mono2StereoFrameRateSource::class
+        val decoder = dev.njzy.purevideo.player.stereo.Mono2StereoFrameRateSource.DECODER_TRACK
+        val timestamps = dev.njzy.purevideo.player.stereo.Mono2StereoFrameRateSource.TIMESTAMP_STATISTICS
+        val unknown = dev.njzy.purevideo.player.stereo.Mono2StereoFrameRateSource.UNKNOWN
+        assertEquals(30f, dev.njzy.purevideo.player.stereo.resolveMono2StereoAlgorithmFrameRate(30f, decoder), 0.001f)
+        assertEquals(60f, dev.njzy.purevideo.player.stereo.resolveMono2StereoAlgorithmFrameRate(120f, decoder), 0.001f)
+        assertEquals(30f, dev.njzy.purevideo.player.stereo.resolveMono2StereoAlgorithmFrameRate(Float.NaN, decoder), 0.001f)
+        assertEquals(-30f, dev.njzy.purevideo.player.stereo.resolveMono2StereoAlgorithmFrameRate(30f, timestamps), 0.001f)
+        assertEquals(-60f, dev.njzy.purevideo.player.stereo.resolveMono2StereoAlgorithmFrameRate(120f, timestamps), 0.001f)
+        assertEquals(-30f, dev.njzy.purevideo.player.stereo.resolveMono2StereoAlgorithmFrameRate(Float.NaN, timestamps), 0.001f)
+        assertEquals(-30f, dev.njzy.purevideo.player.stereo.resolveMono2StereoAlgorithmFrameRate(60f, unknown), 0.001f)
+        assertTrue(!fpsSource.simpleName.isNullOrBlank())
+
+        // 3. Timestamp detector completes after >=1 second / >=10 frames and aligns standard rates.
+        val detector = dev.njzy.purevideo.player.stereo.Mono2StereoFrameRateDetector()
+        var detected: Float? = null
+        var ts = 1_000_000_000L
+        repeat(40) {
+            detected = detector.addTimestamp(ts)
+            ts += 33_333_333L
+        }
+        assertEquals(30f, detected ?: 0f, 0.05f)
+        detector.reset()
+        detector.addTimestamp(1_000_000_000L)
+        detector.addTimestamp(900_000_000L)
+        assertNull(detector.detectedFps)
+        assertNull(detector.addTimestamp(0L))
+
+        // 4. Metadata JSON carries data space / HDR type / static metadata / decoder fps.
+        val staticHdr = org.json.JSONObject().put("max_luminance", 1000).put("min_luminance", 0.005)
+        val metadata =
+            dev.njzy.purevideo.player.stereo.buildMono2StereoMetadataJson(
+                timestampNs = 123_456_789L,
+                cropRect = null,
+                dataSpace = 0,
+                transform = 0,
+                sourceFps = 30f,
+                sourceFpsSource = decoder,
+                inputTransferHint = ShaderTransfer.PQ,
+                inputBt2020Hint = true,
+                staticHdrMetadata = staticHdr,
+            )
+        val obj = org.json.JSONObject(metadata)
+        assertEquals(123_456_789L, obj.getLong("display_timestamp"))
+        assertEquals(30.0, obj.getDouble("source_frame_rate"), 0.001)
+        assertEquals("DECODER_TRACK", obj.getString("source_frame_rate_source"))
+        val expectedDs =
+            android.hardware.DataSpace.STANDARD_BT2020 or
+                android.hardware.DataSpace.TRANSFER_ST2084 or
+                android.hardware.DataSpace.RANGE_FULL
+        assertEquals(expectedDs, obj.getInt("data_space"))
+        assertEquals("HDR10", obj.getJSONObject("hdr").getString("type"))
+        assertEquals(1000, obj.getJSONObject("hdr").getJSONObject("static_metadata").getInt("max_luminance"))
+
+        // 5. Three native stereo strengths map to system mode values 1 / 2 / 3.
+        assertEquals(1f, dev.njzy.purevideo.player.stereo.AiStereoProcessor.resolveNativeStereoMode(0.20f))
+        assertEquals(2f, dev.njzy.purevideo.player.stereo.AiStereoProcessor.resolveNativeStereoMode(0.50f))
+        assertEquals(3f, dev.njzy.purevideo.player.stereo.AiStereoProcessor.resolveNativeStereoMode(0.90f))
+
+        // 6. Tier 1 vs Tier 3 Prefs contract (aiStereoEnabled resets OFF; settings persist & clamp)
+        val legacy =
+            parseGlobalCinemaPrefsJson(
+                """{"size":30.0,"pureBlack":true,"aiStereoPopOut":0.25,"aiStereoQuality":1}""",
+            )!!
+        assertFalse(legacy.aiStereoFeatureEnabled)
+        assertEquals(0.50f, legacy.aiStereoStrength, 0.001f)
+
+        val edited = Prefs(aiStereoFeatureEnabled = true, aiStereoEnabled = true, aiStereoStrength = 0.72f)
+        val extracted = extractGlobalCinemaPrefs(edited)
+        val reopened =
+            resolveOpenedVideoPrefs(
+                savedVideo = null,
+                global = extracted,
+                isBili = false,
+                defaultPos = 0L,
+                detectedStereo = StereoAutoDetect("2D", swapEyes = false, autoRightFirst = false, detectedFromMetadata = false),
+            )
+        assertTrue("aiStereoFeatureEnabled is Tier 3 and persists globally", reopened.aiStereoFeatureEnabled)
+        assertFalse("aiStereoEnabled is Tier 1 and must reset OFF on open", reopened.aiStereoEnabled)
+        assertEquals(0.72f, reopened.aiStereoStrength, 0.001f)
+    }
+
+    @Test
+    fun mono2StereoModelStoreExtractsAnyVersionAndRefreshesCache() {
+        val root = java.nio.file.Files.createTempDirectory("pv_model_store_test").toFile()
+        try {
+            fun writeApk(
+                file: java.io.File,
+                version: String?,
+                modelBytes: ByteArray,
+                includeExtra: Boolean = false,
+            ) {
+                java.util.zip.ZipOutputStream(file.outputStream().buffered()).use { zip ->
+                    fun putEntry(name: String, bytes: ByteArray) {
+                        zip.putNextEntry(java.util.zip.ZipEntry(name))
+                        zip.write(bytes)
+                        zip.closeEntry()
+                    }
+                    if (version != null) {
+                        putEntry("assets/mono2stereo/version.txt", "$version\n".toByteArray())
+                    }
+                    putEntry("assets/mono2stereo/mono2stereo_sv_module.cpt", modelBytes)
+                    putEntry(
+                        "assets/mono2stereo/encoder/custom.bin",
+                        "nested-${modelBytes.size}".toByteArray(),
+                    )
+                    if (includeExtra) {
+                        putEntry("assets/mono2stereo/extra/new.cpt2", "extra".toByteArray())
+                    }
+                    putEntry("assets/unrelated.txt", "ignore".toByteArray())
+                }
+            }
+
+            val store = dev.njzy.purevideo.player.stereo.Mono2StereoModelStore
+            val apk = java.io.File(root, "player.apk")
+            writeApk(apk, "99.1.0", "model-v1".toByteArray())
+            val target = java.io.File(root, "cache/mono2stereo")
+            assertFalse(store.isModelDirUsable(target))
+            assertEquals("99.1.0", store.readApkVersion(apk))
+            assertTrue(store.prepareFromApk(apk, target))
+            assertTrue(store.isModelDirUsable(target))
+            assertEquals("99.1.0", store.readDirVersion(target))
+            assertEquals("model-v1", java.io.File(target, "mono2stereo_sv_module.cpt").readText())
+            assertEquals(
+                "nested-8",
+                java.io.File(target, "encoder/custom.bin").readText(),
+            )
+            assertFalse(java.io.File(target, "assets/unrelated.txt").exists())
+
+            apk.delete()
+            assertTrue("cached model remains usable without source APK", store.isModelDirUsable(target))
+            assertFalse("missing APK cannot confirm a source snapshot", store.prepareFromApk(apk, target))
+            assertTrue(store.isModelDirUsable(target))
+
+            writeApk(apk, "100.0.0", "model-v2-long".toByteArray(), includeExtra = true)
+            assertTrue(store.prepareFromApk(apk, target))
+            assertEquals("100.0.0", store.readDirVersion(target))
+            assertEquals("model-v2-long", java.io.File(target, "mono2stereo_sv_module.cpt").readText())
+            assertEquals("extra", java.io.File(target, "extra/new.cpt2").readText())
+
+            val noVersionApk = java.io.File(root, "no-version.apk")
+            writeApk(noVersionApk, null, "model-v3".toByteArray())
+            assertTrue(store.prepareFromApk(noVersionApk, target))
+            assertNull(store.readDirVersion(target))
+            assertEquals("model-v3", java.io.File(target, "mono2stereo_sv_module.cpt").readText())
+            assertFalse(java.io.File(target, "extra/new.cpt2").exists())
+
+            val emptyApk = java.io.File(root, "empty.apk")
+            java.util.zip.ZipOutputStream(emptyApk.outputStream().buffered()).use { zip ->
+                zip.putNextEntry(java.util.zip.ZipEntry("assets/mono2stereo/version.txt"))
+                zip.write("1.0.0".toByteArray())
+                zip.closeEntry()
+            }
+            assertFalse(store.prepareFromApk(emptyApk, target))
+            assertEquals("model-v3", java.io.File(target, "mono2stereo_sv_module.cpt").readText())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun mono2StereoModelStoreRejectsUnsafeArchiveEntries() {
+        val root = java.nio.file.Files.createTempDirectory("pv_model_store_safe_test").toFile()
+        try {
+            val apk = java.io.File(root, "unsafe.apk")
+            java.util.zip.ZipOutputStream(apk.outputStream().buffered()).use { zip ->
+                fun putEntry(name: String, bytes: ByteArray) {
+                    zip.putNextEntry(java.util.zip.ZipEntry(name))
+                    zip.write(bytes)
+                    zip.closeEntry()
+                }
+                putEntry("assets/mono2stereo/mono2stereo_sv_module.cpt", "config".toByteArray())
+                putEntry("assets/mono2stereo/../escape.txt", "escape".toByteArray())
+            }
+            val store = dev.njzy.purevideo.player.stereo.Mono2StereoModelStore
+            val target = java.io.File(root, "cache/mono2stereo")
+            assertFalse(store.prepareFromApk(apk, target))
+            assertFalse(store.isModelDirUsable(target))
+            assertFalse(java.io.File(root, "cache/escape.txt").exists())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
 }

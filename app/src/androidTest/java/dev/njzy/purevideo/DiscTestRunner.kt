@@ -24,8 +24,11 @@ import kotlin.concurrent.thread
 import kotlin.math.abs
 
 class DiscTestRunner : Instrumentation() {
+    private var launchArgs: Bundle? = null
+
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
+        launchArgs = arguments
         start()
     }
 
@@ -116,6 +119,10 @@ class DiscTestRunner : Instrumentation() {
     }
 
     override fun onStart() {
+        if (launchArgs?.getString("mode") == "ai_stereo") {
+            runAiStereoDeviceTest(this, launchArgs)
+            return
+        }
         val result = Bundle()
         var status = Activity.RESULT_CANCELED
         var stage = "read fixture"

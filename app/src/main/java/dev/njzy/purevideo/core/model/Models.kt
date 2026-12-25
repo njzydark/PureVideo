@@ -762,7 +762,11 @@ data class Prefs(
     val stereoDisparity: Float = 0f,
     // Playback rate (0.5x..2.5x, default 1.0x; never persisted, only carried in-memory across episode switches)
     val playSpeed: Float = 1.0f,
+    // Real-time 2D-to-3D (B3110 native Mono2Stereo); Tier 1 session-only (always resets OFF on open)
+    val aiStereoEnabled: Boolean = false,
     // --- Tier 3: Global persisted preferences (`GlobalCinemaPrefs`, shared across videos & restarts) ---
+    val aiStereoFeatureEnabled: Boolean = false,
+    val aiStereoStrength: Float = 0.50f,
     val size: Float = DEFAULT_SUBTITLE_SIZE_SP,
     val color: Int = 0,
     val outline: Boolean = true,
@@ -1055,6 +1059,8 @@ data class GlobalCinemaPrefs(
     val assRichRender: Boolean = true,
     val autoPauseOnDoff: Boolean = true,
     val subtitleStyleVersion: Int = CURRENT_SUBTITLE_STYLE_VERSION,
+    val aiStereoFeatureEnabled: Boolean = false,
+    val aiStereoStrength: Float = 0.50f,
 )
 
 /**
@@ -1116,6 +1122,14 @@ fun parseGlobalCinemaPrefsJson(
                 if (jsonObj.has("autoPauseOnDoff") && !jsonObj.get("autoPauseOnDoff").isJsonNull)
                     parsed.autoPauseOnDoff
                 else true,
+            aiStereoFeatureEnabled =
+                if (jsonObj.has("aiStereoFeatureEnabled") && !jsonObj.get("aiStereoFeatureEnabled").isJsonNull)
+                    parsed.aiStereoFeatureEnabled
+                else false,
+            aiStereoStrength =
+                if (jsonObj.has("aiStereoStrength") && !jsonObj.get("aiStereoStrength").isJsonNull)
+                    parsed.aiStereoStrength
+                else 0.50f,
         )
     return sanitizeGlobalCinemaPrefs(resolved)
 }
@@ -1157,6 +1171,8 @@ fun sanitizeGlobalCinemaPrefs(g: GlobalCinemaPrefs): GlobalCinemaPrefs =
         assRichRender = g.assRichRender,
         autoPauseOnDoff = g.autoPauseOnDoff,
         subtitleStyleVersion = CURRENT_SUBTITLE_STYLE_VERSION,
+        aiStereoFeatureEnabled = g.aiStereoFeatureEnabled,
+        aiStereoStrength = clampFinite(g.aiStereoStrength, 0.50f, 0.10f, 1.0f),
     )
 
 fun extractGlobalCinemaPrefs(
@@ -1197,6 +1213,8 @@ fun extractGlobalCinemaPrefs(
             autoPlayNext = p.autoPlayNext,
             assRichRender = p.assRichRender,
             autoPauseOnDoff = p.autoPauseOnDoff,
+            aiStereoFeatureEnabled = p.aiStereoFeatureEnabled,
+            aiStereoStrength = p.aiStereoStrength,
         )
     )
 
@@ -1230,7 +1248,10 @@ fun applyGlobalCinemaPrefs(
         mvcAutoCrop = DEFAULT_MVC_AUTO_CROP_PREF,
         stereoDisparity = 0f,
         playSpeed = 1.0f,
+        aiStereoEnabled = false,
         // Tier 3: global cinema preferences
+        aiStereoFeatureEnabled = g.aiStereoFeatureEnabled,
+        aiStereoStrength = g.aiStereoStrength,
         size = g.size,
         color = g.color,
         outline = g.outline,

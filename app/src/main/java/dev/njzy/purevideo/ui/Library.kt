@@ -205,6 +205,8 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         private set
     var autoPauseOnDoff by mutableStateOf(vault.readGlobalCinemaPrefs()?.autoPauseOnDoff ?: true)
         private set
+    var aiStereoFeatureEnabled by mutableStateOf(vault.readGlobalCinemaPrefs()?.aiStereoFeatureEnabled ?: false)
+        private set
 
     /**
      * Cross-screen Bilibili interaction cache (`"$sourceId:$bvid"` -> [EntryInteractionState])
@@ -240,6 +242,13 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         autoPauseOnDoff = enabled
         val existing = vault.readGlobalCinemaPrefs() ?: GlobalCinemaPrefs()
         vault.writeGlobalCinemaPrefs(existing.copy(autoPauseOnDoff = enabled))
+    }
+
+    fun updateAiStereoFeatureEnabled(enabled: Boolean) {
+        if (aiStereoFeatureEnabled == enabled) return
+        aiStereoFeatureEnabled = enabled
+        val existing = vault.readGlobalCinemaPrefs() ?: GlobalCinemaPrefs()
+        vault.writeGlobalCinemaPrefs(existing.copy(aiStereoFeatureEnabled = enabled))
     }
 
     fun selectFileViewMode(mode: FileViewMode) {

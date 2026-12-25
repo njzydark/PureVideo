@@ -487,6 +487,40 @@ fun Dialogs(l: Library, local: () -> Unit) {
 
                     "扫码登录" -> Qr(l)
 
+                    "AI 实验室" -> {
+                        PVText(
+                            "实时 2D 转 3D 使用 B3110 系统原生 Mono2Stereo 管线，首次开启时从系统播放器自动提取模型，无需联网下载。关闭时不占用播放管线。",
+                            style = PicoTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                            color = PVColors.textTertiary,
+                            maxLines = 3,
+                        )
+                        HairlineHorizontalDivider()
+                        ObsidianSectionHeader("实时 2D 转 3D（原生 Mono2Stereo）")
+                        SettingToggleRow(
+                            title = "启用实时 2D 转 3D 功能",
+                            subtitle =
+                                if (l.aiStereoFeatureEnabled) "已开启 · 播放 2D 视频时可在右侧「银幕」面板随时切换与调节"
+                                else "开启后将在播放器「银幕」面板提供实时 2D 转 3D 开关与柔和/标准/强烈三档强度",
+                            checked = l.aiStereoFeatureEnabled,
+                        ) { enabled ->
+                            l.updateAiStereoFeatureEnabled(enabled)
+                        }
+                        PVText(
+                            "系统播放器同款 Mono2Stereo 管线与模型自动提取已集成，支持 HDR10 / HLG / Dolby Vision 直通，并与 PureVideo 羽化、圆角、环境光与柔光叠加。",
+                            style = PicoTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                            color = PVColors.textSecondary,
+                            maxLines = 4,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Pill(name = "返回设置", compact = true) {
+                                l.modal("设置")
+                            }
+                        }
+                    }
+
                     "设置" -> {
                         val ctx = LocalContext.current
                         val versionName =
@@ -547,6 +581,19 @@ fun Dialogs(l: Library, local: () -> Unit) {
                         ) { enabled ->
                             l.updateAutoPauseOnDoff(enabled)
                         }
+
+                        Spacer(Modifier.height(2.dp))
+                        HairlineHorizontalDivider()
+                        ObsidianSectionHeader("AI 实验室")
+                        val aiLabSub =
+                            if (l.aiStereoFeatureEnabled) "实时 2D 转 3D 已开启 · 系统原生 Mono2Stereo"
+                            else "系统原生 Mono2Stereo · HDR 与羽化柔光"
+                        SheetRowItem(
+                            "AI 实验室",
+                            aiLabSub,
+                            PVIcons.QualitySpark,
+                            onClick = { l.modal("AI 实验室") },
+                        )
 
                         Spacer(Modifier.height(2.dp))
                         HairlineHorizontalDivider()

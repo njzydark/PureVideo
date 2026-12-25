@@ -64,6 +64,23 @@
 -keep class dev.njzy.purevideo.MainKt { *; }
 -keep class dev.njzy.purevideo.platform.** { *; }
 
+# Keep B3110 native Mono2Stereo JNI entry points and callback interfaces
+-keep class com.ss.android.spatial.videoplayer.mono2stereo.** { *; }
+-keep class dev.njzy.purevideo.player.stereo.AiStereoProcessor { *; }
+-keep class dev.njzy.purevideo.player.stereo.AiStereoLiveStats { *; }
+
+# Keep release-app entry points used by androidTest instrumentation
+-keep class dev.njzy.purevideo.core.storage.Vault { *; }
+-keep class dev.njzy.purevideo.core.source.Emby { *; }
+-keep class dev.njzy.purevideo.core.source.HttpKt { *; }
+-keep class dev.njzy.purevideo.player.MediaKt { *; }
+-keep class dev.njzy.purevideo.player.VideoColorPolicyKt { *; }
+-keep class dev.njzy.purevideo.player.HdrColorInfo { *; }
+-keep class dev.njzy.purevideo.player.ShaderTransfer { *; }
+-keep class dev.njzy.purevideo.ui.Rgb { *; }
+-keep class dev.njzy.purevideo.ui.EdgePalette { *; }
+-keep class dev.njzy.purevideo.ui.AmbientField { *; }
+
 # Keep all native methods across all classes
 -keepclasseswithmembernames,includedescriptorclasses class * {
     native <methods>;
