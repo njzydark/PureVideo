@@ -35,6 +35,7 @@ import com.pico.spatial.ui.foundation.hover.SpatialHoverEffectGroup
 import com.pico.spatial.ui.foundation.hover.spatialHoverEffect
 import com.pico.spatial.ui.foundation.hover.spatialHoverEffectGroup
 import com.pico.spatial.ui.foundation.hover.tween
+import dev.njzy.purevideo.BuildConfig
 import dev.njzy.purevideo.core.model.*
 import dev.njzy.purevideo.core.offline.OfflineStatus
 import dev.njzy.purevideo.core.source.*
@@ -131,6 +132,82 @@ fun Field(
 }
 
 /**
+ * Single-layer neutral smoked-glass quick action tile for the 2×2 Settings → Tools grid.
+ * Strictly places `.spatialHoverEffect` before `.clip`/`.background`/`.border`, maintains
+ * >= 58 dp height for comfortable eye-gaze targeting, and uses zero nested `backgroundMaterial`.
+ */
+@Composable
+private fun SettingsQuickActionTile(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val cardShape = RoundedCornerShape(16.dp)
+    val group = remember { SpatialHoverEffectGroup.obtain() }
+    Box(
+        modifier
+            .heightIn(min = 58.dp)
+            .spatialHoverEffectGroup(group)
+            .silentClick(title, onClick)
+            .spatialHoverEffect {
+                animation(tween(durationMillis = 145, easing = FastOutSlowInEasing)) {
+                    scale(if (it.isActive) 1.025f else 1f)
+                }
+            }
+            .clip(cardShape)
+            .background(Color.White.copy(alpha = 0.065f))
+            .border(BorderStroke(0.75.dp, PVColors.borderHairline), cardShape),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Box(
+            Modifier.matchParentSize()
+                .spatialHoverEffect {
+                    animation(tween(durationMillis = 140, easing = FastOutSlowInEasing)) {
+                        alpha(if (it.isActive) 1f else 0f)
+                    }
+                }
+                .clip(cardShape)
+                .background(Color.White.copy(alpha = 0.11f))
+                .border(BorderStroke(0.75.dp, Color.White.copy(alpha = 0.28f)), cardShape)
+        )
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 13.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(11.dp),
+        ) {
+            Box(
+                Modifier.size(34.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color.White.copy(alpha = 0.08f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Glyph(icon, color = PVColors.textPrimary.copy(alpha = 0.90f), size = 18.dp)
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                PVText(
+                    title,
+                    style =
+                        PicoTheme.typography.titleSmall.copy(
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                    color = PVColors.textPrimary,
+                    maxLines = 1,
+                )
+                PVText(
+                    subtitle,
+                    style = PicoTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
+                    color = PVColors.textTertiary,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+/**
  * Unified Dark Obsidian Sheet Row:
  * Zero nested grey boxes — frameless clean rows separated by 0.5dp hairlines,
  * restrained Color.White.copy(0.12f) selected tint, and hover-only soft highlight.
@@ -139,7 +216,7 @@ fun Field(
 private fun SheetRowItem(
     title: String,
     subtitle: String? = null,
-    icon: ImageVector,
+    icon: ImageVector? = null,
     selected: Boolean = false,
     showTopDivider: Boolean = false,
     onClick: () -> Unit,
@@ -174,38 +251,44 @@ private fun SheetRowItem(
                 )
             }
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 11.dp),
+                Modifier.fillMaxWidth()
+                    .padding(
+                        horizontal = if (icon != null) 12.dp else 8.dp,
+                        vertical = if (icon != null) 11.dp else 9.dp,
+                    ),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(13.dp),
             ) {
-                Box(
-                    Modifier.size(34.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(if (selected) Color.White.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.06f)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Glyph(
-                        icon,
-                        color = if (selected) Color.White else PVColors.textSecondary,
-                        size = 18.dp,
-                    )
+                if (icon != null) {
+                    Box(
+                        Modifier.size(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (selected) Color.White.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.06f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Glyph(
+                            icon,
+                            color = if (selected) Color.White else PVColors.textSecondary,
+                            size = 18.dp,
+                        )
+                    }
                 }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     PVText(
                         title,
                         style =
                             PicoTheme.typography.titleSmall.copy(
-                                fontSize = 15.sp,
+                                fontSize = if (icon != null) 15.sp else 14.sp,
                                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                             ),
-                        color = if (selected) Color.White else PVColors.textPrimary.copy(alpha = 0.92f),
+                        color = if (selected) Color.White else PVColors.textPrimary.copy(alpha = 0.94f),
                         maxLines = 2,
                     )
                     if (!subtitle.isNullOrBlank()) {
                         PVText(
                             subtitle,
-                            style = PicoTheme.typography.bodySmall.copy(fontSize = 12.5.sp),
-                            color = Color.White.copy(alpha = 0.62f),
+                            style = PicoTheme.typography.bodySmall.copy(fontSize = if (icon != null) 12.5.sp else 12.sp),
+                            color = if (icon != null) Color.White.copy(alpha = 0.62f) else PVColors.textTertiary,
                             maxLines = 2,
                         )
                     }
@@ -307,7 +390,20 @@ fun Dialogs(l: Library, local: () -> Unit) {
     ObsidianSheet(
         title = what.ifBlank { "无法加载" },
         onDismissRequest = { l.cancel() },
-        width = 468.dp,
+        width = if (what == "检查更新") 512.dp else 468.dp,
+        headerContent =
+            if (what == "设置") {
+                {
+                    ObsidianSegmentedControl(
+                        options = listOf("常用", "设置"),
+                        selectedIndex = l.settingsTab.coerceIn(0, 1),
+                        onSelect = { idx -> l.settingsTab = idx },
+                        modifier = Modifier.width(216.dp).align(Alignment.Center),
+                    )
+                }
+            } else {
+                null
+            },
     ) {
         Column(
             Modifier.fillMaxWidth()
@@ -487,39 +583,7 @@ fun Dialogs(l: Library, local: () -> Unit) {
 
                     "扫码登录" -> Qr(l)
 
-                    "AI 实验室" -> {
-                        PVText(
-                            "实时 2D 转 3D 使用 B3110 系统原生 Mono2Stereo 管线，首次开启时从系统播放器自动提取模型，无需联网下载。关闭时不占用播放管线。",
-                            style = PicoTheme.typography.bodySmall.copy(fontSize = 12.sp),
-                            color = PVColors.textTertiary,
-                            maxLines = 3,
-                        )
-                        HairlineHorizontalDivider()
-                        ObsidianSectionHeader("实时 2D 转 3D（原生 Mono2Stereo）")
-                        SettingToggleRow(
-                            title = "启用实时 2D 转 3D 功能",
-                            subtitle =
-                                if (l.aiStereoFeatureEnabled) "已开启 · 播放 2D 视频时可在右侧「银幕」面板随时切换与调节"
-                                else "开启后将在播放器「银幕」面板提供实时 2D 转 3D 开关与柔和/标准/强烈三档强度",
-                            checked = l.aiStereoFeatureEnabled,
-                        ) { enabled ->
-                            l.updateAiStereoFeatureEnabled(enabled)
-                        }
-                        PVText(
-                            "系统播放器同款 Mono2Stereo 管线与模型自动提取已集成，支持 HDR10 / HLG / Dolby Vision 直通，并与 PureVideo 羽化、圆角、环境光与柔光叠加。",
-                            style = PicoTheme.typography.bodySmall.copy(fontSize = 12.sp),
-                            color = PVColors.textSecondary,
-                            maxLines = 4,
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Pill(name = "返回设置", compact = true) {
-                                l.modal("设置")
-                            }
-                        }
-                    }
+                    "检查更新" -> if (BuildConfig.IN_APP_UPDATE_ENABLED) UpdateDetailsSheetContent(l)
 
                     "设置" -> {
                         val ctx = LocalContext.current
@@ -532,113 +596,214 @@ fun Dialogs(l: Library, local: () -> Unit) {
                                     ?.takeIf { it.isNotBlank() }
                                     ?: DEFAULT_PUREVIDEO_VERSION
                             }
-                        // Quick Tools (frameless hairline rows)
-                        ObsidianSectionHeader("快捷工具")
-                        Column(Modifier.fillMaxWidth()) {
-                            SheetRowItem("刷新当前页面", "重新获取当前视图最新内容", icons.Refresh) {
-                                l.cancel()
-                                l.refresh()
-                            }
-                            SheetRowItem("打开本机目录", "浏览本机视频与蓝光原盘 ISO", icons.Folder, showTopDivider = true, onClick = local)
-                            SheetRowItem("打开网络链接", "输入 HTTP(S) 直链、原盘 ISO 或 B 站 BV 号", icons.Link, showTopDivider = true) {
-                                l.modal("打开链接")
+                        val activeTab = l.settingsTab.coerceIn(0, 1)
+
+                        if (activeTab == 0) {
+                            // Tab 0: 常用（高频操作，2×2 快捷操作卡 + 媒体来源）
+                            ObsidianSectionHeader("快捷操作")
+                            Column(
+                                Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    SettingsQuickActionTile(
+                                        title = "刷新页面",
+                                        subtitle = "刷新当前内容",
+                                        icon = icons.Refresh,
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        l.cancel()
+                                        l.refresh()
+                                    }
+                                    SettingsQuickActionTile(
+                                        title = "本机目录",
+                                        subtitle = "选择并打开文件夹",
+                                        icon = icons.Folder,
+                                        modifier = Modifier.weight(1f),
+                                        onClick = local,
+                                    )
+                                }
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    SettingsQuickActionTile(
+                                        title = "网络链接",
+                                        subtitle = "网址或 B 站 BV 号",
+                                        icon = icons.Link,
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        l.modal("打开链接")
+                                    }
+                                    SettingsQuickActionTile(
+                                        title = "观看历史",
+                                        subtitle = "查看播放记录",
+                                        icon = icons.PlayCircle,
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        l.modal("观看历史")
+                                    }
+                                }
                             }
                             if (l.s.kind == Kind.BILI && l.s.id == "public") {
-                                SheetRowItem("哔哩哔哩扫码登录", "同步账号画质权限与弹幕体验", icons.QrCode, showTopDivider = true) {
+                                SheetRowItem(
+                                    "哔哩哔哩扫码登录",
+                                    "同步账号画质权限与弹幕体验",
+                                    icons.QrCode,
+                                    showTopDivider = true,
+                                ) {
                                     l.modal("扫码登录")
                                 }
                             }
-                            SheetRowItem("观看历史", "查看并续播当前来源的播放记录", icons.PlayCircle, showTopDivider = true) {
-                                l.modal("观看历史")
-                            }
-                            SheetRowItem("添加来源", "连接 Emby、Jellyfin、SMB、WebDAV 或本机目录", icons.Add, showTopDivider = true) {
-                                l.modal("添加来源")
-                            }
-                            if (l.s.isMediaServer) {
+
+                            Spacer(Modifier.height(2.dp))
+                            HairlineHorizontalDivider()
+                            ObsidianSectionHeader("媒体来源")
+                            Column(Modifier.fillMaxWidth()) {
                                 SheetRowItem(
-                                    "编辑当前来源",
-                                    "修改 ${l.s.name} 地址、凭据或客户端标识（${l.s.identitySummaryLabel()}）",
-                                    icons.Edit,
-                                    showTopDivider = true,
+                                    "添加来源",
+                                    "连接 Emby、Jellyfin、SMB、WebDAV 或本机目录",
+                                    icons.Add,
                                 ) {
-                                    l.modal("编辑来源")
+                                    l.modal("添加来源")
+                                }
+                                if (l.s.isMediaServer) {
+                                    SheetRowItem(
+                                        "编辑当前来源",
+                                        "修改 ${l.s.name} 地址、凭据或客户端标识（${l.s.identitySummaryLabel()}）",
+                                        icons.Edit,
+                                        showTopDivider = true,
+                                    ) {
+                                        l.modal("编辑来源")
+                                    }
+                                }
+                                if (l.s != l.guest && l.s != l.offlineSource) {
+                                    SheetRowItem(
+                                        "移除当前来源",
+                                        "移除 ${l.s.name} 及其加密凭据",
+                                        icons.Delete,
+                                        showTopDivider = true,
+                                    ) {
+                                        l.modal("移除来源")
+                                    }
                                 }
                             }
-                            if (l.s != l.guest && l.s != l.offlineSource) {
-                                SheetRowItem("移除当前来源", "移除 ${l.s.name} 及其加密凭据", icons.Delete, showTopDivider = true) {
-                                    l.modal("移除来源")
+                        } else {
+                            // Tab 1: 设置（低频系统配置，层次清晰）
+                            ObsidianSectionHeader("播放体验")
+                            Column(
+                                Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                SettingToggleRow(
+                                    title = "摘下头显自动暂停",
+                                    subtitle = "仅在取下头显或息屏时自动暂停，透视打开其他应用不中断",
+                                    checked = l.autoPauseOnDoff,
+                                ) { enabled ->
+                                    l.updateAutoPauseOnDoff(enabled)
+                                }
+                                SettingToggleRow(
+                                    title = "实时 2D 转 3D（实验）",
+                                    subtitle = "调用系统原生能力 · 开启后在播放页「银幕」面板切换与调节",
+                                    checked = l.aiStereoFeatureEnabled,
+                                ) { enabled ->
+                                    l.updateAiStereoFeatureEnabled(enabled)
                                 }
                             }
-                        }
 
-                        Spacer(Modifier.height(2.dp))
-                        HairlineHorizontalDivider()
-                        ObsidianSectionHeader("播放体验")
-                        SettingToggleRow(
-                            title = "摘下头显自动暂停",
-                            subtitle = "仅在取下头显或息屏时自动暂停，透视打开其他应用不中断",
-                            checked = l.autoPauseOnDoff,
-                        ) { enabled ->
-                            l.updateAutoPauseOnDoff(enabled)
-                        }
-
-                        Spacer(Modifier.height(2.dp))
-                        HairlineHorizontalDivider()
-                        ObsidianSectionHeader("AI 实验室")
-                        val aiLabSub =
-                            if (l.aiStereoFeatureEnabled) "实时 2D 转 3D 已开启 · 系统原生 Mono2Stereo"
-                            else "系统原生 Mono2Stereo · HDR 与羽化柔光"
-                        SheetRowItem(
-                            "AI 实验室",
-                            aiLabSub,
-                            PVIcons.QualitySpark,
-                            onClick = { l.modal("AI 实验室") },
-                        )
-
-                        Spacer(Modifier.height(2.dp))
-                        HairlineHorizontalDivider()
-                        ObsidianSectionHeader("主窗口尺寸预设（自由拖拽自动记忆）")
-                        val presets = listOf(1120, 1280, 1536)
-                        val savedW = l.browseWidthDp
-                        val savedH = l.browseHeightDp
-                        val matchedBrowseIdx =
-                            presets.indexOfFirst { kotlin.math.abs(it - savedW) <= 16 }
-                        ObsidianSegmentedControl(
-                            options = listOf("紧凑 1120", "标准 1280", "宽幅 1536"),
-                            selectedIndex = matchedBrowseIdx,
-                            onSelect = { idx ->
-                                l.setBrowseWindowPreset(presets[idx])
-                                l.cancel()
-                            },
-                        )
-                        PVText(
-                            if (matchedBrowseIdx >= 0) "当前 ${savedW}×${savedH} dp · 重启与退出播放自动恢复"
-                            else "已记忆自定义主窗口 ${savedW}×${savedH} dp · 重启自动恢复",
-                            style = PicoTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
-                            color = PVColors.textTertiary,
-                            maxLines = 1,
-                        )
-
-                        Spacer(Modifier.height(2.dp))
-                        Row(
-                            Modifier.fillMaxWidth().padding(top = 2.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
+                            Spacer(Modifier.height(2.dp))
+                            HairlineHorizontalDivider()
+                            ObsidianSectionHeader("主窗口尺寸预设")
+                            val presets = listOf(1120, 1280, 1536)
+                            val savedW = l.browseWidthDp
+                            val savedH = l.browseHeightDp
+                            val matchedBrowseIdx =
+                                presets.indexOfFirst { kotlin.math.abs(it - savedW) <= 16 }
+                            ObsidianSegmentedControl(
+                                options = listOf("紧凑 1120", "标准 1280", "宽幅 1536"),
+                                selectedIndex = matchedBrowseIdx,
+                                onSelect = { idx ->
+                                    l.setBrowseWindowPreset(presets[idx])
+                                    l.cancel()
+                                },
+                            )
                             PVText(
-                                "PureVideo · PICO OS 6 空间影院",
-                                style = PicoTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                                if (matchedBrowseIdx >= 0) "当前 ${savedW}×${savedH} dp · 自由拖拽自动记忆，重启自动恢复"
+                                else "已记忆自定义主窗口 ${savedW}×${savedH} dp · 重启自动恢复",
+                                style = PicoTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
                                 color = PVColors.textTertiary,
+                                maxLines = 1,
                             )
-                            PVText(
-                                "v$versionName",
-                                style =
-                                    PicoTheme.typography.labelMedium.copy(
-                                        fontSize = 12.sp,
-                                        fontFeatureSettings = "tnum",
-                                    ),
-                                color = PVColors.textMuted,
-                            )
+
+                            if (BuildConfig.IN_APP_UPDATE_ENABLED) {
+                                val updateEligible by l.updateManager.eligible.collectAsState()
+                                val updateState by l.updateManager.state.collectAsState()
+                                val autoCheckEnabled by l.updateManager.autoCheckEnabled.collectAsState()
+                                val soundEnabled by l.updateManager.soundEnabled.collectAsState()
+                                if (updateEligible) {
+                                    Spacer(Modifier.height(2.dp))
+                                    HairlineHorizontalDivider()
+                                    ObsidianSectionHeader("软件更新")
+                                    Column(
+                                        Modifier.fillMaxWidth(),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        SheetRowItem(
+                                            title = "检查更新",
+                                            subtitle = resolveUpdateSettingsSubtitle(updateState, versionName),
+                                            onClick = {
+                                                l.updateManager.clearNotice()
+                                                l.modal("检查更新")
+                                                if (
+                                                    updateState is dev.njzy.purevideo.core.update.AppUpdateState.Idle ||
+                                                        updateState is dev.njzy.purevideo.core.update.AppUpdateState.UpToDate ||
+                                                        updateState is dev.njzy.purevideo.core.update.AppUpdateState.Error
+                                                ) {
+                                                    l.updateManager.checkForUpdate(manual = true)
+                                                }
+                                            },
+                                        )
+                                        SettingToggleRow(
+                                            title = "自动检查更新",
+                                            subtitle = "进入片库后静默检测新版本",
+                                            checked = autoCheckEnabled,
+                                            onCheckedChange = { l.updateManager.setAutoCheckEnabled(it) },
+                                        )
+                                        SettingToggleRow(
+                                            title = "新版本提示音",
+                                            subtitle = "首次发现新版本时轻响提示",
+                                            checked = soundEnabled,
+                                            onCheckedChange = { l.updateManager.setSoundEnabled(it) },
+                                        )
+                                    }
+                                }
+                            }
+
+                            Spacer(Modifier.height(2.dp))
+                            HairlineHorizontalDivider()
+                            Row(
+                                Modifier.fillMaxWidth().padding(top = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                PVText(
+                                    "PureVideo · PICO OS 6 空间影院",
+                                    style = PicoTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                                    color = PVColors.textTertiary,
+                                )
+                                PVText(
+                                    "v$versionName",
+                                    style =
+                                        PicoTheme.typography.labelMedium.copy(
+                                            fontSize = 12.sp,
+                                            fontFeatureSettings = "tnum",
+                                        ),
+                                    color = PVColors.textMuted,
+                                )
+                            }
                         }
                     }
 

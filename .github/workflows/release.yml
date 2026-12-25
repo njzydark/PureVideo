@@ -125,7 +125,7 @@ jobs:
       - name: Run release unit tests & build signed APK
         run: |
           chmod +x gradlew
-          ./gradlew :app:testReleaseUnitTest :app:assembleRelease --stacktrace
+          ./gradlew :app:testReleaseUnitTest :app:assembleRelease -Ppurevideo.selfUpdate=true --stacktrace
 
       - name: Verify signature, 16 KiB alignment & stage artifacts
         env:
@@ -146,6 +146,14 @@ jobs:
 
           echo "=== aapt2 badging ==="
           "${BT}/aapt2" dump badging "${APK}" | sed -n '1,3p'
+
+          echo "=== aapt2 permissions (self-update gate) ==="
+          PERMS_OUT="$("${BT}/aapt2" dump permissions "${APK}")"
+          echo "${PERMS_OUT}"
+          if ! grep -q "android.permission.REQUEST_INSTALL_PACKAGES" <<< "${PERMS_OUT}"; then
+            echo "::error::Official open-source Release APK must declare android.permission.REQUEST_INSTALL_PACKAGES."
+            exit 1
+          fi
 
           echo "=== apksigner verify ==="
           VERIFY_OUT="$("${BT}/apksigner" verify --verbose --min-sdk-version 35 --print-certs "${APK}")"

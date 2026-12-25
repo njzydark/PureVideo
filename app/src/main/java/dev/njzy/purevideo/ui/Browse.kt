@@ -52,7 +52,10 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -84,10 +87,14 @@ import com.pico.spatial.ui.platform.containers.WindowContainerScope
 import com.pico.spatial.ui.platform.resize.CaptionBarType
 import com.pico.spatial.ui.platform.resize.ContainerResizeRestriction
 import com.pico.spatial.ui.platform.resize.SpatialContainerUtils
+import dev.njzy.purevideo.BuildConfig
 import dev.njzy.purevideo.core.model.*
 import dev.njzy.purevideo.core.offline.OfflineDownloadManager
 import dev.njzy.purevideo.core.offline.OfflineStatus
 import dev.njzy.purevideo.core.source.*
+import dev.njzy.purevideo.core.update.AppUpdateState
+import dev.njzy.purevideo.core.update.shouldPlayUpdateDiscoveryChime
+import dev.njzy.purevideo.core.update.shouldScheduleSilentUpdateCheck
 import java.io.File
 import java.nio.ByteBuffer
 import java.util.Locale
@@ -589,18 +596,69 @@ fun TopNavBar(l: Library, local: () -> Unit) {
             }
         }
 
+    val showUpdateOrb: Boolean
+    val updateState: AppUpdateState
+    val debugForceHover: Boolean
+    if (BuildConfig.IN_APP_UPDATE_ENABLED) {
+        val st by l.updateManager.state.collectAsState()
+        val eligible by l.updateManager.eligible.collectAsState()
+        val skipped by l.updateManager.skippedVersion.collectAsState()
+        val forceHover by l.updateManager.debugForceHover.collectAsState()
+        updateState = st
+        debugForceHover = forceHover
+        showUpdateOrb =
+            isUpdateStateOrbVisible(
+                state = st,
+                isEligible = eligible,
+                isPlayer = false,
+                skippedVersion = skipped,
+            )
+    } else {
+        updateState = AppUpdateState.Hidden
+        debugForceHover = false
+        showUpdateOrb = false
+    }
+    val updateHoverGroup = remember { SpatialHoverEffectGroup.obtain() }
+    var updateOrbPointerHovered by remember { mutableStateOf(false) }
+    val updateTooltipText = if (BuildConfig.IN_APP_UPDATE_ENABLED) resolveUpdateOrbTooltipText(updateState) else ""
+
     Augment(
         anchor = NormalizedPoint3D(0.5f, 0f, 0f),
         alignment = AugmentContentAlignment.BottomCenter,
-        offset = DpOffset3D(0.dp, (-18).dp, 18.dp),
+        offset = DpOffset3D(if (BuildConfig.IN_APP_UPDATE_ENABLED) resolveTopNavOffsetX(showUpdateOrb) else 0.dp, (-12).dp, 18.dp),
         cornerRadius = 0.dp,
         enableMaterialBackground = false,
     ) {
         AttachKeyboardShortcutWindowBridge()
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        Column(
+            Modifier.padding(start = 8.dp, end = 8.dp, bottom = 6.dp),
+            horizontalAlignment = Alignment.End,
         ) {
+            if (BuildConfig.IN_APP_UPDATE_ENABLED && showUpdateOrb && updateTooltipText.isNotBlank()) {
+                Box(
+                    Modifier.width(UPDATE_TOOLTIP_SLOT_WIDTH_DP.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    UpdateTopBarTooltip(
+                        text = updateTooltipText,
+                        hoverGroup = updateHoverGroup,
+                        forceVisible = updateOrbPointerHovered || debugForceHover,
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+            Row(
+                Modifier.padding(
+                    end =
+                        if (BuildConfig.IN_APP_UPDATE_ENABLED && showUpdateOrb) {
+                            UPDATE_TOOLTIP_RIGHT_OVERHANG_DP.dp
+                        } else {
+                            0.dp
+                        }
+                ),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
             // 1. Left Island: Independent Source Switcher Pill (48.dp) with true frosted glass
             // NOTE: frostedGlassIsland MUST be on the container wrapping content (not a sibling Box)
             // so PICO OS 6 hardware backgroundMaterial renders behind its child text & icons.
@@ -791,7 +849,10 @@ fun TopNavBar(l: Library, local: () -> Unit) {
                 Box(
                     Modifier.size(48.dp)
                         .spatialHoverEffectGroup(toolsGroup)
-                        .silentClick("设置与工具") { l.modal("设置") }
+                        .silentClick("设置与工具") {
+                            l.settingsTab = 0
+                            l.modal("设置")
+                        }
                         .spatialHoverEffect {
                             animation(tween(durationMillis = 150, easing = FastOutSlowInEasing)) {
                                 scale(if (it.isActive) 1.045f else 1f)
@@ -817,7 +878,19 @@ fun TopNavBar(l: Library, local: () -> Unit) {
                         size = 20.dp,
                     )
                 }
+                if (BuildConfig.IN_APP_UPDATE_ENABLED && showUpdateOrb) {
+                    UpdateTopBarOrb(
+                        state = updateState,
+                        hoverGroup = updateHoverGroup,
+                        onPointerHoverChanged = { hovered -> updateOrbPointerHovered = hovered },
+                    ) {
+                        l.navOverflowOpen = false
+                        l.updateManager.clearNotice()
+                        l.modal("检查更新")
+                    }
+                }
             }
+        }
         }
     }
 
@@ -3948,6 +4021,60 @@ fun WindowContainerScope.HomePage() {
 
     val t = l.target
     val isPlayer = t != null
+    if (BuildConfig.IN_APP_UPDATE_ENABLED) {
+        val lifecycleOwner = LocalLifecycleOwner.current
+        val updateEligible by l.updateManager.eligible.collectAsState()
+        val updateState by l.updateManager.state.collectAsState()
+        val updateSkippedVersion by l.updateManager.skippedVersion.collectAsState()
+        val updateNotifiedVersion by l.updateManager.notifiedVersion.collectAsState()
+        val updateAutoCheckEnabled by l.updateManager.autoCheckEnabled.collectAsState()
+        val updateSoundEnabled by l.updateManager.soundEnabled.collectAsState()
+
+        // Schedule silent update check 3s after first entering Browse (only when official open-source release is eligible & enabled)
+        LaunchedEffect(isPlayer, updateEligible, updateAutoCheckEnabled) {
+            if (shouldScheduleSilentUpdateCheck(updateEligible, isPlayer, updateAutoCheckEnabled)) {
+                l.updateManager.scheduleSilentCheckOnBrowseEntry()
+            }
+        }
+
+        // Play a single restrained crystalline chime at most once per discovered version (never during playback or when muted)
+        LaunchedEffect(
+            updateState,
+            isPlayer,
+            updateEligible,
+            updateSkippedVersion,
+            updateNotifiedVersion,
+            updateSoundEnabled,
+        ) {
+            val avail = updateState as? AppUpdateState.Available ?: return@LaunchedEffect
+            val ver = avail.release.versionName
+            if (
+                shouldPlayUpdateDiscoveryChime(
+                    isEligible = updateEligible,
+                    isPlayer = isPlayer,
+                    releaseVersion = ver,
+                    notifiedVersion = updateNotifiedVersion,
+                    skippedVersion = updateSkippedVersion,
+                    soundEnabled = updateSoundEnabled,
+                )
+            ) {
+                l.updateManager.markDiscoveryNotified(ver)
+                SpatialSoundEngine.play(ctx, SpatialSoundKind.UPDATE_DISCOVERY)
+            }
+        }
+
+        // Auto-resume APK install when returning from system Unknown App Sources settings
+        val latestIsPlayer by rememberUpdatedState(isPlayer)
+        DisposableEffect(lifecycleOwner) {
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_RESUME) {
+                    l.updateManager.onActivityResumed(isPlayer = latestIsPlayer)
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        }
+    }
     var hasInitializedWindow by remember { mutableStateOf(false) }
     var lastAppliedResize by remember { mutableIntStateOf(0) }
     var wasPlayer by remember { mutableStateOf(false) }

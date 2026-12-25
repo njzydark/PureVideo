@@ -503,6 +503,7 @@ fun ObsidianSheet(
     title: String,
     onDismissRequest: () -> Unit,
     width: Dp = 472.dp,
+    headerContent: (@Composable BoxScope.() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val sheetShape = RoundedCornerShape(28.dp)
@@ -535,23 +536,25 @@ fun ObsidianSheet(
                     .padding(horizontal = 24.dp, vertical = 22.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    PVText(
-                        title,
-                        style =
-                            PicoTheme.typography.headlineMedium.copy(
-                                fontSize = 19.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                letterSpacing = (-0.2).sp,
-                            ),
-                    )
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
+                    if (headerContent != null) {
+                        headerContent()
+                    } else {
+                        PVText(
+                            title,
+                            modifier = Modifier.padding(end = 44.dp),
+                            style =
+                                PicoTheme.typography.headlineMedium.copy(
+                                    fontSize = 19.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    letterSpacing = (-0.2).sp,
+                                ),
+                        )
+                    }
                     GlassIconButton(
                         icon = Icons.Rounded.Close,
                         label = "关闭",
+                        modifier = Modifier.align(Alignment.CenterEnd),
                         size = 34.dp,
                         iconSize = 16.dp,
                     ) {

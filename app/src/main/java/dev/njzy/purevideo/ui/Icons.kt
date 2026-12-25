@@ -833,4 +833,26 @@ object PVIcons {
             }
             .build()
     }
+
+    /** Restrained upward update arrow with subtle open base line for the 48dp spatial update orb. */
+    val UpdateArrow: ImageVector by lazy {
+        ImageVector.Builder("UpdateArrow", 24.dp, 24.dp, 24f, 24f)
+            .apply {
+                path(
+                    stroke = SolidColor(Color.White),
+                    strokeLineWidth = 1.9f,
+                    strokeLineCap = StrokeCap.Round,
+                    strokeLineJoin = StrokeJoin.Round,
+                ) {
+                    moveTo(12f, 16.0f)
+                    lineTo(12f, 5.8f)
+                    moveTo(7.9f, 9.8f)
+                    lineTo(12f, 5.7f)
+                    lineTo(16.1f, 9.8f)
+                    moveTo(6.2f, 19.0f)
+                    lineTo(17.8f, 19.0f)
+                }
+            }
+            .build()
+    }
 }

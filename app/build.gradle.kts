@@ -28,6 +28,12 @@ val releaseSigningProps = Properties().apply {
     if (signingPropsFile.isFile) signingPropsFile.inputStream().use { load(it) }
 }
 
+val explicitSelfUpdateProp =
+    (project.findProperty("purevideo.selfUpdate") as? String)?.toBooleanStrictOrNull()
+val enableInAppUpdater =
+    explicitSelfUpdateProp ?: releaseSigningProps.containsKey("storeFile")
+val enableDebugInAppUpdater = explicitSelfUpdateProp == true
+
 android {
     namespace = "dev.njzy.purevideo"
     compileSdk = 35
@@ -47,6 +53,8 @@ android {
         targetSdk = 35
         versionCode = 146
         versionName = "1.0.46"
+
+        buildConfigField("boolean", "IN_APP_UPDATE_ENABLED", "false")
 
         testInstrumentationRunner = "dev.njzy.purevideo.DiscTestRunner"
         // Share the release keep rules with the instrumentation APK so reflection-free test calls
@@ -99,15 +107,29 @@ android {
         debug {
             applicationIdSuffix = ".debug"
             versionNameSuffix = "-debug"
+            if (enableDebugInAppUpdater) {
+                buildConfigField("boolean", "IN_APP_UPDATE_ENABLED", "true")
+            }
         }
         release {
             isMinifyEnabled = true
             isShrinkResources = false
+            if (enableInAppUpdater) {
+                buildConfigField("boolean", "IN_APP_UPDATE_ENABLED", "true")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
             signingConfigs.findByName("release")?.let { signingConfig = it }
+        }
+    }
+    sourceSets {
+        if (enableInAppUpdater) {
+            getByName("release").manifest.srcFile("src/selfUpdate/AndroidManifest.xml")
+        }
+        if (enableDebugInAppUpdater) {
+            getByName("debug").manifest.srcFile("src/selfUpdate/AndroidManifest.xml")
         }
     }
     compileOptions {
@@ -119,6 +141,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 

@@ -19,6 +19,7 @@ enum class SpatialSoundKind {
     STAR_COLLECT,
     TRIPLE_COMBO,
     UNDO_SOFT,
+    UPDATE_DISCOVERY,
 }
 
 private const val SPATIAL_SFX_SAMPLE_RATE = 48_000
@@ -31,6 +32,7 @@ fun generateSpatialSoundPcm(kind: SpatialSoundKind): ShortArray {
     val durationSec =
         when (kind) {
             SpatialSoundKind.UNDO_SOFT -> 0.13f
+            SpatialSoundKind.UPDATE_DISCOVERY -> 0.18f
             SpatialSoundKind.LIKE_THUMB -> 0.24f
             SpatialSoundKind.FAVORITE_HEART -> 0.36f
             SpatialSoundKind.COIN_SINGLE -> 0.34f
@@ -121,6 +123,11 @@ fun generateSpatialSoundPcm(kind: SpatialSoundKind): ShortArray {
             // Gentle muted descending drop
             addTone(0.000f, 0.12f, 520f, 0.18f, 24.0f, attackSec = 0.003f, overtoneAmp = 0.08f, pitchSlideEndRatio = 0.68f)
         }
+        SpatialSoundKind.UPDATE_DISCOVERY -> {
+            // Restrained, ultra-light single crystalline harmonic ping (~180 ms, low loudness)
+            addTone(0.000f, 0.175f, 1318.51f, 0.14f, 16.5f, attackSec = 0.005f, overtoneRatio = 2.0f, overtoneAmp = 0.18f)
+            addTone(0.006f, 0.150f, 2637.02f, 0.055f, 22.0f, attackSec = 0.004f, overtoneRatio = 1.5f, overtoneAmp = 0.08f)
+        }
     }
 
     val out = ShortArray(totalSamples)
@@ -174,7 +181,7 @@ object SpatialSoundEngine {
                             .setTransferMode(AudioTrack.MODE_STATIC)
                             .build()
                     try {
-                        track.setVolume(0.72f)
+                        track.setVolume(if (kind == SpatialSoundKind.UPDATE_DISCOVERY) 0.42f else 0.72f)
                         track.write(pcm, 0, pcm.size)
                         track.play()
                         val sleepMs = (pcm.size * 1000L / SPATIAL_SFX_SAMPLE_RATE) + 40L

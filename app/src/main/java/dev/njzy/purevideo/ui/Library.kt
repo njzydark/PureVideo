@@ -8,6 +8,7 @@ import dev.njzy.purevideo.core.offline.OfflineDownloadManager
 import dev.njzy.purevideo.core.offline.OfflineTask
 import dev.njzy.purevideo.core.source.*
 import dev.njzy.purevideo.core.storage.Vault
+import dev.njzy.purevideo.core.update.AppUpdateManager
 import dev.njzy.purevideo.player.PrewarmedMvcRegistry
 import dev.njzy.purevideo.player.resolveDisc
 import kotlinx.coroutines.*
@@ -143,6 +144,7 @@ class Shelf(
 class Library(val ctx: Context, val scope: CoroutineScope) {
     val vault = Vault(ctx)
     val offline = OfflineDownloadManager.get(ctx)
+    val updateManager = AppUpdateManager.get(ctx)
     val guest = SourceInstance(Kind.BILI, "B 站", id = "public")
     val offlineSource = SourceInstance(Kind.OFFLINE, "离线缓存", id = "offline")
     val sources =
@@ -167,6 +169,7 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         get() = shelf.frames.last()
 
     var sheet by mutableStateOf("")
+    var settingsTab by mutableIntStateOf(0)
     var error by mutableStateOf("")
     var resize by mutableIntStateOf(0)
     var screenWidthDp by mutableIntStateOf(

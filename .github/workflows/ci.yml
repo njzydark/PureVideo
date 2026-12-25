@@ -129,6 +129,27 @@ jobs:
           chmod +x gradlew
           ./gradlew :app:testDebugUnitTest --stacktrace
 
+      - name: Verify Vibe Lab compliance (keyless merged manifests have zero REQUEST_INSTALL_PACKAGES)
+        run: |
+          ./gradlew :app:processDebugManifest :app:processReleaseManifest --stacktrace
+          for MANIFEST in \
+            app/build/intermediates/merged_manifests/debug/processDebugManifest/AndroidManifest.xml \
+            app/build/intermediates/merged_manifests/release/processReleaseManifest/AndroidManifest.xml; do
+            if [ ! -f "${MANIFEST}" ]; then
+              echo "::error::Merged manifest not found at ${MANIFEST}"
+              exit 1
+            fi
+            if grep -q "REQUEST_INSTALL_PACKAGES" "${MANIFEST}"; then
+              echo "::error::Compliance failure: keyless manifest ${MANIFEST} must NOT declare REQUEST_INSTALL_PACKAGES."
+              exit 1
+            fi
+            if grep -q "update\.fileprovider" "${MANIFEST}"; then
+              echo "::error::Compliance failure: keyless manifest ${MANIFEST} must NOT declare update FileProvider."
+              exit 1
+            fi
+            echo "COMPLIANCE_OK: ${MANIFEST} has 0 REQUEST_INSTALL_PACKAGES & 0 update FileProvider."
+          done
+
       - name: Build PR Debug APK
         if: github.event_name == 'pull_request'
         env:
@@ -141,6 +162,13 @@ jobs:
             echo "::error::Debug APK not found at ${APK}."
             exit 1
           fi
+
+          BT="${ANDROID_HOME}/build-tools/35.0.0"
+          if "${BT}/aapt2" dump permissions "${APK}" | grep -q "REQUEST_INSTALL_PACKAGES"; then
+            echo "::error::Compliance failure: default PR Debug APK must NOT declare REQUEST_INSTALL_PACKAGES."
+            exit 1
+          fi
+          echo "COMPLIANCE_OK: ${APK} has 0 REQUEST_INSTALL_PACKAGES."
 
           SHORT_SHA="${PR_HEAD_SHA:0:7}"
           OUT_NAME="PureVideo-pr-${PR_NUMBER}-${SHORT_SHA}-debug.apk"
