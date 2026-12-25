@@ -1,4 +1,12 @@
+import com.android.build.api.instrumentation.AsmClassVisitorFactory
+import com.android.build.api.instrumentation.ClassContext
+import com.android.build.api.instrumentation.ClassData
+import com.android.build.api.instrumentation.InstrumentationParameters
+import com.android.build.api.instrumentation.InstrumentationScope
 import java.util.Properties
+import org.objectweb.asm.ClassVisitor
+import org.objectweb.asm.commons.ClassRemapper
+import org.objectweb.asm.commons.SimpleRemapper
 
 plugins {
     alias(libs.plugins.android.application)
@@ -95,6 +103,22 @@ android {
     }
 }
 
+// dcerpc uses the desktop RMI exception only to report decoding failures. Android
+// has no java.rmi package. Keep both constructor signatures in our IOException.
+abstract class AndroidDcerpcExceptions : AsmClassVisitorFactory<InstrumentationParameters.None> {
+    override fun isInstrumentable(classData: ClassData) =
+        classData.className.startsWith("com.rapid7.client.dcerpc.")
+
+    override fun createClassVisitor(classContext: ClassContext, nextClassVisitor: ClassVisitor): ClassVisitor =
+        ClassRemapper(nextClassVisitor, SimpleRemapper(
+            "java/rmi/UnmarshalException", "dev/njzy/purevideo/core/source/SmbRpcDecodeException"
+        ))
+}
+
+androidComponents.onVariants { variant ->
+    variant.instrumentation.transformClassesWith(AndroidDcerpcExceptions::class.java, InstrumentationScope.ALL) {}
+}
+
 dependencies {
     // PureMvc.aar listed first so its 16 KiB-aligned libedge264mvc.so is always authoritative
     implementation(files("libs/PureMvc.aar"))
@@ -117,6 +141,11 @@ dependencies {
     implementation(libs.androidx.annotation)
     implementation(libs.androidx.appcompat)
     implementation("com.hierynomus:smbj:0.14.0")
+    implementation("com.rapid7.client:dcerpc:0.12.13") {
+        exclude(group = "com.hierynomus", module = "smbj")
+        // Reuse the Android Guava jar already shipped in app/libs.
+        exclude(group = "com.google.guava", module = "guava")
+    }
     testImplementation(libs.junit)
     debugImplementation(libs.androidx.ui.tooling.preview)
 }

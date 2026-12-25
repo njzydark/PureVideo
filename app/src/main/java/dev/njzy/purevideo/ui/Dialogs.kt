@@ -676,7 +676,7 @@ fun Dialogs(l: Library, local: () -> Unit) {
                     "SMB" -> {
                         Field("显示名称（可选）", name) { name = it }
                         Field("服务器地址（IP 或主机名，如 192.168.1.10）", input) { input = it }
-                        Field("共享名称（如 Media）", token) { token = it }
+                        Field("共享名称（留空则列出共享）", token) { token = it }
                         Field("子目录路径（可选）", root) { root = it }
                         Field("用户名（留空访客，支持 域\\用户）", user) { user = it }
                         Field("密码", pw, true) { pw = it }

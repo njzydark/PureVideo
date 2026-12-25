@@ -10,6 +10,9 @@ import com.hierynomus.smbj.auth.AuthenticationContext
 import com.hierynomus.smbj.connection.Connection
 import com.hierynomus.smbj.session.Session
 import com.hierynomus.smbj.share.DiskShare
+import com.rapid7.client.dcerpc.mssrvs.ServerService
+import com.rapid7.client.dcerpc.mssrvs.dto.NetShareInfo1
+import com.rapid7.client.dcerpc.transport.SMBTransportFactories
 import dev.njzy.purevideo.core.model.Entry
 import dev.njzy.purevideo.core.model.Kind
 import dev.njzy.purevideo.core.model.SourceInstance
@@ -29,17 +32,23 @@ data class SmbLocation(
     val share: String,
     val path: String, // relative path inside share using '/' without leading slash
 ) {
+    val isServerRoot: Boolean
+        get() = share.isEmpty()
+
     val smbPath: String
         get() = path.trim('/').replace('/', '\\')
 
     fun toUrl(isDirectory: Boolean = false): String {
         val portPart = if (port != 445) ":$port" else ""
+        val hostPart = if (':' in host) "[$host]" else host
+        val serverUrl = "smb://$hostPart$portPart/"
+        if (isServerRoot) return serverUrl
         val encShare = encodeSegment(share)
         val segments =
             path.trim('/').split('/').filter { it.isNotEmpty() }.joinToString("/") { encodeSegment(it) }
         val base =
-            if (segments.isEmpty()) "smb://$host$portPart/$encShare"
-            else "smb://$host$portPart/$encShare/$segments"
+            if (segments.isEmpty()) "$serverUrl$encShare"
+            else "$serverUrl$encShare/$segments"
         return if (isDirectory && !base.endsWith('/')) "$base/" else base
     }
 
@@ -75,10 +84,8 @@ fun parseSmbUrl(rawUrl: String): SmbLocation {
     val trimmed = rawUrl.trim()
     require(trimmed.startsWith("smb://", ignoreCase = true)) { "无效 SMB 地址" }
     val body = trimmed.substring(6)
-    val firstSlash = body.indexOf('/')
-    require(firstSlash > 0) { "SMB 地址必须包含共享名，例如 smb://192.168.1.2/Media" }
-    val hostPort = body.substring(0, firstSlash)
-    val rest = body.substring(firstSlash + 1).trimStart('/')
+    val hostPort = body.substringBefore('/')
+    val rest = body.substringAfter('/', "").trimStart('/')
     val host: String
     val port: Int
     if (hostPort.startsWith('[')) {
@@ -98,8 +105,8 @@ fun parseSmbUrl(rawUrl: String): SmbLocation {
     }
     require(host.isNotBlank()) { "SMB 主机地址不能为空" }
     val parts = rest.split('/').filter { it.isNotEmpty() }.map { decodeSegment(it) }
-    require(parts.isNotEmpty()) { "SMB 共享目录名不能为空" }
-    val share = parts.first()
+    val share = parts.firstOrNull().orEmpty()
+    require(parts.isEmpty() || isSmbShareName(share)) { "无效 SMB 共享名称" }
     val relPath = parts.drop(1).joinToString("/")
     return SmbLocation(host = host, port = port, share = share, path = relPath)
 }
@@ -113,26 +120,20 @@ fun buildSmbRootUrl(rawHost: String, shareName: String, subPath: String = ""): S
             .trimEnd('/')
     val partsFromHost = cleanedHost.split('/').filter { it.isNotEmpty() }
     val hostPort = partsFromHost.firstOrNull().orEmpty()
-    val host: String
-    val port: Int
-    val colon = hostPort.lastIndexOf(':')
-    if (colon > 0 && !hostPort.contains(']')) {
-        host = hostPort.substring(0, colon)
-        port = hostPort.substring(colon + 1).toIntOrNull() ?: 445
-    } else {
-        host = hostPort.removePrefix("[").removeSuffix("]")
-        port = 445
-    }
+    require(hostPort.isNotBlank()) { "请输入 SMB 服务器 IP 或主机名" }
+    val server = parseSmbUrl("smb://$hostPort/")
     val inferredShare = shareName.trim().trim('/', '\\').ifBlank { partsFromHost.getOrNull(1).orEmpty() }
     val inferredSub =
         listOf(partsFromHost.drop(2).joinToString("/"), subPath.trim().replace('\\', '/').trim('/'))
             .filter { it.isNotEmpty() }
             .joinToString("/")
-    require(host.isNotBlank()) { "请输入 SMB 服务器 IP 或主机名" }
-    require(inferredShare.isNotBlank()) { "请输入 SMB 共享名称" }
-    return SmbLocation(host = host, port = port, share = inferredShare, path = inferredSub)
-        .toUrl(isDirectory = true)
+    require(inferredShare.isEmpty() || isSmbShareName(inferredShare)) { "无效 SMB 共享名称" }
+    require(inferredShare.isNotEmpty() || inferredSub.isEmpty()) { "填写子目录前请先指定 SMB 共享名称" }
+    return server.copy(share = inferredShare, path = inferredSub).toUrl(isDirectory = true)
 }
+
+private fun isSmbShareName(name: String): Boolean =
+    name.isNotBlank() && name != "." && name != ".." && name.none { it == '/' || it == '\\' || it == '\u0000' }
 
 private fun decodeSegment(seg: String): String =
     runCatching { URLDecoder.decode(seg.replace("+", "%2B"), "UTF-8") }.getOrDefault(seg)
@@ -391,18 +392,53 @@ class SmbShareHandle internal constructor(
     }
 }
 
+internal fun requireSmbTarget(root: SmbLocation, target: SmbLocation) {
+    require(
+        target.host.equals(root.host, ignoreCase = true) && target.port == root.port &&
+            (root.isServerRoot || target.share.equals(root.share, ignoreCase = true))
+    ) { "SMB 目标路径越界" }
+}
+
 fun openSmbShare(source: SourceInstance, targetUrl: String): SmbShareHandle {
-    val rootLoc = parseSmbUrl(source.root)
     val loc = parseSmbUrl(targetUrl)
-    require(loc.host.equals(rootLoc.host, ignoreCase = true) && loc.port == rootLoc.port && loc.share.equals(rootLoc.share, ignoreCase = true)) {
-        "SMB 目标路径越界"
-    }
+    requireSmbTarget(parseSmbUrl(source.root), loc)
+    require(!loc.isServerRoot) { "SMB 服务器根目录不能直接读取文件" }
     val creds = parseSmbCredentials(source.user, source.secret)
     val pooled = SmbSessionPool.acquire(loc, creds)
     return SmbShareHandle(pooled, loc)
 }
 
+// MS-SRVS: ignore STYPE_CLUSTER_{FS,SOFS,DFS} when interpreting shi1_type.
+private const val SMB_CLUSTER_FLAGS = 0x02000000 or 0x04000000 or 0x08000000
+
+internal fun smbShareEntries(server: SmbLocation, shares: List<NetShareInfo1>): List<Entry> =
+    shares.mapNotNull { info ->
+        val name = info.netName.orEmpty()
+        // STYPE_DISKTREE is zero. Skip special/hidden shares and non-disk types (e.g. IPC and printers).
+        if ((info.type and SMB_CLUSTER_FLAGS.inv()) != 0 || name.endsWith('$') || !isSmbShareName(name)) return@mapNotNull null
+        Entry(id = server.copy(share = name).toUrl(isDirectory = true), name = name, folder = true)
+    }.distinctBy { it.id }
+
+private fun smbListShares(server: SmbLocation, creds: SmbCredentials): List<Entry> =
+    try {
+        createSmbClient().use { client ->
+            client.connect(server.host, server.port).use { connection ->
+                connection.authenticate(creds.toAuthContext()).use { session ->
+                    val transport = SMBTransportFactories.SRVSVC.getTransport(session)
+                    smbShareEntries(server, ServerService(transport).shares1)
+                }
+            }
+        }
+    } catch (_: Exception) {
+        throw Failure("无法列出 SMB 共享，请检查地址、账号与权限，或填写已知的共享名称")
+    }
+
 fun smbListDir(source: SourceInstance, dirUrl: String): List<Entry> {
+    val loc = parseSmbUrl(dirUrl)
+    if (loc.isServerRoot) {
+        requireSmbTarget(parseSmbUrl(source.root), loc)
+        return smbListShares(loc, parseSmbCredentials(source.user, source.secret))
+    }
     var lastErr: Exception? = null
     for (attempt in 0..1) {
         val handle = openSmbShare(source, dirUrl)
@@ -456,7 +492,8 @@ fun connectSmb(
         } catch (e: IllegalArgumentException) {
             throw Failure(e.message ?: "SMB 配置无效")
         }
-    val title = name.trim().ifBlank { "${parseSmbUrl(rootUrl).host}/${parseSmbUrl(rootUrl).share}" }
+    val loc = parseSmbUrl(rootUrl)
+    val title = name.trim().ifBlank { if (loc.isServerRoot) loc.host else "${loc.host}/${loc.share}" }
     val src =
         SourceInstance(
             kind = Kind.SMB,
