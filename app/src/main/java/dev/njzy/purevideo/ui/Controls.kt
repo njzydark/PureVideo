@@ -108,7 +108,8 @@ private fun formatSpeedLabel(spd: Float): String =
 fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
     val ctx = LocalContext.current
     val navigator = LocalSpatialNavigator.current
-    val barWidth = (windowWidth - 80.dp).coerceIn(600.dp, 704.dp)
+    val hasEpisodeSeries = !a.t.isLive && a.t.episodeQueue.size > 1
+    val barWidth = computeBottomControlBarWidthDp(windowWidth.value, hasEpisodeSeries).dp
     val hasChapters = a.t.title != null || a.t.item.chapters.isNotEmpty()
     val dualWindow = a.l.activePlaybackUsesSeparateWindow
     val browseVisible = CinemaWindowHub.isBrowseVisible
@@ -167,7 +168,7 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
             a.leftPanel != "选集" &&
             a.candidate == null &&
             tapPreviewMs == null &&
-            !libraryButtonHovered
+            !(dualWindow && libraryButtonHovered)
 
     // Narrow, sleek, strictly symmetric Dark Obsidian Spatial Glass playback capsule.
     // Anchored tightly at bottomBarOffsetY with ZERO permanent invisible overhang above it so
@@ -203,7 +204,7 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                     .padding(horizontal = 22.dp, vertical = 11.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                // Row 1: Ultra-minimal header — lightweight exit/back circle + title + cinema-grade micro-badges + speed button
+                // Row 1: Ultra-minimal header — mirror-symmetric exit (left) & library recall (right in dual-window) + title + cinema-grade micro-badges
                 Row(
                     Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -255,138 +256,189 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                         else HdrBadgeKind.NONE
                     val hasAtmos = a.hasActiveAtmos
                     val isBiliHiRes = biliAudioOpt?.id == 30251
+                    val showSpeedBadge = settingsVis.showPlaybackSpeedControl && !a.t.isLive
+                    val hasRightBadges =
+                        resTag != null ||
+                            hdrBadgeKind != HdrBadgeKind.NONE ||
+                            hasAtmos ||
+                            modeTag != null ||
+                            showSpeedBadge
 
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    ) {
-                        if (isBili && resTag != null) {
-                            val qGroup = remember { SpatialHoverEffectGroup.obtain() }
-                            val qShape = RoundedCornerShape(4.5.dp)
-                            val qActive = a.panel == "画质"
-                            Box(
-                                Modifier.height(18.dp)
-                                    .spatialHoverEffectGroup(qGroup)
-                                    .silentClick("切换画质 $resTag") {
-                                        a.activePopover = BottomPopover.NONE
-                                        a.panel("画质")
-                                    },
-                                contentAlignment = Alignment.Center,
-                            ) {
+                    if (hasRightBadges) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            if (isBili && resTag != null) {
+                                val qGroup = remember { SpatialHoverEffectGroup.obtain() }
+                                val qShape = RoundedCornerShape(4.5.dp)
+                                val qActive = a.panel == "画质"
                                 Box(
-                                    Modifier.matchParentSize()
-                                        .clip(qShape)
-                                        .background(
-                                            if (qActive) Color.White.copy(alpha = 0.20f)
-                                            else Color.White.copy(alpha = 0.06f)
-                                        )
-                                        .border(
-                                            0.75.dp,
-                                            if (qActive) Color.White.copy(alpha = 0.45f)
-                                            else Color.White.copy(alpha = 0.24f),
-                                            qShape,
-                                        )
-                                )
-                                Box(
-                                    Modifier.matchParentSize()
-                                        .spatialHoverEffect {
-                                            animation(
-                                                tween(durationMillis = 140, easing = FastOutSlowInEasing)
-                                            ) {
-                                                alpha(if (it.isActive) 1f else 0f)
+                                    Modifier.height(18.dp)
+                                        .spatialHoverEffectGroup(qGroup)
+                                        .silentClick("切换画质 $resTag") {
+                                            a.activePopover = BottomPopover.NONE
+                                            a.panel("画质")
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Box(
+                                        Modifier.matchParentSize()
+                                            .clip(qShape)
+                                            .background(
+                                                if (qActive) Color.White.copy(alpha = 0.20f)
+                                                else Color.White.copy(alpha = 0.06f)
+                                            )
+                                            .border(
+                                                0.75.dp,
+                                                if (qActive) Color.White.copy(alpha = 0.45f)
+                                                else Color.White.copy(alpha = 0.24f),
+                                                qShape,
+                                            )
+                                    )
+                                    Box(
+                                        Modifier.matchParentSize()
+                                            .spatialHoverEffect {
+                                                animation(
+                                                    tween(durationMillis = 140, easing = FastOutSlowInEasing)
+                                                ) {
+                                                    alpha(if (it.isActive) 1f else 0f)
+                                                }
                                             }
-                                        }
-                                        .clip(qShape)
-                                        .background(Color.White.copy(alpha = 0.14f))
-                                )
-                                PVText(
-                                    resTag,
-                                    modifier = Modifier.padding(horizontal = 6.dp),
-                                    style =
-                                        PicoTheme.typography.labelMedium.copy(
-                                            fontSize = 9.5.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            letterSpacing = 0.45.sp,
-                                            fontFeatureSettings = "tnum",
-                                        ),
-                                    color = Color.White.copy(alpha = if (qActive) 0.98f else 0.88f),
-                                )
+                                            .clip(qShape)
+                                            .background(Color.White.copy(alpha = 0.14f))
+                                    )
+                                    PVText(
+                                        resTag,
+                                        modifier = Modifier.padding(horizontal = 6.dp),
+                                        style =
+                                            PicoTheme.typography.labelMedium.copy(
+                                                fontSize = 9.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                letterSpacing = 0.45.sp,
+                                                fontFeatureSettings = "tnum",
+                                            ),
+                                        color = Color.White.copy(alpha = if (qActive) 0.98f else 0.88f),
+                                    )
+                                }
+                                if (isBiliHiRes) {
+                                    CinemaResolutionBadge("Hi-Res")
+                                }
+                            } else if (resTag != null) {
+                                CinemaResolutionBadge(resTag)
                             }
-                            if (isBiliHiRes) {
-                                CinemaResolutionBadge("Hi-Res")
+
+                            if (hdrBadgeKind != HdrBadgeKind.NONE) {
+                                CinemaHdrBadge(hdrBadgeKind)
                             }
-                        } else if (resTag != null) {
-                            CinemaResolutionBadge(resTag)
-                        }
 
-                        if (hdrBadgeKind != HdrBadgeKind.NONE) {
-                            CinemaHdrBadge(hdrBadgeKind)
-                        }
+                            if (hasAtmos) {
+                                CinemaAtmosBadge()
+                            }
 
-                        if (hasAtmos) {
-                            CinemaAtmosBadge()
-                        }
+                            if (modeTag != null) {
+                                val swapWarn =
+                                    (a.isMvc3d && a.p.swap) ||
+                                        (a.p.mode != "2D" && a.p.swap && !a.autoStereo.autoRightFirst)
+                                Cinema3dBadge(modeTag, warning = swapWarn)
+                            }
 
-                        if (modeTag != null) {
-                            val swapWarn =
-                                (a.isMvc3d && a.p.swap) ||
-                                    (a.p.mode != "2D" && a.p.swap && !a.autoStereo.autoRightFirst)
-                            Cinema3dBadge(modeTag, warning = swapWarn)
-                        }
-
-                        if (settingsVis.showPlaybackSpeedControl && !a.t.isLive) {
-                            val curSpd = sanitizePlaybackSpeed(a.p.playSpeed)
-                            val spdLabel = formatSpeedLabel(curSpd)
-                            val spdGroup = remember { SpatialHoverEffectGroup.obtain() }
-                            val spdShape = RoundedCornerShape(4.5.dp)
-                            val spdActive =
-                                activePopover == BottomPopover.SPEED ||
-                                    kotlin.math.abs(curSpd - 1f) >= 0.01f
-                            Box(
-                                Modifier.height(18.dp)
-                                    .spatialHoverEffectGroup(spdGroup)
-                                    .silentClick("倍速 $spdLabel") {
-                                        togglePopover(BottomPopover.SPEED)
-                                    },
-                                contentAlignment = Alignment.Center,
-                            ) {
+                            if (showSpeedBadge) {
+                                val curSpd = sanitizePlaybackSpeed(a.p.playSpeed)
+                                val spdLabel = formatSpeedLabel(curSpd)
+                                val spdGroup = remember { SpatialHoverEffectGroup.obtain() }
+                                val spdShape = RoundedCornerShape(4.5.dp)
+                                val spdActive =
+                                    activePopover == BottomPopover.SPEED ||
+                                        kotlin.math.abs(curSpd - 1f) >= 0.01f
                                 Box(
-                                    Modifier.matchParentSize()
-                                        .clip(spdShape)
-                                        .background(
-                                            if (spdActive) Color.White.copy(alpha = 0.20f)
-                                            else Color.White.copy(alpha = 0.06f)
-                                        )
-                                        .border(
-                                            0.75.dp,
-                                            if (spdActive) Color.White.copy(alpha = 0.48f)
-                                            else Color.White.copy(alpha = 0.24f),
-                                            spdShape,
-                                        )
-                                )
-                                Box(
-                                    Modifier.matchParentSize()
-                                        .spatialHoverEffect {
-                                            animation(
-                                                tween(durationMillis = 120, easing = FastOutSlowInEasing)
-                                            ) {
-                                                alpha(if (it.isActive) 1f else 0f)
+                                    Modifier.height(18.dp)
+                                        .spatialHoverEffectGroup(spdGroup)
+                                        .silentClick("倍速 $spdLabel") {
+                                            togglePopover(BottomPopover.SPEED)
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Box(
+                                        Modifier.matchParentSize()
+                                            .clip(spdShape)
+                                            .background(
+                                                if (spdActive) Color.White.copy(alpha = 0.20f)
+                                                else Color.White.copy(alpha = 0.06f)
+                                            )
+                                            .border(
+                                                0.75.dp,
+                                                if (spdActive) Color.White.copy(alpha = 0.48f)
+                                                else Color.White.copy(alpha = 0.24f),
+                                                spdShape,
+                                            )
+                                    )
+                                    Box(
+                                        Modifier.matchParentSize()
+                                            .spatialHoverEffect {
+                                                animation(
+                                                    tween(durationMillis = 120, easing = FastOutSlowInEasing)
+                                                ) {
+                                                    alpha(if (it.isActive) 1f else 0f)
+                                                }
                                             }
+                                            .clip(spdShape)
+                                            .background(Color.White.copy(alpha = 0.14f))
+                                    )
+                                    PVText(
+                                        spdLabel,
+                                        modifier = Modifier.padding(horizontal = 6.dp),
+                                        style =
+                                            PicoTheme.typography.labelMedium.copy(
+                                                fontSize = 9.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                fontFeatureSettings = "tnum",
+                                            ),
+                                        color = Color.White.copy(alpha = if (spdActive) 0.98f else 0.86f),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (dualWindow) {
+                        val libLabel =
+                            if (browseVisible) "收起片库" else "展开片库 · 不中断播放"
+                        Box(
+                            Modifier.pointerInput(Unit) {
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        val ev = awaitPointerEvent(PointerEventPass.Main)
+                                        when (ev.type) {
+                                            PointerEventType.Enter -> {
+                                                libraryButtonHovered = true
+                                                a.touch()
+                                            }
+                                            PointerEventType.Exit -> libraryButtonHovered = false
                                         }
-                                        .clip(spdShape)
-                                        .background(Color.White.copy(alpha = 0.14f))
-                                )
-                                PVText(
-                                    spdLabel,
-                                    modifier = Modifier.padding(horizontal = 6.dp),
-                                    style =
-                                        PicoTheme.typography.labelMedium.copy(
-                                            fontSize = 9.5.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            fontFeatureSettings = "tnum",
-                                        ),
-                                    color = Color.White.copy(alpha = if (spdActive) 0.98f else 0.86f),
-                                )
+                                    }
+                                }
+                            }
+                        ) {
+                            GlassIconButton(
+                                icon = PVIcons.MediaLibrary,
+                                label = libLabel,
+                                size = 32.dp,
+                                iconSize = 17.dp,
+                                active = browseVisible,
+                            ) {
+                                a.activePopover = BottomPopover.NONE
+                                if (!browseVisible) {
+                                    // Collapse same-side wing so Browse opens completely unobstructed
+                                    val clearance =
+                                        resolveBrowseSummonWingClearance(
+                                            CinemaWindowHub.browsePlacement
+                                        )
+                                    if (clearance.clearRightWing) a.panel = ""
+                                    if (clearance.clearLeftWing) a.leftPanel = ""
+                                }
+                                CinemaWindowHub.toggleBrowseWindowFromCinema(ctx, navigator)
+                                a.touch()
                             }
                         }
                     }
@@ -513,65 +565,18 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                     Modifier.fillMaxWidth().padding(top = 1.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    // Left fixed-weight zone
-                    val isBiliFiveLeft =
-                        dualWindow && a.t.source.caps.comments && !a.t.isLive && a.t.externalSubs.isNotEmpty()
-                    val leftBtnSize = if (isBiliFiveLeft) 35.dp else 38.dp
-                    val leftBtnIconSize = if (isBiliFiveLeft) 18.dp else 19.dp
-                    val leftSpacing = if (isBiliFiveLeft) 5.dp else 6.dp
+                    // Left fixed-weight zone (uniform 38dp buttons, 19dp icons, 6dp spacing)
                     Row(
                         Modifier.weight(1f),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(leftSpacing, Alignment.Start),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.Start),
                     ) {
-                        if (dualWindow) {
-                            val libLabel =
-                                if (browseVisible) "收起片库" else "展开片库 · 不中断播放"
-                            Box(
-                                Modifier.pointerInput(Unit) {
-                                    awaitPointerEventScope {
-                                        while (true) {
-                                            val ev = awaitPointerEvent(PointerEventPass.Main)
-                                            when (ev.type) {
-                                                PointerEventType.Enter -> {
-                                                    libraryButtonHovered = true
-                                                    a.touch()
-                                                }
-                                                PointerEventType.Exit -> libraryButtonHovered = false
-                                            }
-                                        }
-                                    }
-                                }
-                            ) {
-                                GlassIconButton(
-                                    icon = PVIcons.MediaLibrary,
-                                    label = libLabel,
-                                    size = leftBtnSize,
-                                    iconSize = leftBtnIconSize,
-                                    active = browseVisible,
-                                    subtle = !browseVisible,
-                                ) {
-                                    a.activePopover = BottomPopover.NONE
-                                    if (!browseVisible) {
-                                        // Collapse same-side wing so Browse opens completely unobstructed
-                                        val clearance =
-                                            resolveBrowseSummonWingClearance(
-                                                CinemaWindowHub.browsePlacement
-                                            )
-                                        if (clearance.clearRightWing) a.panel = ""
-                                        if (clearance.clearLeftWing) a.leftPanel = ""
-                                    }
-                                    CinemaWindowHub.toggleBrowseWindowFromCinema(ctx, navigator)
-                                    a.touch()
-                                }
-                            }
-                        }
                         if (a.t.source.caps.comments) {
                             GlassIconButton(
                                 icon = PVIcons.SidePanel,
                                 label = if (a.t.isLive) "实时弹幕流" else "选集与侧边弹幕",
-                                size = leftBtnSize,
-                                iconSize = leftBtnIconSize,
+                                size = 38.dp,
+                                iconSize = 19.dp,
                                 active = a.leftPanel.isNotEmpty(),
                                 subtle = a.leftPanel.isEmpty(),
                             ) {
@@ -582,8 +587,8 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                                 GlassIconButton(
                                     icon = PVIcons.Comments,
                                     label = "评论",
-                                    size = leftBtnSize,
-                                    iconSize = leftBtnIconSize,
+                                    size = 38.dp,
+                                    iconSize = 19.dp,
                                     active = a.panel == "评论",
                                     subtle = a.panel != "评论",
                                 ) {
@@ -594,8 +599,8 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                             GlassIconButton(
                                 icon = PVIcons.Danmaku,
                                 label = if (a.p.dm) "关闭弹幕" else "开启弹幕",
-                                size = leftBtnSize,
-                                iconSize = leftBtnIconSize,
+                                size = 38.dp,
+                                iconSize = 19.dp,
                                 active = a.p.dm,
                                 subtle = !a.p.dm,
                             ) {
@@ -614,8 +619,8 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                                 GlassIconButton(
                                     icon = icons.Subtitles,
                                     label = "字幕",
-                                    size = leftBtnSize,
-                                    iconSize = leftBtnIconSize,
+                                    size = 38.dp,
+                                    iconSize = 19.dp,
                                     active = a.panel == "字幕",
                                     subtle = a.panel != "字幕",
                                 ) {
@@ -624,28 +629,6 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                                 }
                             }
                         } else {
-                            GlassIconButton(
-                                icon = icons.Subtitles,
-                                label = "字幕",
-                                size = leftBtnSize,
-                                iconSize = leftBtnIconSize,
-                                active = a.panel == "字幕",
-                                subtle = a.panel != "字幕",
-                            ) {
-                                a.activePopover = BottomPopover.NONE
-                                a.panel("字幕")
-                            }
-                            GlassIconButton(
-                                icon = PVIcons.AudioWave,
-                                label = "音轨",
-                                size = leftBtnSize,
-                                iconSize = leftBtnIconSize,
-                                active = a.panel == "音轨",
-                                subtle = a.panel != "音轨",
-                            ) {
-                                a.activePopover = BottomPopover.NONE
-                                a.panel("音轨")
-                            }
                             if (
                                 (a.t.source.isMediaServer || a.t.source.kind == Kind.OFFLINE) &&
                                     (a.t.episodeQueue.size > 1 || a.t.seriesSeasons.size > 1)
@@ -653,8 +636,8 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                                 GlassIconButton(
                                     icon = icons.List,
                                     label = "选集",
-                                    size = leftBtnSize,
-                                    iconSize = leftBtnIconSize,
+                                    size = 38.dp,
+                                    iconSize = 19.dp,
                                     active = a.leftPanel == "选集",
                                     subtle = a.leftPanel != "选集",
                                 ) {
@@ -665,8 +648,8 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                                 GlassIconButton(
                                     icon = icons.List,
                                     label = "章节",
-                                    size = leftBtnSize,
-                                    iconSize = leftBtnIconSize,
+                                    size = 38.dp,
+                                    iconSize = 19.dp,
                                     active = a.panel == "章节",
                                     subtle = a.panel != "章节",
                                 ) {
@@ -674,12 +657,33 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                                     a.panel("章节")
                                 }
                             }
+                            GlassIconButton(
+                                icon = icons.Subtitles,
+                                label = "字幕",
+                                size = 38.dp,
+                                iconSize = 19.dp,
+                                active = a.panel == "字幕",
+                                subtle = a.panel != "字幕",
+                            ) {
+                                a.activePopover = BottomPopover.NONE
+                                a.panel("字幕")
+                            }
+                            GlassIconButton(
+                                icon = PVIcons.AudioWave,
+                                label = "音轨",
+                                size = 38.dp,
+                                iconSize = 19.dp,
+                                active = a.panel == "音轨",
+                                subtle = a.panel != "音轨",
+                            ) {
+                                a.activePopover = BottomPopover.NONE
+                                a.panel("音轨")
+                            }
                         }
                     }
 
                     // Dead-center primary playback transport: strictly mirror-symmetric around Play/Pause
                     // so the center play button stays dead-aligned with PICO's bottom window resize control.
-                    val hasEpisodeSeries = !a.t.isLive && a.t.episodeQueue.size > 1
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(if (hasEpisodeSeries) 12.dp else 16.dp),
@@ -806,7 +810,8 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
         }
     }
 
-    // Restrained hover tooltip above the Library toggle button (mounted ONLY while hovered, non-touchable)
+    // Restrained hover tooltip anchored right-aligned directly above Row 1's top-right Library button
+    // (mounted ONLY while hovered, non-touchable, clears title/badges/timeline completely)
     if (
         dualWindow &&
             libraryButtonHovered &&
@@ -819,8 +824,8 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
         val tipText = if (browseVisible) "收起片库" else "展开片库 · 不中断播放"
         Augment(
             anchor = NormalizedPoint3D(0.5f, 1f, 0f),
-            alignment = AugmentContentAlignment.BottomCenter,
-            offset = DpOffset3D(-(barWidth / 2f - 42.dp), (offsets.bottomBarOffsetY - 10f).dp, 40.dp),
+            alignment = AugmentContentAlignment.BottomRight,
+            offset = DpOffset3D(barWidth / 2f - 22.dp, (offsets.bottomBarOffsetY - 10f).dp, 40.dp),
             cornerRadius = 0.dp,
             enableMaterialBackground = false,
         ) {

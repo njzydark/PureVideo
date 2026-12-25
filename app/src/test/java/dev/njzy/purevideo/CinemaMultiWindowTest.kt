@@ -30,6 +30,7 @@ import dev.njzy.purevideo.ui.ShortcutKeyInput
 import dev.njzy.purevideo.ui.WINDOW_SCOPE_BROWSE
 import dev.njzy.purevideo.ui.WINDOW_SCOPE_CINEMA
 import dev.njzy.purevideo.ui.WingClearancePlan
+import dev.njzy.purevideo.ui.computeBottomControlBarWidthDp
 import dev.njzy.purevideo.ui.computeFittedVideoRect
 import dev.njzy.purevideo.ui.computePlayerAugmentOffsets
 import dev.njzy.purevideo.ui.computeSideWingHeightDp
@@ -563,5 +564,38 @@ class CinemaMultiWindowTest {
         val landscapeOffsets = computePlayerAugmentOffsets(windowW = 1600f, windowH = 900f, fittedRect = landscapeFitted)
         assertEquals(16f, landscapeOffsets.sideWingYawDegrees, 0.001f)
         assertEquals(580f, landscapeOffsets.sidePanelHeight, 0.01f)
+    }
+
+    @Test
+    fun bottomControlBarWidthGuaranteesSqueezeFreeFloorForSeriesAndClampsWidescreen() {
+        // Single movie / live: clamps (windowWidthDp - 80) into [600, 704]
+        assertEquals(600f, computeBottomControlBarWidthDp(506f, hasEpisodeSeries = false), 0.001f)
+        assertEquals(600f, computeBottomControlBarWidthDp(680f, hasEpisodeSeries = false), 0.001f)
+        assertEquals(620f, computeBottomControlBarWidthDp(700f, hasEpisodeSeries = false), 0.001f)
+        assertEquals(680f, computeBottomControlBarWidthDp(760f, hasEpisodeSeries = false), 0.001f)
+        assertEquals(704f, computeBottomControlBarWidthDp(784f, hasEpisodeSeries = false), 0.001f)
+        assertEquals(704f, computeBottomControlBarWidthDp(1600f, hasEpisodeSeries = false), 0.001f)
+
+        // Multi-episode / multi-part series (5 center buttons): enforces 640dp floor so each
+        // side zone receives >= (640 - 44 - 250) / 2 = 173dp (>= 170dp for 4x38dp + 3x6dp icons)
+        assertEquals(640f, computeBottomControlBarWidthDp(506f, hasEpisodeSeries = true), 0.001f)
+        assertEquals(640f, computeBottomControlBarWidthDp(680f, hasEpisodeSeries = true), 0.001f)
+        assertEquals(640f, computeBottomControlBarWidthDp(720f, hasEpisodeSeries = true), 0.001f)
+        assertEquals(680f, computeBottomControlBarWidthDp(760f, hasEpisodeSeries = true), 0.001f)
+        assertEquals(704f, computeBottomControlBarWidthDp(784f, hasEpisodeSeries = true), 0.001f)
+        assertEquals(704f, computeBottomControlBarWidthDp(1600f, hasEpisodeSeries = true), 0.001f)
+
+        val minSeriesBar = computeBottomControlBarWidthDp(506f, hasEpisodeSeries = true)
+        val sideZoneDp = (minSeriesBar - 44f - 250f) * 0.5f
+        assertTrue("5-button series side zone must be >= 173dp (got $sideZoneDp)", sideZoneDp >= 173f)
+        assertTrue("4x38dp + 3x6dp = 170dp right cluster must fit without squeeze", sideZoneDp >= 170f)
+
+        // Invalid / extreme inputs stay safely bounded
+        assertEquals(600f, computeBottomControlBarWidthDp(Float.NaN, hasEpisodeSeries = false), 0.001f)
+        assertEquals(640f, computeBottomControlBarWidthDp(Float.NaN, hasEpisodeSeries = true), 0.001f)
+        assertEquals(600f, computeBottomControlBarWidthDp(-100f, hasEpisodeSeries = false), 0.001f)
+        assertEquals(640f, computeBottomControlBarWidthDp(0f, hasEpisodeSeries = true), 0.001f)
+        assertEquals(704f, computeBottomControlBarWidthDp(Float.POSITIVE_INFINITY, hasEpisodeSeries = false), 0.001f)
+        assertEquals(704f, computeBottomControlBarWidthDp(Float.POSITIVE_INFINITY, hasEpisodeSeries = true), 0.001f)
     }
 }
