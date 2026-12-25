@@ -1212,14 +1212,15 @@ fun Adjust(a: Session, offsets: PlayerAugmentOffsets) {
         }
     val drawerWidth = if (tabs.size >= 7) 424.dp else 396.dp
 
-    // Concave theater wrap: spacious 396dp drawer hinged at -16° at z=28dp for effortless eye-gaze targeting
+    // Concave theater wrap: spacious 396dp drawer hinged at adaptive -sideWingYawDegrees (flattens
+    // smoothly on narrow portrait screens, preserves -16° on widescreen) at z=28dp for eye-gaze comfort
     Augment(
         anchor = NormalizedPoint3D(1f, 0.5f, 0f),
         alignment = AugmentContentAlignment.CenterLeft,
         offset = DpOffset3D(offsets.rightDrawerOffsetX.dp, 0.dp, 28.dp),
         rotation3D =
             Rotation3D(
-                degree = -16f,
+                degree = -offsets.sideWingYawDegrees,
                 axis = RotationAxis3D.Y,
                 pivot = NormalizedPoint3D(0f, 0.5f, 0f),
             ),

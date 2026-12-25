@@ -163,6 +163,51 @@ fun computeFittedVideoRect(
 }
 
 /**
+ * Computes the concave Y-axis inward yaw angle (degrees, non-negative) for the left (`+yaw`) and
+ * right (`-yaw`) spatial wings based on the actual fitted video width (`dp`).
+ *
+ * - Widescreen (`>= 1450 dp`): preserves the full `16°` theater wrap since screen edges sit far
+ *   from the center of gaze.
+ * - Square / 4:3 (`950..1100 dp`): transitions smoothly through `~8.4°..10.7°`.
+ * - Narrow portrait (`<= 650 dp`): flattens to `<= 3.8°` (`<= 520 dp` approaches `0°..1.8°`) so
+ *   wings stay nearly front-facing instead of folding inward like book covers.
+ */
+fun computeSideWingYawDegrees(videoWidthDp: Float): Float {
+    if (videoWidthDp.isNaN() || videoWidthDp <= 0f) return 0f
+    if (videoWidthDp == Float.POSITIVE_INFINITY) return 16f
+    val t = ((videoWidthDp - 400f) / (1450f - 400f)).coerceIn(0f, 1f)
+    return t * 16f
+}
+
+/**
+ * Computes the shared height (dp) for left and right spatial wings so both wings remain visually
+ * matched in height:
+ * - Widescreen (`videoWidthDp >= 760 dp`, e.g. 16:9 / 2.39:1 / 4:3): exact `[440, 580] dp` clamp.
+ * - Narrow / portrait (`videoWidthDp < 760 dp`): smoothly caps max height to `540 dp` and reserves
+ *   vertical clearance inside the video bottom edge (`>= 24 dp`, floored at `320 dp`) so wings
+ *   never tower past the comfortable gaze band or collide with the wider `600 dp` bottom bar.
+ */
+fun computeSideWingHeightDp(
+    videoHeightDp: Float,
+    videoWidthDp: Float = 1600f,
+): Float {
+    if (!videoHeightDp.isFinite() || videoHeightDp <= 0f) return 440f
+    val safeW =
+        when {
+            videoWidthDp.isNaN() || videoWidthDp <= 0f -> 400f
+            videoWidthDp == Float.POSITIVE_INFINITY -> 1600f
+            else -> videoWidthDp
+        }
+    val narrowFactor = ((760f - safeW) / (760f - 650f)).coerceIn(0f, 1f)
+    val maxHeight = 580f - 40f * narrowFactor
+    val minHeight = 440f - 120f * narrowFactor
+    val clearanceInset = 48f * narrowFactor
+    val clearanceCap = (videoHeightDp - clearanceInset).coerceAtLeast(minHeight)
+    val effectiveMax = min(maxHeight, clearanceCap)
+    return videoHeightDp.coerceIn(minHeight, effectiveMax)
+}
+
+/**
  * Spatial Augment offsets anchored to the actual fitted video edge instead of the outer WindowContainer
  * bounds — keeps bottom capsule & side wings tightly hugged to the cinema screen after any window resize,
  * aspect ratio change, letterbox crop, or Ambient Edge Glow margin.
@@ -174,6 +219,7 @@ data class PlayerAugmentOffsets(
     val rightDrawerOffsetX: Float,
     val leftWingOffsetX: Float,
     val sidePanelHeight: Float,
+    val sideWingYawDegrees: Float = 16f,
 )
 
 fun computePlayerAugmentOffsets(
@@ -189,7 +235,8 @@ fun computePlayerAugmentOffsets(
         topDanmakuOffsetY = vertInset - 10f,
         rightDrawerOffsetX = -horizInset + 12f,
         leftWingOffsetX = horizInset - 10f,
-        sidePanelHeight = fittedRect.height.coerceIn(440f, 580f),
+        sidePanelHeight = computeSideWingHeightDp(fittedRect.height, fittedRect.width),
+        sideWingYawDegrees = computeSideWingYawDegrees(fittedRect.width),
     )
 }
 
