@@ -2711,7 +2711,8 @@ fun Cinema(l: Library, t: PlaybackTarget) {
             android.util.Log.i(
                 "PureVideoWindow",
                 "Cinema geometry: window=${actualW}x${actualH}dp fitted=${fittedRect.width.roundToInt()}x${fittedRect.height.roundToInt()}dp " +
-                    "(aspect=${"%.2f".format(fittedRect.aspect)}, bottomBarOffsetY=${"%.1f".format(augmentOffsets.bottomBarOffsetY)})",
+                    "(aspect=${"%.2f".format(fittedRect.aspect)}, bottomBarOffsetY=${"%.1f".format(augmentOffsets.bottomBarOffsetY)}, " +
+                    "wingYaw=${"%.1f".format(augmentOffsets.sideWingYawDegrees)}deg, wingH=${augmentOffsets.sidePanelHeight.roundToInt()}dp)",
             )
             val elapsedSinceProg = elapsedRealtime() - l.lastProgrammaticResizeAtMs
             if (elapsedSinceProg < 1100L) {

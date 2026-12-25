@@ -69,8 +69,9 @@ private fun formatVideoOptionSubtitle(opt: BiliVideoOption): String {
 }
 
 /**
- * Symmetric +25° Left Spatial Wing for Bilibili playback:
- * - Mirrors the Right -20° Adjust wing to form a concave theater wrap.
+ * Adaptive concave Left Spatial Wing (`+offsets.sideWingYawDegrees`, flattening smoothly on narrow
+ * portrait screens and preserving `+16°` on widescreen) for Bilibili playback:
+ * - Mirrors the Right Adjust wing (`-offsets.sideWingYawDegrees`) to form a balanced theater wrap.
  * - Tab 1: 弹幕流 (Photon-grade airy smoked glass bubble stream with smart spam folding & DstIn feathering)
  * - Tab 2: 选集 (multi-part episodes, season list & related videos for 1-tap switching)
  */
@@ -92,7 +93,7 @@ fun BiliLeftWing(a: Session, offsets: PlayerAugmentOffsets) {
         offset = DpOffset3D(offsets.leftWingOffsetX.dp, 0.dp, 28.dp),
         rotation3D =
             Rotation3D(
-                degree = 16f,
+                degree = offsets.sideWingYawDegrees,
                 axis = RotationAxis3D.Y,
                 pivot = NormalizedPoint3D(1f, 0.5f, 0f),
             ),
