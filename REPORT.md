@@ -1,23 +1,23 @@
-# PureVideo v1.0.45 · 正式版验收报告
+# PureVideo v1.0.46 · 正式版验收报告
 
 2026-12-25 · 目标平台：PICO Space Pro (`B3110` / Android API 35 / `arm64-v8a`)  
 技术栈：Kotlin `2.1.20` · Jetpack Compose Spatial · PICO Spatial SDK `6.3.4` · Media3 `1.6.1` · `PureMvc.aar`（`SpaceMvcEngine` 多线程 3D MVC + Triple-Buffered GLES 3.0）· 原生 `libpureass.so`（`libass 0.17.3 + harfbuzz + fribidi + freetype`）· 原生 Mono2Stereo 实时 2D→3D（QNN HTP V81 + B3110 系统模型自动提取）· `smbj 0.14.0` + `smbj-rpc 0.12.13`（4 路无锁并行 SMB 3.1.1 + 32 MiB LRU + 共享自动枚举）· FFmpeg JNI
-包名：`dev.njzy.purevideo` · 版本：**`1.0.45` (`versionCode = 145`)** · R8 Release + APK Signature Scheme v3 + 全量 16 KiB 对齐
+包名：`dev.njzy.purevideo` · 版本：**`1.0.46` (`versionCode = 146`)** · R8 Release + APK Signature Scheme v3 + 全量 16 KiB 对齐
 
 > 早期版本的完整功能细节、B3110 硬件探针数据与历史截图矩阵已全部归档至 **[docs/CHANGELOG.md](docs/CHANGELOG.md)**。
 
 ---
 
-## 1. `v1.0.45` 正式版交付与完整性校验
+## 1. `v1.0.46` 正式版交付与完整性校验
 
 | 校验项 | 结果 |
 | --- | --- |
 | **Release APK 大小** | `54,936,827` 字节（`52.39 MiB`，含 8 个 Mono2Stereo/QNN 运行库；模型不随包分发） |
-| **SHA-256** | `74e57c19e27365b19eaf47bfd06b9f22a3dd6a009269283b2a950cbfa434e2e6` |
-| **包体元数据（`aapt2`）** | `dev.njzy.purevideo` · `versionName = 1.0.45` · `versionCode = 145` · `minSdk = 35` · `targetSdk = 35` · 5 档多密度图标（`mdpi..xxxhdpi`） |
+| **SHA-256** | `57a7f0a82257ed11fbb62a9cff22b8727471cf8c010ae26ae33d565a360b262f` |
+| **包体元数据（`aapt2`）** | `dev.njzy.purevideo` · `versionName = 1.0.46` · `versionCode = 146` · `minSdk = 35` · `targetSdk = 35` · 5 档多密度图标（`mdpi..xxxhdpi`） |
 | **签名与 16 KiB 对齐** | `apksigner verify` v3 PASS · `zipalign -c -P 16 4` PASS · 全部 15 个 `arm64-v8a` `.so` 均为 `PT_LOAD 0x4000`（含 `libmono2stereo_{jni,module}.so` 与 QNN HTP V81 运行库） |
-| **JVM 单元测试** | **167 / 167 PASS**（Debug & Release：`CoreTest` 162 + `SmbServerRootTest` 5，`0 failures`, `0 errors`, `0 skipped`） |
-| **社区贡献** | 感谢 [@qijipossible](https://github.com/qijipossible) 贡献的 PR [#3](https://github.com/njzydark/PureVideo/pull/3)（支持添加 SMB 来源时省略共享名称自动枚举服务器磁盘共享） |
+| **JVM 单元测试** | **169 / 169 PASS**（Debug & Release：`CoreTest` 164 + `SmbServerRootTest` 5，`0 failures`, `0 errors`, `0 skipped`） |
+| **社区贡献** | 再次感谢 [@ALONELUR](https://github.com/ALONELUR) 贡献的 PR [#4](https://github.com/njzydark/PureVideo/pull/4)（修复 B 站番剧短预告与 PV 时长被放大 1000 倍问题） |
 
 ---
 
@@ -48,12 +48,13 @@
 
 ---
 
-## 3. 版本演进里程碑总表（`v1.0.0` → `v1.0.45`）
+## 3. 版本演进里程碑总表（`v1.0.0` → `v1.0.46`）
 
 > 每版详尽技术细节、硬件实证与历史实拍链接请查阅 **[docs/CHANGELOG.md](docs/CHANGELOG.md)**。
 
 | 版本 | `versionCode` | 核心里程碑 |
 | --- | :---: | --- |
+| **v1.0.46** | 146 | 修复 B 站番剧短预告 / PV 时长被误放大 1000 倍问题（感谢 [@ALONELUR](https://github.com/ALONELUR) PR [#4](https://github.com/njzydark/PureVideo/pull/4)，169 单测 · 15 `.so` 全 16 KiB） |
 | **v1.0.45** | 145 | 添加 SMB 来源支持省略共享名称自动枚举服务器可见磁盘共享与 Android R8 适配（感谢 [@qijipossible](https://github.com/qijipossible) PR [#3](https://github.com/njzydark/PureVideo/pull/3)，167 单测 · 15 `.so` 全 16 KiB） |
 | **v1.0.44** | 144 | B 站多 P 选集自动滚动定位当前播放分 P（感谢 [@ALONELUR](https://github.com/ALONELUR) 首份社区 PR [#2](https://github.com/njzydark/PureVideo/pull/2)）· GitHub Release 简洁更新亮点自动提取（162 单测 · 15 `.so` 全 16 KiB） |
 | **v1.0.43** | 143 | B3110 原生 Mono2Stereo 实时 2D→3D（QNN HTP V81 + 系统播放器模型零入包自动提取 + HDR/柔光/羽化叠加 + 失败自动回退 2D）· 默认 `AMBIENT` 影院环绕声场 · 高清影院字幕排版升级（`34 sp / 96%` 纯白 SemiBold + 自动迁移）（160 单测 · 15 `.so` 全 16 KiB） |

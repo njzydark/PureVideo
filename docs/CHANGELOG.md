@@ -1,7 +1,25 @@
-# PureVideo 完整版本变更归档（`v1.0.0` → `v1.0.45`）
+# PureVideo 完整版本变更归档（`v1.0.0` → `v1.0.46`）
 
-> 本文件完整归档 PureVideo 自 `v1.0.0` 至 `v1.0.45` 的历次正式版功能清单、B3110 真机硬件实证数据、性能基准对比与空间实拍验收矩阵。  
+> 本文件完整归档 PureVideo 自 `v1.0.0` 至 `v1.0.46` 的历次正式版功能清单、B3110 真机硬件实证数据、性能基准对比与空间实拍验收矩阵。  
 > 最新正式版交付概要请见根目录 [REPORT.md](../REPORT.md)。
+
+---
+
+## `v1.0.46` 修复 B 站番剧短预告时长显示异常（感谢 [@ALONELUR](https://github.com/ALONELUR) 贡献）
+
+<!-- release-notes:start -->
+### 更新亮点
+- **修复 B 站番剧短预告时长显示错误**：修复主剧集列表及番外/PV 分区中不足 20 秒的预告片时长被错误放大 1000 倍（例如 11 秒显示成 3 小时）的问题
+
+### 致谢
+- 再次特别感谢 [@ALONELUR](https://github.com/ALONELUR) 贡献的 PR（[#4](https://github.com/njzydark/PureVideo/pull/4)），以多组真实番剧样本精准定位并彻底修复该问题！
+<!-- release-notes:end -->
+
+> 正式版 `v1.0.46` (`versionCode = 146`) · 字节数 `54,936,827` B（`52.39 MiB`） · SHA-256 `57a7f0a82257ed11fbb62a9cff22b8727471cf8c010ae26ae33d565a360b262f` · JVM 单测 `169 / 169 PASS`（`CoreTest` 164 + `SmbServerRootTest` 5） · 全部 15 个 `arm64-v8a` `.so` 通过 16 KiB `PT_LOAD` 对齐校验。
+
+1. **修复 B 站番剧短预告 / PV 时长解析错误（`core/source/bili/BiliPgc.kt` · `CoreTest.kt` · PR [#4](https://github.com/njzydark/PureVideo/pull/4) by [@ALONELUR](https://github.com/ALONELUR)）**
+   - `pgc/view/web/season` 接口在主剧集列表和附加分区中均以毫秒返回 `duration`，移除原 `normalizePgcDurationMs` 对 `< 20000` 正数误乘 `1000` 的启发式换算，改为直接保留毫秒值（缺失或负值钳位为 `0`），同时保留 `user_status.progress.last_time` 的秒转毫秒逻辑。
+   - 新增 2 项基于真实番剧/PV 样本（7s / 11s / 16s / 19s）的回归单元测试并修正原正片用例输入，总单测提升至 `169 / 169 PASS`。
 
 ---
 

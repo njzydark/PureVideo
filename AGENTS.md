@@ -1,6 +1,6 @@
 # PureVideo — AI Engineering Handbook (`AGENTS.md`)
 
-> Single source of truth for AI coding agents working in `PureVideo` (**`v1.0.45` / `versionCode = 145`**).
+> Single source of truth for AI coding agents working in `PureVideo` (**`v1.0.46` / `versionCode = 146`**).
 > Keep this handbook high-signal and scannable; load deep specs from `docs/` on demand.
 
 ---
@@ -15,7 +15,7 @@
 
 ---
 
-## 2. Task Routing Map (`v1.0.45`)
+## 2. Task Routing Map (`v1.0.46`)
 
 | Task domain | Load doc first | Primary source files |
 | --- | --- | --- |
@@ -36,7 +36,7 @@
 ## 3. Canonical Offline Commands
 
 ```bash
-# 1. JVM unit tests (167 tests across CoreTest + SmbServerRootTest) + signed R8 Release APK
+# 1. JVM unit tests (169 tests across CoreTest + SmbServerRootTest) + signed R8 Release APK
 ./gradlew :app:testReleaseUnitTest :app:assembleRelease --offline
 
 # 2. Deterministic Release gate (CoreTest + aapt2 + apksigner v3 + zipalign 16 KiB + 15x .so ELF 0x4000)
@@ -136,7 +136,7 @@ bash scripts/cleanup_emulator.sh
 
 ## 5. Definition of Done
 
-- [ ] Changes cleanly scoped; `./gradlew :app:testReleaseUnitTest :app:assembleRelease --offline` 100% PASS (**167 tests**).
+- [ ] Changes cleanly scoped; `./gradlew :app:testReleaseUnitTest :app:assembleRelease --offline` 100% PASS (**169 tests**).
 - [ ] `bash scripts/verify_release.sh` PASS (release `CoreTest`, v3 signature, 16 KiB ZIP, all 15 `.so` `PT_LOAD 0x4000`, 5 launcher mipmap densities intact).
 - [ ] Real spatial screenshots (`--spatial --size 1920x1080`) inspected when UI/optics/rendering changed; `bash scripts/cleanup_emulator.sh` executed after emulator runs.
 - [ ] On version release: bump `versionCode`/`versionName` (`app/build.gradle.kts`, `Dialogs.kt`, `Http.kt`), verify APK byte-size + SHA-256 parity (or tag `vX.Y.Z` for `.github/workflows/release.yml`), and update `REPORT.md` + `docs/CHANGELOG.md`.
