@@ -4,6 +4,7 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween as composeTween
@@ -23,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -33,6 +35,7 @@ import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import com.pico.spatial.ui.foundation.layout.zOffset
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -44,6 +47,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.pointer.pointerInput
@@ -60,12 +64,17 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.PopupProperties
 import kotlin.math.roundToInt
 import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Switch
 import com.pico.spatial.ui.design.SwitchDefaults
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.design.windows.BasicSheet
+import com.pico.spatial.ui.design.windows.SpatialPopup
+import com.pico.spatial.ui.design.windows.popup.HorizontalPlacement
+import com.pico.spatial.ui.design.windows.popup.VerticalPlacement
+import com.pico.spatial.ui.design.windows.rememberSpatialPopupPositionProvider
 import com.pico.spatial.ui.foundation.hover.SpatialHoverEffectGroup
 import com.pico.spatial.ui.foundation.hover.spatialHoverEffect
 import com.pico.spatial.ui.foundation.hover.spatialHoverEffectGroup
@@ -124,6 +133,21 @@ object PVColors {
             0.0f to Color.White.copy(alpha = 0.34f),
             0.35f to Color.White.copy(alpha = 0.14f),
             1.0f to Color.White.copy(alpha = 0.06f),
+        )
+
+    // Floating dropdown popover over ObsidianSheet: crisp single-layer deep smoked charcoal card
+    val obsidianDropdownGradient =
+        Brush.verticalGradient(
+            0.0f to Color(0xE60F1117),
+            0.45f to Color(0xEE090A0E),
+            1.0f to Color(0xF4050609),
+        )
+
+    val obsidianDropdownRim =
+        Brush.verticalGradient(
+            0.0f to Color.White.copy(alpha = 0.32f),
+            0.45f to Color.White.copy(alpha = 0.16f),
+            1.0f to Color.White.copy(alpha = 0.09f),
         )
 
     // Buffering & skip HUD over raw video or browse surface (no double backgroundMaterial)
@@ -1032,6 +1056,329 @@ fun SettingToggleRow(
                         uncheckedThumbColor = Color.White.copy(alpha = 0.88f),
                         uncheckedTrackColor = Color.White.copy(alpha = 0.16f),
                     ),
+            )
+        }
+    }
+}
+
+data class ObsidianDropdownOption<T>(
+    val value: T,
+    val triggerLabel: String,
+    val menuLabel: String = triggerLabel,
+    val subtitle: String? = null,
+)
+
+/**
+ * Reusable spatial dropdown trigger + floating smoked-glass menu (`SpatialPopup` on Level23).
+ * Renders safely inside `ObsidianSheet` (`BasicSheet` / `Dialog` window) without parent clipping
+ * or milky default material, with >= 42 dp eye-gaze-friendly items and clean Esc/outside dismiss.
+ */
+@Composable
+fun <T> ObsidianDropdownSelect(
+    options: List<ObsidianDropdownOption<T>>,
+    selectedValue: T,
+    onSelect: (T) -> Unit,
+    modifier: Modifier = Modifier,
+    contentDescription: String = "下拉选择",
+    menuWidth: Dp = 184.dp,
+    expanded: Boolean,
+    onExpandedChange: (Boolean) -> Unit,
+) {
+    val selectedOption = options.firstOrNull { it.value == selectedValue } ?: options.firstOrNull()
+    val currentLabel = selectedOption?.triggerLabel.orEmpty()
+    val triggerShape = CircleShape
+    val triggerGroup = remember { SpatialHoverEffectGroup.obtain() }
+    val chevronRotation by
+        animateFloatAsState(
+            targetValue = if (expanded) 180f else 0f,
+            animationSpec = composeTween(durationMillis = 180, easing = FastOutSlowInEasing),
+            label = "obsidianDropdownChevron",
+        )
+    Box(modifier = modifier, contentAlignment = Alignment.CenterEnd) {
+        Box(
+            Modifier.height(36.dp)
+                .widthIn(min = 84.dp)
+                .spatialHoverEffectGroup(triggerGroup)
+                .silentClick("$contentDescription：$currentLabel") { onExpandedChange(!expanded) }
+                .spatialHoverEffect {
+                    animation(tween(durationMillis = 140, easing = FastOutSlowInEasing)) {
+                        scale(if (it.isActive) 1.03f else 1f)
+                    }
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                Modifier.matchParentSize()
+                    .clip(triggerShape)
+                    .background(
+                        if (expanded) Color.White.copy(alpha = 0.19f)
+                        else Color.White.copy(alpha = 0.11f)
+                    )
+                    .border(
+                        0.75.dp,
+                        Color.White.copy(alpha = if (expanded) 0.30f else 0.16f),
+                        triggerShape,
+                    )
+            )
+            Box(
+                Modifier.matchParentSize()
+                    .spatialHoverEffect {
+                        animation(tween(durationMillis = 135, easing = FastOutSlowInEasing)) {
+                            alpha(if (it.isActive) 1f else 0f)
+                        }
+                    }
+                    .clip(triggerShape)
+                    .background(Color.White.copy(alpha = 0.12f))
+                    .border(0.9.dp, Color.White.copy(alpha = 0.32f), triggerShape)
+            )
+            Row(
+                Modifier.padding(start = 13.dp, end = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                PVText(
+                    currentLabel,
+                    style =
+                        PicoTheme.typography.labelLarge.copy(
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                    color = PVColors.textPrimary,
+                )
+                Box(Modifier.graphicsLayer { rotationZ = chevronRotation }) {
+                    Glyph(
+                        Icons.Rounded.KeyboardArrowDown,
+                        color = PVColors.textSecondary,
+                        size = 16.dp,
+                    )
+                }
+            }
+        }
+
+        if (expanded) {
+            val positionProvider =
+                rememberSpatialPopupPositionProvider(
+                    horizontalPlacement = HorizontalPlacement.alignEnd(),
+                    verticalPlacement = VerticalPlacement.below(6.dp),
+                )
+            val menuShape = RoundedCornerShape(18.dp)
+            SpatialPopup(
+                onDismissRequest = { onExpandedChange(false) },
+                popupPositionProvider = positionProvider,
+                cornerRadius = 18.dp,
+                defaultMinWidth = menuWidth,
+                defaultMinHeight = 0.dp,
+                disableMaterialBackground = true,
+                properties =
+                    PopupProperties(
+                        focusable = true,
+                        dismissOnBackPress = true,
+                        dismissOnClickOutside = true,
+                        clippingEnabled = false,
+                    ),
+            ) {
+                Column(
+                    Modifier.width(menuWidth)
+                        .onPreviewKeyEvent { keyEvent ->
+                            val native = keyEvent.nativeKeyEvent
+                            if (
+                                native.keyCode == ShortcutKeyCodes.ESCAPE &&
+                                    native.action == android.view.KeyEvent.ACTION_DOWN &&
+                                    native.repeatCount == 0
+                            ) {
+                                onExpandedChange(false)
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        .shadow(elevation = 18.dp, shape = menuShape, clip = false)
+                        .clip(menuShape)
+                        .backgroundMaterial(
+                            enable = true,
+                            style = Material.Regular,
+                            highlight = MaterialHighlight.Automatic,
+                        )
+                        .background(PVColors.obsidianDropdownGradient)
+                        .background(PVColors.obsidianSheetTopSheen)
+                        .border(BorderStroke(1.dp, PVColors.obsidianDropdownRim), menuShape)
+                        .padding(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    options.forEach { option ->
+                        ObsidianDropdownMenuItem(
+                            label = option.menuLabel,
+                            subtitle = option.subtitle,
+                            selected = option.value == selectedValue,
+                        ) {
+                            onExpandedChange(false)
+                            if (option.value != selectedValue) {
+                                onSelect(option.value)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun <T> ObsidianDropdownSelect(
+    options: List<ObsidianDropdownOption<T>>,
+    selectedValue: T,
+    onSelect: (T) -> Unit,
+    modifier: Modifier = Modifier,
+    contentDescription: String = "下拉选择",
+    menuWidth: Dp = 184.dp,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    ObsidianDropdownSelect(
+        options = options,
+        selectedValue = selectedValue,
+        onSelect = onSelect,
+        modifier = modifier,
+        contentDescription = contentDescription,
+        menuWidth = menuWidth,
+        expanded = expanded,
+        onExpandedChange = { expanded = it },
+    )
+}
+
+@Composable
+private fun ObsidianDropdownMenuItem(
+    label: String,
+    subtitle: String? = null,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val itemShape = RoundedCornerShape(12.dp)
+    val group = remember { SpatialHoverEffectGroup.obtain() }
+    Box(
+        Modifier.fillMaxWidth()
+            .heightIn(min = 42.dp)
+            .spatialHoverEffectGroup(group)
+            .silentClick(label, onClick),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Box(
+            Modifier.matchParentSize()
+                .clip(itemShape)
+                .background(if (selected) Color.White.copy(alpha = 0.14f) else Color.Transparent)
+                .let {
+                    if (selected) it.border(0.75.dp, Color.White.copy(alpha = 0.22f), itemShape)
+                    else it
+                }
+        )
+        Box(
+            Modifier.matchParentSize()
+                .spatialHoverEffect {
+                    animation(tween(durationMillis = 135, easing = FastOutSlowInEasing)) {
+                        alpha(if (it.isActive) 1f else 0f)
+                    }
+                }
+                .clip(itemShape)
+                .background(Color.White.copy(alpha = if (selected) 0.10f else 0.18f))
+                .border(0.9.dp, Color.White.copy(alpha = 0.34f), itemShape)
+        )
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                PVText(
+                    label,
+                    style =
+                        PicoTheme.typography.bodyMedium.copy(
+                            fontSize = 13.5.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        ),
+                    color = if (selected) Color.White else PVColors.textPrimary.copy(alpha = 0.88f),
+                )
+                if (!subtitle.isNullOrBlank()) {
+                    PVText(
+                        subtitle,
+                        style = PicoTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
+                        color = PVColors.textTertiary,
+                    )
+                }
+            }
+            if (selected) {
+                Glyph(Icons.Rounded.Check, color = Color.White, size = 16.dp)
+            }
+        }
+    }
+}
+
+/** Settings row pairing a title + subtitle with a right-aligned [ObsidianDropdownSelect]. */
+@Composable
+fun <T> ObsidianDropdownRow(
+    title: String,
+    options: List<ObsidianDropdownOption<T>>,
+    selectedValue: T,
+    onSelect: (T) -> Unit,
+    modifier: Modifier = Modifier,
+    subtitle: String? = null,
+    menuWidth: Dp = 184.dp,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val rowShape = RoundedCornerShape(12.dp)
+    val group = remember { SpatialHoverEffectGroup.obtain() }
+    Box(
+        modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .spatialHoverEffectGroup(group)
+            .silentClick(null) { expanded = !expanded },
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Box(
+            Modifier.matchParentSize()
+                .spatialHoverEffect {
+                    animation(tween(durationMillis = 135, easing = FastOutSlowInEasing)) {
+                        alpha(if (it.isActive) 1f else 0f)
+                    }
+                }
+                .clip(rowShape)
+                .background(Color.White.copy(alpha = 0.16f))
+                .border(1.dp, Color.White.copy(alpha = 0.30f), rowShape)
+        )
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(
+                Modifier.weight(1f).padding(end = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                PVText(
+                    title,
+                    style =
+                        PicoTheme.typography.bodyMedium.copy(
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                    color = PVColors.textPrimary,
+                )
+                if (!subtitle.isNullOrBlank()) {
+                    PVText(
+                        subtitle,
+                        style = PicoTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                        color = PVColors.textTertiary,
+                        maxLines = 2,
+                    )
+                }
+            }
+            ObsidianDropdownSelect(
+                options = options,
+                selectedValue = selectedValue,
+                onSelect = onSelect,
+                contentDescription = title,
+                menuWidth = menuWidth,
+                expanded = expanded,
+                onExpandedChange = { expanded = it },
             )
         }
     }

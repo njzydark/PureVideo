@@ -234,12 +234,20 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         private set
     var separateCinemaWindow by mutableStateOf(vault.readGlobalCinemaPrefs()?.separateCinemaWindow ?: true)
         private set
+    var browseWindowPlacement by mutableStateOf(
+        BrowsePlacementPreference.fromId(vault.readGlobalCinemaPrefs()?.browseWindowPlacement)
+    )
+        private set
     /**
      * Latched per playback session so toggling `独立影院窗口` in Settings while a video is already
      * playing in `PureVideoCinema` never spawns a second concurrent inline `Cinema()` inside Browse.
      */
     var activePlaybackUsesSeparateWindow by mutableStateOf(separateCinemaWindow)
         private set
+
+    init {
+        CinemaWindowHub.syncBrowsePlacement(browseWindowPlacement)
+    }
 
     /**
      * Cross-screen Bilibili interaction cache (`"$sourceId:$bvid"` -> [EntryInteractionState])
@@ -292,6 +300,15 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         }
         val existing = vault.readGlobalCinemaPrefs() ?: GlobalCinemaPrefs()
         vault.writeGlobalCinemaPrefs(existing.copy(separateCinemaWindow = enabled))
+    }
+
+    fun updateBrowseWindowPlacement(placement: BrowsePlacementPreference) {
+        val normalized = BrowsePlacementPreference.fromId(placement.id)
+        if (browseWindowPlacement == normalized && CinemaWindowHub.browsePlacement == normalized) return
+        browseWindowPlacement = normalized
+        CinemaWindowHub.syncBrowsePlacement(normalized)
+        val existing = vault.readGlobalCinemaPrefs() ?: GlobalCinemaPrefs()
+        vault.writeGlobalCinemaPrefs(existing.copy(browseWindowPlacement = normalized.id))
     }
 
     fun selectFileViewMode(mode: FileViewMode) {

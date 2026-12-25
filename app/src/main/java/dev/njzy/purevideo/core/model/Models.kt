@@ -803,6 +803,8 @@ data class Prefs(
     val autoPauseOnDoff: Boolean = true,
     // Dedicated spatial Cinema window (Tier 3 global pref, default true; falls back to single window when false)
     val separateCinemaWindow: Boolean = true,
+    // Default spatial placement for Browse window when summoned during independent Cinema playback
+    val browseWindowPlacement: String = DEFAULT_BROWSE_WINDOW_PLACEMENT,
 )
 
 const val DEFAULT_COLOR_MAP_PREF = 2 // ColorMappingMode.PASSTHROUGH.prefValue
@@ -811,6 +813,14 @@ const val DEFAULT_MVC_AUTO_CROP_PREF = 0 // 0 = ON (crops baked-in 2.39:1 Blu-ra
 const val DEFAULT_SUBTITLE_SIZE_SP = 34f // Crisp cinema subtitle size matching PICO OS 6 system cinema
 const val DEFAULT_SUBTITLE_DIM = 0.96f // Luminous pure-white default (replacing dim 0.70 gray)
 const val CURRENT_SUBTITLE_STYLE_VERSION = 1
+const val DEFAULT_BROWSE_WINDOW_PLACEMENT = "right"
+private val VALID_BROWSE_WINDOW_PLACEMENTS = setOf("right", "left", "bottom", "top")
+
+/** Normalizes persisted Browse window placement to one of the 4 non-occluding directions (`right` default). */
+fun sanitizeBrowseWindowPlacement(raw: String?): String {
+    val norm = raw?.trim()?.lowercase().orEmpty()
+    return if (norm in VALID_BROWSE_WINDOW_PLACEMENTS) norm else DEFAULT_BROWSE_WINDOW_PLACEMENT
+}
 
 /**
  * Tier 2 per-video persisted record stored under `t.key`.
@@ -1064,6 +1074,7 @@ data class GlobalCinemaPrefs(
     val aiStereoFeatureEnabled: Boolean = false,
     val aiStereoStrength: Float = 0.50f,
     val separateCinemaWindow: Boolean = true,
+    val browseWindowPlacement: String = DEFAULT_BROWSE_WINDOW_PLACEMENT,
 )
 
 /**
@@ -1137,6 +1148,10 @@ fun parseGlobalCinemaPrefsJson(
                 if (jsonObj.has("separateCinemaWindow") && !jsonObj.get("separateCinemaWindow").isJsonNull)
                     parsed.separateCinemaWindow
                 else true,
+            browseWindowPlacement =
+                if (jsonObj.has("browseWindowPlacement") && !jsonObj.get("browseWindowPlacement").isJsonNull)
+                    sanitizeBrowseWindowPlacement(parsed.browseWindowPlacement)
+                else DEFAULT_BROWSE_WINDOW_PLACEMENT,
         )
     return sanitizeGlobalCinemaPrefs(resolved)
 }
@@ -1181,6 +1196,7 @@ fun sanitizeGlobalCinemaPrefs(g: GlobalCinemaPrefs): GlobalCinemaPrefs =
         aiStereoFeatureEnabled = g.aiStereoFeatureEnabled,
         aiStereoStrength = clampFinite(g.aiStereoStrength, 0.50f, 0.10f, 1.0f),
         separateCinemaWindow = g.separateCinemaWindow,
+        browseWindowPlacement = sanitizeBrowseWindowPlacement(g.browseWindowPlacement),
     )
 
 fun extractGlobalCinemaPrefs(
@@ -1224,6 +1240,7 @@ fun extractGlobalCinemaPrefs(
             aiStereoFeatureEnabled = p.aiStereoFeatureEnabled,
             aiStereoStrength = p.aiStereoStrength,
             separateCinemaWindow = p.separateCinemaWindow,
+            browseWindowPlacement = sanitizeBrowseWindowPlacement(p.browseWindowPlacement),
         )
     )
 
@@ -1292,6 +1309,7 @@ fun applyGlobalCinemaPrefs(
         autoPlayNext = g.autoPlayNext,
         autoPauseOnDoff = g.autoPauseOnDoff,
         separateCinemaWindow = g.separateCinemaWindow,
+        browseWindowPlacement = g.browseWindowPlacement,
     )
 }
 

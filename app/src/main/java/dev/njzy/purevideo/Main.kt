@@ -77,6 +77,7 @@ fun mainApp(scope: SpatialAppScope) =
                                 BrowsePlacementPreference.RIGHT -> Placement.right(cinemaProxy, offset = 28.dp)
                                 BrowsePlacementPreference.LEFT -> Placement.left(cinemaProxy, offset = 28.dp)
                                 BrowsePlacementPreference.BOTTOM -> Placement.bottom(cinemaProxy, offset = 28.dp)
+                                BrowsePlacementPreference.TOP -> Placement.top(cinemaProxy, offset = 28.dp)
                                 BrowsePlacementPreference.NONE -> Placement.none()
                             }
                         }

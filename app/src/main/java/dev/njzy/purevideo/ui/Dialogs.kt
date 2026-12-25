@@ -1,7 +1,13 @@
 package dev.njzy.purevideo.ui
 
 import android.graphics.Bitmap
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween as composeTween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -708,6 +714,44 @@ fun Dialogs(l: Library, local: () -> Unit) {
                                 ) { enabled ->
                                     l.updateSeparateCinemaWindow(enabled)
                                 }
+                                AnimatedVisibility(
+                                    visible = l.separateCinemaWindow,
+                                    enter =
+                                        expandVertically(
+                                            animationSpec =
+                                                composeTween(
+                                                    durationMillis = 200,
+                                                    easing = FastOutSlowInEasing,
+                                                )
+                                        ) + fadeIn(composeTween(durationMillis = 180)),
+                                    exit =
+                                        shrinkVertically(
+                                            animationSpec =
+                                                composeTween(
+                                                    durationMillis = 180,
+                                                    easing = FastOutSlowInEasing,
+                                                )
+                                        ) + fadeOut(composeTween(durationMillis = 140)),
+                                ) {
+                                    val placementOptions =
+                                        remember {
+                                            BrowsePlacementPreference.selectableOptions.map { pref ->
+                                                ObsidianDropdownOption(
+                                                    value = pref,
+                                                    triggerLabel = pref.label,
+                                                    menuLabel = pref.menuLabel,
+                                                )
+                                            }
+                                        }
+                                    ObsidianDropdownRow(
+                                        title = "片库唤出位置",
+                                        subtitle = "播放中展开片库时的默认出现方位",
+                                        options = placementOptions,
+                                        selectedValue = l.browseWindowPlacement,
+                                        onSelect = { l.updateBrowseWindowPlacement(it) },
+                                        menuWidth = 184.dp,
+                                    )
+                                }
                                 SettingToggleRow(
                                     title = "摘下头显自动暂停",
                                     subtitle = "仅在取下头显或息屏时自动暂停，透视打开其他应用不中断",
@@ -724,7 +768,6 @@ fun Dialogs(l: Library, local: () -> Unit) {
                                 }
                             }
 
-                            Spacer(Modifier.height(2.dp))
                             HairlineHorizontalDivider()
                             ObsidianSectionHeader("主窗口尺寸预设")
                             val presets = listOf(1120, 1280, 1536)
@@ -754,7 +797,6 @@ fun Dialogs(l: Library, local: () -> Unit) {
                                 val autoCheckEnabled by l.updateManager.autoCheckEnabled.collectAsState()
                                 val soundEnabled by l.updateManager.soundEnabled.collectAsState()
                                 if (updateEligible) {
-                                    Spacer(Modifier.height(2.dp))
                                     HairlineHorizontalDivider()
                                     ObsidianSectionHeader("软件更新")
                                     Column(
@@ -792,10 +834,9 @@ fun Dialogs(l: Library, local: () -> Unit) {
                                 }
                             }
 
-                            Spacer(Modifier.height(2.dp))
                             HairlineHorizontalDivider()
                             Row(
-                                Modifier.fillMaxWidth().padding(top = 4.dp),
+                                Modifier.fillMaxWidth().padding(top = 2.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
