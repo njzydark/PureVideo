@@ -801,6 +801,8 @@ data class Prefs(
     val autoPlayNext: Boolean = true,
     // Auto-pause playback when headset is removed / screen turns off (Tier 3 global pref, default true)
     val autoPauseOnDoff: Boolean = true,
+    // Dedicated spatial Cinema window (Tier 3 global pref, default true; falls back to single window when false)
+    val separateCinemaWindow: Boolean = true,
 )
 
 const val DEFAULT_COLOR_MAP_PREF = 2 // ColorMappingMode.PASSTHROUGH.prefValue
@@ -1061,6 +1063,7 @@ data class GlobalCinemaPrefs(
     val subtitleStyleVersion: Int = CURRENT_SUBTITLE_STYLE_VERSION,
     val aiStereoFeatureEnabled: Boolean = false,
     val aiStereoStrength: Float = 0.50f,
+    val separateCinemaWindow: Boolean = true,
 )
 
 /**
@@ -1130,6 +1133,10 @@ fun parseGlobalCinemaPrefsJson(
                 if (jsonObj.has("aiStereoStrength") && !jsonObj.get("aiStereoStrength").isJsonNull)
                     parsed.aiStereoStrength
                 else 0.50f,
+            separateCinemaWindow =
+                if (jsonObj.has("separateCinemaWindow") && !jsonObj.get("separateCinemaWindow").isJsonNull)
+                    parsed.separateCinemaWindow
+                else true,
         )
     return sanitizeGlobalCinemaPrefs(resolved)
 }
@@ -1173,6 +1180,7 @@ fun sanitizeGlobalCinemaPrefs(g: GlobalCinemaPrefs): GlobalCinemaPrefs =
         subtitleStyleVersion = CURRENT_SUBTITLE_STYLE_VERSION,
         aiStereoFeatureEnabled = g.aiStereoFeatureEnabled,
         aiStereoStrength = clampFinite(g.aiStereoStrength, 0.50f, 0.10f, 1.0f),
+        separateCinemaWindow = g.separateCinemaWindow,
     )
 
 fun extractGlobalCinemaPrefs(
@@ -1215,6 +1223,7 @@ fun extractGlobalCinemaPrefs(
             autoPauseOnDoff = p.autoPauseOnDoff,
             aiStereoFeatureEnabled = p.aiStereoFeatureEnabled,
             aiStereoStrength = p.aiStereoStrength,
+            separateCinemaWindow = p.separateCinemaWindow,
         )
     )
 
@@ -1282,6 +1291,7 @@ fun applyGlobalCinemaPrefs(
         corner = g.corner,
         autoPlayNext = g.autoPlayNext,
         autoPauseOnDoff = g.autoPauseOnDoff,
+        separateCinemaWindow = g.separateCinemaWindow,
     )
 }
 

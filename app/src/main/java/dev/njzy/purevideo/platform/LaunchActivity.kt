@@ -11,11 +11,14 @@ import dev.njzy.purevideo.core.offline.EXTRA_OPEN_OFFLINE_DOWNLOADS
 import dev.njzy.purevideo.core.offline.OfflineDownloadManager
 import dev.njzy.purevideo.core.offline.parseOfflineDeepLink
 import dev.njzy.purevideo.core.update.AppUpdateManager
+import dev.njzy.purevideo.ui.CinemaWindowHub
 import dev.njzy.purevideo.ui.KeyboardShortcutRegistry
+import dev.njzy.purevideo.ui.WINDOW_SCOPE_BROWSE
 
 class LaunchActivity : SpatialLaunchActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CinemaWindowHub.onBrowseActivityCreated(System.identityHashCode(this))
         // Enable wide color gamut + HDR window color mode on B3110 Micro-OLED (PXR-HWUI enableWideColorSpace[1])
         runCatching {
             window.colorMode = ActivityInfo.COLOR_MODE_HDR
@@ -35,7 +38,7 @@ class LaunchActivity : SpatialLaunchActivity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (!hasWindowFocus()) {
-            KeyboardShortcutRegistry.clearConsumedKeys()
+            KeyboardShortcutRegistry.clearConsumedKeys(WINDOW_SCOPE_BROWSE)
             return super.dispatchKeyEvent(event)
         }
         if (
@@ -43,6 +46,7 @@ class LaunchActivity : SpatialLaunchActivity() {
                 event = event,
                 hostTextEditorFocused = isHostTextInputFocused(),
                 hasWindowFocus = true,
+                scopeId = WINDOW_SCOPE_BROWSE,
             )
         ) {
             return true
@@ -53,8 +57,15 @@ class LaunchActivity : SpatialLaunchActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (!hasFocus) {
-            KeyboardShortcutRegistry.clearConsumedKeys()
+            KeyboardShortcutRegistry.clearConsumedKeys(WINDOW_SCOPE_BROWSE)
         }
+    }
+
+    override fun onDestroy() {
+        if (isFinishing) {
+            CinemaWindowHub.onBrowseActivityFinishing(System.identityHashCode(this))
+        }
+        super.onDestroy()
     }
 
     private fun isHostTextInputFocused(): Boolean {

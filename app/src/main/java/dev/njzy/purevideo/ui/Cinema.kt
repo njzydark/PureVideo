@@ -75,6 +75,7 @@ import com.pico.spatial.ui.foundation.layout.zOffset
 import com.pico.spatial.ui.foundation.window.Augment
 import com.pico.spatial.ui.foundation.window.AugmentContentAlignment
 import com.pico.spatial.ui.platform.LocalSpatialContainerStateOwner
+import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
 import dev.njzy.puremvc.MvcEngineStats
 import dev.njzy.puremvc.MvcStreamLayout
 import dev.njzy.purevideo.core.model.*
@@ -1626,13 +1627,19 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                     }
                     PlayerEscapeStep.CANCEL_RETRY_AND_EXIT -> {
                         cancelRetry()
-                        l.target = null
+                        exitCinema()
                     }
-                    PlayerEscapeStep.EXIT_PLAYER -> l.target = null
+                    PlayerEscapeStep.EXIT_PLAYER -> exitCinema()
                 }
             }
         }
         return ShortcutDispatchOutcome.CONSUMED
+    }
+
+    var onExitCinema: (() -> Unit)? = null
+
+    fun exitCinema() {
+        onExitCinema?.invoke() ?: run { l.target = null }
     }
 
     val parent =
@@ -2116,13 +2123,33 @@ fun Cinema(l: Library, t: PlaybackTarget) {
     val p = a.p
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val view = androidx.compose.ui.platform.LocalView.current
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val navigator = LocalSpatialNavigator.current
+    val shortcutScopeId = LocalWindowShortcutScope.current
     val spatialStateOwner = LocalSpatialContainerStateOwner.current
     var activePresenceMonitor by remember { mutableStateOf<HeadsetPresenceMonitor?>(null) }
 
-    // Keep Session's autoPauseOnDoff mirror aligned with Library's live global toggle
-    LaunchedEffect(l.autoPauseOnDoff) {
-        if (a.p.autoPauseOnDoff != l.autoPauseOnDoff) {
-            a.p = a.p.copy(autoPauseOnDoff = l.autoPauseOnDoff)
+    SideEffect {
+        a.onExitCinema = {
+            if (l.activePlaybackUsesSeparateWindow) {
+                CinemaWindowHub.requestCloseCinema(ctx, l, navigator, reason = "cinema-exit")
+            } else {
+                l.target = null
+            }
+        }
+    }
+
+    // Keep Session's Tier 3 global toggle mirrors aligned with Library's live settings
+    LaunchedEffect(l.autoPauseOnDoff, l.separateCinemaWindow) {
+        if (
+            a.p.autoPauseOnDoff != l.autoPauseOnDoff ||
+                a.p.separateCinemaWindow != l.separateCinemaWindow
+        ) {
+            a.p =
+                a.p.copy(
+                    autoPauseOnDoff = l.autoPauseOnDoff,
+                    separateCinemaWindow = l.separateCinemaWindow,
+                )
         }
     }
     LaunchedEffect(a.playing, activePresenceMonitor) {
@@ -2589,15 +2616,19 @@ fun Cinema(l: Library, t: PlaybackTarget) {
         }
         l.playerControlsVisible = captionBarTargetVisible
     }
-    DisposableEffect(a) {
+    DisposableEffect(a, shortcutScopeId) {
         val shortcutToken = Any()
         val seekGate = RepeatThrottleGate(120L)
         val volumeGate = RepeatThrottleGate(90L)
-        KeyboardShortcutRegistry.register(shortcutToken, "Cinema") { input, textFocused ->
+        KeyboardShortcutRegistry.register(
+            shortcutToken,
+            "Cinema",
+            scopeId = shortcutScopeId,
+        ) { input, textFocused ->
             a.handleKeyboardShortcut(input, textFocused, seekGate, volumeGate)
         }
         onDispose {
-            KeyboardShortcutRegistry.unregister(shortcutToken)
+            KeyboardShortcutRegistry.unregister(shortcutToken, scopeId = shortcutScopeId)
             l.playerControlsVisible = true
         }
     }
@@ -2620,14 +2651,14 @@ fun Cinema(l: Library, t: PlaybackTarget) {
             a.biliFavSheetOpen -> a.biliFavSheetOpen = false
             a.retrying -> {
                 a.cancelRetry()
-                l.target = null
+                a.exitCinema()
             }
             a.error != "" -> a.error = ""
             a.activePopover != BottomPopover.NONE -> a.activePopover = BottomPopover.NONE
             a.panel != "" -> a.panel = ""
             a.leftPanel != "" -> a.leftPanel = ""
             a.locked -> a.locked = false
-            else -> l.target = null
+            else -> a.exitCinema()
         }
     }
 
@@ -3048,9 +3079,9 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                     Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Pill("返回", icons.ArrowBack, compact = true) {
+                    Pill(if (l.activePlaybackUsesSeparateWindow) "退出播放" else "返回", icons.ArrowBack, compact = true) {
                         a.cancelRetry()
-                        l.target = null
+                        a.exitCinema()
                     }
                 }
             }
