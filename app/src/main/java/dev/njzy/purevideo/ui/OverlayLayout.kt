@@ -208,6 +208,26 @@ fun computeSideWingHeightDp(
 }
 
 /**
+ * Computes the width (dp) of the floating bottom playback control capsule.
+ *
+ * - Single movie / live (`hasEpisodeSeries == false`): clamps `(windowWidthDp - 80)` into `[600, 704] dp`.
+ * - Multi-episode / multi-part series (`hasEpisodeSeries == true`): raises the floor to `640 dp`
+ *   so the symmetric 5-button center transport (`250 dp`) leaves `>= 173 dp` on both left and right
+ *   zones (keeping the 4-icon `170 dp` right cluster and up-to-4-icon left cluster squeeze-free on
+ *   narrow / portrait windows).
+ */
+fun computeBottomControlBarWidthDp(
+    windowWidthDp: Float,
+    hasEpisodeSeries: Boolean,
+): Float {
+    val minWidth = if (hasEpisodeSeries) 640f else 600f
+    val maxWidth = 704f
+    if (windowWidthDp.isNaN() || windowWidthDp <= 0f) return minWidth
+    if (windowWidthDp == Float.POSITIVE_INFINITY) return maxWidth
+    return (windowWidthDp - 80f).coerceIn(minWidth, maxWidth)
+}
+
+/**
  * Spatial Augment offsets anchored to the actual fitted video edge instead of the outer WindowContainer
  * bounds — keeps bottom capsule & side wings tightly hugged to the cinema screen after any window resize,
  * aspect ratio change, letterbox crop, or Ambient Edge Glow margin.
