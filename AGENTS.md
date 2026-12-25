@@ -1,6 +1,6 @@
 # PureVideo — AI Engineering Handbook (`AGENTS.md`)
 
-> Single source of truth for AI coding agents working in `PureVideo` (**`v1.0.46` / `versionCode = 146`**).
+> Single source of truth for AI coding agents working in `PureVideo` (**`v1.0.47` / `versionCode = 147`**).
 > Keep this handbook high-signal and scannable; load deep specs from `docs/` on demand.
 
 ---
@@ -15,11 +15,11 @@
 
 ---
 
-## 2. Task Routing Map (`v1.0.46`)
+## 2. Task Routing Map (`v1.0.47`)
 
 | Task domain | Load doc first | Primary source files |
 | --- | --- | --- |
-| Architecture, 3-tier persistence, offline cache & notification service, window sizing, sources | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | `Main.kt`, `platform/LaunchActivity.kt`, `core/model/Models.kt`, `core/storage/Vault.kt`, `core/offline/*`, `core/source/*`, `core/source/bili/*`, `ui/Library.kt` |
+| Architecture, 3-tier persistence, offline cache & notification service, in-app update compliance & modal nav stack, window sizing, sources | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | `Main.kt`, `platform/LaunchActivity.kt`, `core/model/Models.kt`, `core/storage/Vault.kt`, `core/offline/*`, `core/update/*`, `core/source/*`, `core/source/bili/*`, `ui/Library.kt`, `ui/UpdateUi.kt` |
 | Spatial glass UI, Hero carousel, Bili 6-channel/Discover/Detail/Interactions, offline cache UI, icons/badges, glow/feather, directional pure black curtain, CaptionBar & window convergence, eye-gaze controls, keyboard shortcuts | [docs/SPATIAL_UI_AND_OPTICS.md](docs/SPATIAL_UI_AND_OPTICS.md) | `ui/Design.kt`, `ui/Icons.kt`, `ui/CinemaBadges.kt`, `ui/Browse.kt`, `ui/BiliProfile.kt`, `ui/BiliDiscover.kt`, `ui/BiliDetail.kt`, `ui/BiliInteractions.kt`, `ui/FileBrowser.kt`, `ui/OfflineScreen.kt`, `ui/Dialogs.kt`, `ui/Cinema.kt`, `ui/Controls.kt`, `ui/SeriesWing.kt`, `ui/BiliWings.kt`, `ui/DanmakuEngine.kt`, `ui/KeyboardShortcuts.kt`, `ui/SpatialTimeline.kt`, `ui/OverlayLayout.kt`, `ui/Screen.kt`, `ui/Ambient.kt`, `ui/VignetteOverlay.kt` |
 | HDR zero-copy / `RGBA16F`, B3110 DV DM v4.0 `BT.2020 + gamma 2.16`, 2D/3D MVC auto-crop lock, canonical resolution tracker, 3D MVC fast-open & hot-swap, SMB/WebDAV/Emby/Bili, `libpureass.so`, audio, headset-off auto-pause | [docs/PLAYBACK_AND_MEDIA.md](docs/PLAYBACK_AND_MEDIA.md) | `player/Media.kt`, `player/ScreenRenderers.java`, `player/VideoColorPolicy.kt`, `player/Eyes.kt`, `player/MvcPipeline.kt`, `player/MvcSource.kt`, `player/SmbDataSource.kt`, `player/Disc.kt`, `player/TrueHd.kt`, `player/AssSubtitleEngine.kt`, `player/MkvFontScanner.kt`, `player/SubtitleCharset.kt`, `player/PgsCueCache.kt`, `player/SeiStereoParser.kt`, `player/PlaybackResilience.kt`, `player/HeadsetPresenceMonitor.kt`, `probe/AuthReader.java` |
 | Real-time 2D-to-3D (B3110 native Mono2Stereo), system-player model extraction, package-size and feature-off impact, HDR/feather/PhotonGlow integration, native 16 KiB relayout & release instrumentation | [docs/NATIVE_2D_TO_3D.md](docs/NATIVE_2D_TO_3D.md) | `player/stereo/AiStereoProcessor.kt`, `player/stereo/NativeMono2StereoEngine.kt`, `player/stereo/Mono2StereoModelStore.kt`, `com/ss/android/spatial/videoplayer/mono2stereo/Mono2StereoJNI.kt`, `ui/Screen.kt`, `ui/Controls.kt`, `ui/Dialogs.kt`, `AndroidManifest.xml`, `scripts/align_elf_16k.py` |
@@ -36,7 +36,7 @@
 ## 3. Canonical Offline Commands
 
 ```bash
-# 1. JVM unit tests (169 tests across CoreTest + SmbServerRootTest) + signed R8 Release APK
+# 1. JVM unit tests (191 tests across CoreTest + SmbServerRootTest + UpdatePolicyTest) + signed R8 Release APK
 ./gradlew :app:testReleaseUnitTest :app:assembleRelease --offline
 
 # 2. Deterministic Release gate (CoreTest + aapt2 + apksigner v3 + zipalign 16 KiB + 15x .so ELF 0x4000)
@@ -136,7 +136,7 @@ bash scripts/cleanup_emulator.sh
 
 ## 5. Definition of Done
 
-- [ ] Changes cleanly scoped; `./gradlew :app:testReleaseUnitTest :app:assembleRelease --offline` 100% PASS (**169 tests**).
+- [ ] Changes cleanly scoped; `./gradlew :app:testReleaseUnitTest :app:assembleRelease --offline` 100% PASS (**191 tests**).
 - [ ] `bash scripts/verify_release.sh` PASS (release `CoreTest`, v3 signature, 16 KiB ZIP, all 15 `.so` `PT_LOAD 0x4000`, 5 launcher mipmap densities intact).
 - [ ] Real spatial screenshots (`--spatial --size 1920x1080`) inspected when UI/optics/rendering changed; `bash scripts/cleanup_emulator.sh` executed after emulator runs.
 - [ ] On version release: bump `versionCode`/`versionName` (`app/build.gradle.kts`, `Dialogs.kt`, `Http.kt`), verify APK byte-size + SHA-256 parity (or tag `vX.Y.Z` for `.github/workflows/release.yml`), and update `REPORT.md` + `docs/CHANGELOG.md`.

@@ -1,6 +1,6 @@
 # 自动化验证、空间模拟器实拍与开源 CI/发布规范（`docs/VERIFICATION_AND_RELEASE.md`）
 
-PureVideo **`v1.0.46`** 的离线构建测试、16 KiB（全部 15 个 `.so`）与 v3 签名门禁、GitHub Actions 开源自动化工作流、`pico-cli` 空间实拍规范、B3110 正式包真机验证与环境清理铁律。
+PureVideo **`v1.0.47`** 的离线构建测试、16 KiB（全部 15 个 `.so`）与 v3 签名门禁、Vibe Lab 无私钥合规权限隔离、GitHub Actions 开源自动化工作流、`pico-cli` 空间实拍规范、B3110 正式包真机验证与环境清理铁律。
 
 ---
 
@@ -9,7 +9,7 @@ PureVideo **`v1.0.46`** 的离线构建测试、16 KiB（全部 15 个 `.so`）�
 所有 Gradle 任务支持离线执行（`--offline`）：
 
 ```bash
-# 1. 运行全量 Release JVM 单元测试（169 项：CoreTest 164 + SmbServerRootTest 5）并编译 R8 Release APK
+# 1. 运行全量 Release JVM 单元测试（191 项：CoreTest 164 + SmbServerRootTest 5 + UpdatePolicyTest 22）并编译 R8 Release APK
 ./gradlew :app:testReleaseUnitTest :app:assembleRelease --offline
 
 # 2. 执行完整发布验证门禁（Release CoreTest + aapt2 + apksigner v3 + zipalign 16 KiB + 全部 15 个 .so ELF 0x4000）
@@ -17,7 +17,7 @@ bash scripts/verify_release.sh
 ```
 
 `scripts/verify_release.sh` 依次校验并落盘证据：
-1. **Release JVM 单元测试**：运行 `:app:testReleaseUnitTest`（**169 / 169 PASS**：`CoreTest` 164 + `SmbServerRootTest` 5，`0 failures, 0 errors, 0 skipped`），归档 XML 至 `evidence/TEST-dev.njzy.purevideo.CoreTest.xml`。
+1. **Release JVM 单元测试**：运行 `:app:testReleaseUnitTest`（**191 / 191 PASS**：`CoreTest` 164 + `SmbServerRootTest` 5 + `UpdatePolicyTest` 22，`0 failures, 0 errors, 0 skipped`），归档 XML 至 `evidence/TEST-dev.njzy.purevideo.CoreTest.xml`。
 2. **包体元数据（`aapt2 dump badging`）**：校验包名 `dev.njzy.purevideo`、`minSdk = 35`、`targetSdk = 35`、目标 `versionName`/`versionCode`，以及 `mipmap-{mdpi..xxxhdpi}` 全部 5 档多密度启动图标齐备。
 3. **签名验证（`apksigner verify`）**：确认 **APK Signature Scheme v3** 校验通过（`1 signer`）。
 4. **ZIP 16 KiB 对齐（`zipalign -c -P 16 4`）**：确认 APK 内未压缩 `.so` 按 16 KiB 边界对齐。
@@ -94,14 +94,14 @@ bash scripts/cleanup_emulator.sh
 
 | 工作流 | 触发条件 | 自动化任务 |
 | --- | --- | --- |
-| **`ci.yml`** | `push` 至 `main` 或 `pull_request`（按改动路径自动过滤） | 仅改 `website/**` 时执行官网 `typecheck + build`（PR 额外上传 `website-dist` 产物，绝不触碰线上 Pages）；仅改 Android/Gradle 时执行 `:app:testDebugUnitTest`，并在 **PR 时额外构建并上传可共存的 Debug 测试包** `PureVideo-pr-<N>-<SHA>-debug.apk`（包名 `dev.njzy.purevideo.debug`，保留 14 天，不触碰正式签名与 Release） |
-| **`pages.yml`** | `push` 至 `main`（改动 `website/**` 或自身）或手动触发 | 构建 `website/dist` 静态产物并部署至 GitHub Pages |
-| **`release.yml`** | 推送 `v*` 标签或 `workflow_dispatch` | 强制校验 4 项签名 Secrets（`PUREVIDEO_KEYSTORE_BASE64`、`PUREVIDEO_STORE_PASSWORD`、`PUREVIDEO_KEY_ALIAS`、`PUREVIDEO_KEY_PASSWORD`，缺失拒绝构建未签名包）→ 安装 SDK 35 + NDK `27.0.12077973` + CMake `3.22.1` → 运行 `:app:testReleaseUnitTest :app:assembleRelease` → 严格校验 **v3 签名 + 16 KiB ZIP + 全部 `.so` `PT_LOAD 0x4000`** → 生成 `PureVideo-v<VER>-arm64-v8a.apk` 与 `SHA256SUMS.txt` 并发布 GitHub Release（无论成败自动清理临时签名文件） |
+| **`ci.yml`** | `push` 至 `main` 或 `pull_request`（按改动路径自动过滤） | 仅改 `website/**` 时执行官网 `typecheck + build`（PR 额外上传 `website-dist` 产物，绝不触碰线上 Pages）；仅改 Android/Gradle 时执行 `:app:testDebugUnitTest` 与 **Vibe Lab 无私钥合规门禁**（校验无私钥 Debug/Release 合并清单 0 项 `REQUEST_INSTALL_PACKAGES` 与 `update.fileprovider`），并在 **PR 时额外构建并上传可共存的 Debug 测试包** `PureVideo-pr-<N>-<SHA>-debug.apk`（包名 `dev.njzy.purevideo.debug`，保留 14 天，不触碰正式签名与 Release） |
+| **`pages.yml`** | `push` 至 `main`（改动 `website/**` 或自身）、`release: published` 或手动触发 | 构建 `website/dist` 静态产物，同步拉取最新 GitHub Release 及近 10 个稳定版生成 `website/dist/latest.json` 并部署至 GitHub Pages |
+| **`release.yml`** | 推送 `v*` 标签或 `workflow_dispatch` | 强制校验 4 项签名 Secrets（`PUREVIDEO_KEYSTORE_BASE64`、`PUREVIDEO_STORE_PASSWORD`、`PUREVIDEO_KEY_ALIAS`、`PUREVIDEO_KEY_PASSWORD`，缺失拒绝构建未签名包）→ 安装 SDK 35 + NDK `27.0.12077973` + CMake `3.22.1` → 运行 `:app:testReleaseUnitTest :app:assembleRelease -Ppurevideo.selfUpdate=true` → 严格校验 **自更新权限门禁 + v3 签名 + 16 KiB ZIP + 全部 `.so` `PT_LOAD 0x4000`** → 生成 `PureVideo-v<VER>-arm64-v8a.apk` 与 `SHA256SUMS.txt` 并发布 GitHub Release（无论成败自动清理临时签名文件） |
 
 ### 正式版发版检查单
 
 1. **原生 3D MVC 联动（仅当 `SpaceMvcEngine` 有改动时）**：先在 `SpaceMvcEngine` 运行宿主机单测与 Android 16 KiB 原生构建，重新打包 `PureMvc.aar` 并同步至 `app/libs/PureMvc.aar`。
 2. **版本对齐**：同步更新 `app/build.gradle.kts` 中的 `versionCode` / `versionName`、`Dialogs.kt` 回退版本文案及 `Http.kt` 客户端版本头。
-3. **本地全门禁通过**：执行 `./gradlew :app:testReleaseUnitTest :app:assembleRelease --offline` 与 `bash scripts/verify_release.sh`，确保 169 项 Release 单测、v3 签名与 15 个 `.so` 16 KiB 校验全部 PASS；若同步更新官网，执行 `cd website && npm run typecheck && npm run build`。
+3. **本地全门禁通过**：执行 `./gradlew :app:testReleaseUnitTest :app:assembleRelease --offline` 与 `bash scripts/verify_release.sh`，确保 191 项 Release 单测、v3 签名与 15 个 `.so` 16 KiB 校验全部 PASS；若同步更新官网，执行 `cd website && npm run typecheck && npm run build`。
 4. **实拍验收与清理**：完成空间实拍复核并执行 `bash scripts/cleanup_emulator.sh`；如在真机联调，测试完毕必须恢复正常休眠设置且绝不对真机执行 `pm clear`。
 5. **发布与归档**：更新 `REPORT.md` 与 `docs/CHANGELOG.md`（每个新版本顶部用 `<!-- release-notes:start --> ... <!-- release-notes:end -->` 编写面向普通用户的简洁更新亮点，供 `.github/workflows/release.yml` 自动提取至 GitHub Release；详细技术变更留在标记外），推送 `v<VER>` 标签由 `.github/workflows/release.yml` 自动构建并发布带 `SHA256SUMS.txt` 的 GitHub Release（若额外分发至私有存储，务必校验字节数与 SHA-256 100% 一致）。

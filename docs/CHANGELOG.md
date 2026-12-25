@@ -1,7 +1,29 @@
-# PureVideo 完整版本变更归档（`v1.0.0` → `v1.0.46`）
+# PureVideo 完整版本变更归档（`v1.0.0` → `v1.0.47`）
 
-> 本文件完整归档 PureVideo 自 `v1.0.0` 至 `v1.0.46` 的历次正式版功能清单、B3110 真机硬件实证数据、性能基准对比与空间实拍验收矩阵。  
+> 本文件完整归档 PureVideo 自 `v1.0.0` 至 `v1.0.47` 的历次正式版功能清单、B3110 真机硬件实证数据、性能基准对比与空间实拍验收矩阵。  
 > 最新正式版交付概要请见根目录 [REPORT.md](../REPORT.md)。
+
+---
+
+## `v1.0.47` 应用内检查更新与安全直装 + 全新「更多」双页弹窗与层级返回导航
+
+<!-- release-notes:start -->
+### 更新亮点
+- **开源版应用内检查更新与安全安装**：启动时可自动静默检查新版本，顶栏右侧克制出现独立更新微球与红点角标（注视悬浮显示纯文字气泡），点击可查看跨版本合并后的更新内容、后台断点下载、校验 SHA-256 与签名后直达系统安装；支持「跳过此版本」及在「设置 → 软件更新」中独立开关自动检查与提示音
+- **全新「更多（⋯）」双页弹窗**：顶栏直接集成居中 `常用 | 设置` 分段切换；`常用` 聚合快捷操作、扫码登录与媒体来源，`设置` 收纳播放体验（含内联「实时 2D 转 3D（实验）」开关，无需再进二级实验室弹窗）、主窗口预设与软件更新
+- **弹窗二级菜单支持返回上一级**：从「更多」进入添加/编辑来源、观看历史、软件更新、打开网络链接等子菜单时，弹窗左上角新增对称 `←` 返回按钮，点击或按返回键/Esc 即可逐层回到上一级，关闭弹窗仍一键退出
+<!-- release-notes:end -->
+
+> 正式版 `v1.0.47` (`versionCode = 147`) · 字节数 `55,019,195` B（`52.47 MiB`） · SHA-256 `197cdde108ea223cea68b05baa4dced0517bcbd48f20d97b757db5a597091098` · JVM 单测 `191 / 191 PASS`（`CoreTest` 164 + `SmbServerRootTest` 5 + `UpdatePolicyTest` 22） · 全部 15 个 `arm64-v8a` `.so` 通过 16 KiB `PT_LOAD` 对齐校验 · 无私钥 Vibe Lab 合规门禁 0 违规权限。
+
+1. **合规隔离的应用内检查更新与安全下载安装（`core/update/*` · `ui/UpdateUi.kt` · `ui/Browse.kt` · `app/build.gradle.kts` · `app/src/selfUpdate/AndroidManifest.xml` · `.github/workflows/*`）**
+   - **签名与渠道合规隔离**：将 `REQUEST_INSTALL_PACKAGES` 与 `update.fileprovider` 严格隔离至条件源集 `app/src/selfUpdate/`，仅在官方开源正式签名构建（或显式 `-Ppurevideo.selfUpdate=true`）时编译注入；无私钥 Vibe Lab 与默认 PR Debug 构建零受限权限声明，且运行期校验本机签名证书 SHA-256，非开源正式签名通道自动隐藏更新入口；`ci.yml` 与 `release.yml` 同步新增自动化权限门禁。
+   - **双源元数据与跨版本合并日志**：`pages.yml` 自动生成 `latest.json`（含最近 10 个稳定版 `recentReleases` 摘要），客户端优先读取 GitHub Pages `latest.json` 并自动回退 GitHub Releases API；落后多个版本时按由新到旧合并展示中间全部版本更新亮点。
+   - **安全校验与后台断点续传**：下载阶段支持 Range 断点续传、后台最小化继续下载（顶栏微球显示环形进度）、安装包完整性校验（SHA-256、包名、版本号、官方签名证书一致性）及系统安装权限授权引导回流。
+   - **克制空间微球与偏好开关**：顶栏最右侧新增 `48×48 dp` 独立更新微球（`TopNavBar` `offset.x` 精确补偿保持三段主岛 `0 px` 偏移）、`#FF453A` `zOffset` 空间红点角标、居中 hover 纯文字 tooltip、单版本仅响一次的程序化提示音，以及持久化「自动检查更新」「新版本提示音」开关与「跳过此版本」策略；新增 `UpdatePolicyTest.kt`（22 项单测，总计 `191 / 191 PASS`）。
+2. **「更多（⋯）」弹窗重构与全应用弹窗导航栈（`ui/Design.kt` · `ui/Dialogs.kt` · `ui/Library.kt` · `ui/Browse.kt`）**
+   - 移除冗余「更多」标题行，在 `ObsidianSheet` 顶栏通过 `headerContent` 直接居中承载 `常用 | 设置` 分段控件与右侧 `×` 关闭按钮；将原「AI 实验室」二级弹窗精简为「设置 → 播放体验」内的内联「实时 2D 转 3D（实验）」开关。
+   - `Library` 新增 `modalStack` 状态机（`openRootModalStack` / `pushModalStack` / `popModalStack` / `dismissOrPopModal`），从「更多」进入二级/三级子弹窗时 `ObsidianSheet` 左上角自动呈现与右侧 `×` 严格对称的 `←` 返回按钮，同时接管 `BackHandler` 与键盘 `Esc` 实现逐层返回。
 
 ---
 
