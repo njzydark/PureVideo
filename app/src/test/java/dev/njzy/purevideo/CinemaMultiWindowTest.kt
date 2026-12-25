@@ -1,5 +1,6 @@
 package dev.njzy.purevideo
 
+import dev.njzy.purevideo.core.model.DEFAULT_BROWSE_WINDOW_PLACEMENT
 import dev.njzy.purevideo.core.model.Entry
 import dev.njzy.purevideo.core.model.GlobalCinemaPrefs
 import dev.njzy.purevideo.core.model.Kind
@@ -12,6 +13,9 @@ import dev.njzy.purevideo.core.model.applyGlobalCinemaPrefs
 import dev.njzy.purevideo.core.model.extractGlobalCinemaPrefs
 import dev.njzy.purevideo.core.model.parseGlobalCinemaPrefsJson
 import dev.njzy.purevideo.core.model.resolveOpenedVideoPrefs
+import dev.njzy.purevideo.core.model.sanitizeBrowseWindowPlacement
+import dev.njzy.purevideo.core.model.sanitizeGlobalCinemaPrefs
+import dev.njzy.purevideo.ui.BrowsePlacementPreference
 import dev.njzy.purevideo.ui.BrowseWindowState
 import dev.njzy.purevideo.ui.CinemaExitBrowseAction
 import dev.njzy.purevideo.ui.CinemaHideBrowseAction
@@ -25,8 +29,10 @@ import dev.njzy.purevideo.ui.ShortcutKeyCodes
 import dev.njzy.purevideo.ui.ShortcutKeyInput
 import dev.njzy.purevideo.ui.WINDOW_SCOPE_BROWSE
 import dev.njzy.purevideo.ui.WINDOW_SCOPE_CINEMA
+import dev.njzy.purevideo.ui.WingClearancePlan
 import dev.njzy.purevideo.ui.isSameEntryAsActiveTarget
 import dev.njzy.purevideo.ui.isSamePlaybackTarget
+import dev.njzy.purevideo.ui.resolveBrowseSummonWingClearance
 import dev.njzy.purevideo.ui.resolveCinemaExitBrowseAction
 import dev.njzy.purevideo.ui.resolveHideBrowseAction
 import dev.njzy.purevideo.ui.resolveShowBrowseAction
@@ -354,5 +360,114 @@ class CinemaMultiWindowTest {
                 detectedStereo = StereoAutoDetect("2D", swapEyes = false, autoRightFirst = false, detectedFromMetadata = false),
             )
         assertFalse(opened.separateCinemaWindow)
+    }
+
+    @Test
+    fun browsePlacementPreferenceFromIdCoversAllFourDirectionsAndFallsBackToRight() {
+        assertEquals(
+            listOf(
+                BrowsePlacementPreference.RIGHT,
+                BrowsePlacementPreference.LEFT,
+                BrowsePlacementPreference.BOTTOM,
+                BrowsePlacementPreference.TOP,
+            ),
+            BrowsePlacementPreference.selectableOptions,
+        )
+        assertEquals(BrowsePlacementPreference.RIGHT, BrowsePlacementPreference.fromId("right"))
+        assertEquals(BrowsePlacementPreference.RIGHT, BrowsePlacementPreference.fromId(" RIGHT "))
+        assertEquals(BrowsePlacementPreference.LEFT, BrowsePlacementPreference.fromId("left"))
+        assertEquals(BrowsePlacementPreference.LEFT, BrowsePlacementPreference.fromId("Left"))
+        assertEquals(BrowsePlacementPreference.BOTTOM, BrowsePlacementPreference.fromId("bottom"))
+        assertEquals(BrowsePlacementPreference.TOP, BrowsePlacementPreference.fromId("top"))
+        assertEquals(BrowsePlacementPreference.TOP, BrowsePlacementPreference.fromId(" TOP "))
+
+        // Internal-only NONE, null, blank, and unknown values safely fall back to RIGHT
+        assertEquals(BrowsePlacementPreference.RIGHT, BrowsePlacementPreference.fromId("none"))
+        assertEquals(BrowsePlacementPreference.RIGHT, BrowsePlacementPreference.fromId("front"))
+        assertEquals(BrowsePlacementPreference.RIGHT, BrowsePlacementPreference.fromId("invalid"))
+        assertEquals(BrowsePlacementPreference.RIGHT, BrowsePlacementPreference.fromId(""))
+        assertEquals(BrowsePlacementPreference.RIGHT, BrowsePlacementPreference.fromId("   "))
+        assertEquals(BrowsePlacementPreference.RIGHT, BrowsePlacementPreference.fromId(null))
+
+        assertEquals("右侧", BrowsePlacementPreference.RIGHT.label)
+        assertEquals("右侧（推荐）", BrowsePlacementPreference.RIGHT.menuLabel)
+        assertEquals("左侧", BrowsePlacementPreference.LEFT.label)
+        assertEquals("下方", BrowsePlacementPreference.BOTTOM.label)
+        assertEquals("上方", BrowsePlacementPreference.TOP.label)
+    }
+
+    @Test
+    fun globalCinemaPrefsNormalizesLegacyAndInvalidBrowsePlacementAndRoundTripsAllDirections() {
+        // Legacy JSON missing browseWindowPlacement -> defaults to "right"
+        val legacyParsed = parseGlobalCinemaPrefsJson("""{"size":34.0,"separateCinemaWindow":true}""")
+        assertNotNull(legacyParsed)
+        assertEquals(DEFAULT_BROWSE_WINDOW_PLACEMENT, legacyParsed!!.browseWindowPlacement)
+
+        // Explicit null or invalid value -> normalized to "right"
+        val nullParsed = parseGlobalCinemaPrefsJson("""{"browseWindowPlacement":null}""")
+        assertNotNull(nullParsed)
+        assertEquals("right", nullParsed!!.browseWindowPlacement)
+
+        val invalidParsed = parseGlobalCinemaPrefsJson("""{"browseWindowPlacement":"center"}""")
+        assertNotNull(invalidParsed)
+        assertEquals("right", invalidParsed!!.browseWindowPlacement)
+
+        val noneParsed = parseGlobalCinemaPrefsJson("""{"browseWindowPlacement":"none"}""")
+        assertNotNull(noneParsed)
+        assertEquals("right", noneParsed!!.browseWindowPlacement)
+
+        assertEquals("right", sanitizeBrowseWindowPlacement("front"))
+        assertEquals("top", sanitizeBrowseWindowPlacement(" TOP "))
+        assertEquals("right", sanitizeGlobalCinemaPrefs(GlobalCinemaPrefs(browseWindowPlacement = "unknown")).browseWindowPlacement)
+
+        // Full round-trip for all 4 valid directions through JSON -> Prefs -> extract -> apply -> resolveOpenedVideoPrefs
+        val gson = com.google.gson.Gson()
+        val stereo2d = StereoAutoDetect("2D", swapEyes = false, autoRightFirst = false, detectedFromMetadata = false)
+        for (pref in BrowsePlacementPreference.selectableOptions) {
+            val savedJson = gson.toJson(GlobalCinemaPrefs(browseWindowPlacement = pref.id))
+            val restored = parseGlobalCinemaPrefsJson(savedJson, gson)
+            assertNotNull(restored)
+            assertEquals(pref.id, restored!!.browseWindowPlacement)
+
+            val applied = applyGlobalCinemaPrefs(base = Prefs(), global = restored, isBili = false)
+            assertEquals(pref.id, applied.browseWindowPlacement)
+
+            val reExtracted = extractGlobalCinemaPrefs(applied)
+            assertEquals(pref.id, reExtracted.browseWindowPlacement)
+
+            val opened =
+                resolveOpenedVideoPrefs(
+                    savedVideo = null,
+                    global = restored,
+                    isBili = false,
+                    defaultPos = 0L,
+                    detectedStereo = stereo2d,
+                )
+            assertEquals(pref.id, opened.browseWindowPlacement)
+        }
+    }
+
+    @Test
+    fun browseSummonWingClearanceAvoidsOverlapOnMatchingSideOnly() {
+        assertEquals(
+            WingClearancePlan(clearLeftWing = false, clearRightWing = true),
+            resolveBrowseSummonWingClearance(BrowsePlacementPreference.RIGHT),
+        )
+        assertEquals(
+            WingClearancePlan(clearLeftWing = true, clearRightWing = false),
+            resolveBrowseSummonWingClearance(BrowsePlacementPreference.LEFT),
+        )
+        assertEquals(
+            WingClearancePlan(clearLeftWing = false, clearRightWing = false),
+            resolveBrowseSummonWingClearance(BrowsePlacementPreference.BOTTOM),
+        )
+        assertEquals(
+            WingClearancePlan(clearLeftWing = false, clearRightWing = false),
+            resolveBrowseSummonWingClearance(BrowsePlacementPreference.TOP),
+        )
+        assertEquals(
+            WingClearancePlan(clearLeftWing = false, clearRightWing = false),
+            resolveBrowseSummonWingClearance(BrowsePlacementPreference.NONE),
+        )
     }
 }

@@ -553,8 +553,13 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                                 ) {
                                     a.activePopover = BottomPopover.NONE
                                     if (!browseVisible) {
-                                        // Clear right-side wing so Browse on the right opens completely unobstructed
-                                        a.panel = ""
+                                        // Collapse same-side wing so Browse opens completely unobstructed
+                                        val clearance =
+                                            resolveBrowseSummonWingClearance(
+                                                CinemaWindowHub.browsePlacement
+                                            )
+                                        if (clearance.clearRightWing) a.panel = ""
+                                        if (clearance.clearLeftWing) a.leftPanel = ""
                                     }
                                     CinemaWindowHub.toggleBrowseWindowFromCinema(ctx, navigator)
                                     a.touch()

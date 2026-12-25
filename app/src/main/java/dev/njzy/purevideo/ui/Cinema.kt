@@ -2140,15 +2140,18 @@ fun Cinema(l: Library, t: PlaybackTarget) {
     }
 
     // Keep Session's Tier 3 global toggle mirrors aligned with Library's live settings
-    LaunchedEffect(l.autoPauseOnDoff, l.separateCinemaWindow) {
+    LaunchedEffect(l.autoPauseOnDoff, l.separateCinemaWindow, l.browseWindowPlacement) {
+        val placementId = l.browseWindowPlacement.id
         if (
             a.p.autoPauseOnDoff != l.autoPauseOnDoff ||
-                a.p.separateCinemaWindow != l.separateCinemaWindow
+                a.p.separateCinemaWindow != l.separateCinemaWindow ||
+                a.p.browseWindowPlacement != placementId
         ) {
             a.p =
                 a.p.copy(
                     autoPauseOnDoff = l.autoPauseOnDoff,
                     separateCinemaWindow = l.separateCinemaWindow,
+                    browseWindowPlacement = placementId,
                 )
         }
     }

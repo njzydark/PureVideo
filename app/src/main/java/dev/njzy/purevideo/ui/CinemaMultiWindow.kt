@@ -76,12 +76,49 @@ enum class CinemaShowBrowseAction {
     OPEN_BROWSE,
 }
 
-enum class BrowsePlacementPreference {
-    RIGHT,
-    LEFT,
-    BOTTOM,
-    NONE,
+enum class BrowsePlacementPreference(
+    val id: String,
+    val label: String,
+    val menuLabel: String = label,
+) {
+    RIGHT("right", "右侧", "右侧（推荐）"),
+    LEFT("left", "左侧"),
+    BOTTOM("bottom", "下方"),
+    TOP("top", "上方"),
+    NONE("none", "居中");
+
+    companion object {
+        val selectableOptions: List<BrowsePlacementPreference> =
+            listOf(RIGHT, LEFT, BOTTOM, TOP)
+
+        fun fromId(raw: String?): BrowsePlacementPreference {
+            val trimmed = raw?.trim().orEmpty()
+            if (trimmed.isEmpty()) return RIGHT
+            return selectableOptions.firstOrNull { it.id.equals(trimmed, ignoreCase = true) }
+                ?: RIGHT
+        }
+    }
 }
+
+data class WingClearancePlan(
+    val clearLeftWing: Boolean,
+    val clearRightWing: Boolean,
+)
+
+/**
+ * Pure JVM policy determining which floating Cinema side wings should collapse when summoning
+ * the Browse window in dual-window mode so Browse never overlaps an open wing on the same side.
+ */
+fun resolveBrowseSummonWingClearance(
+    placement: BrowsePlacementPreference,
+): WingClearancePlan =
+    when (placement) {
+        BrowsePlacementPreference.RIGHT -> WingClearancePlan(clearLeftWing = false, clearRightWing = true)
+        BrowsePlacementPreference.LEFT -> WingClearancePlan(clearLeftWing = true, clearRightWing = false)
+        BrowsePlacementPreference.BOTTOM,
+        BrowsePlacementPreference.TOP,
+        BrowsePlacementPreference.NONE -> WingClearancePlan(clearLeftWing = false, clearRightWing = false)
+    }
 
 enum class PlaybackSelectionAction {
     SINGLE_WINDOW_INLINE,
@@ -384,6 +421,14 @@ object CinemaWindowHub {
         private set
 
     var browsePlacement by mutableStateOf(BrowsePlacementPreference.RIGHT)
+
+    fun syncBrowsePlacement(placement: BrowsePlacementPreference) {
+        val normalized = BrowsePlacementPreference.fromId(placement.id)
+        if (browsePlacement != normalized) {
+            browsePlacement = normalized
+            Log.i(MULTI_WIN_TAG, "browsePlacement synced -> $normalized")
+        }
+    }
 
     @Volatile var preferCenteredBrowse: Boolean = false
         private set
