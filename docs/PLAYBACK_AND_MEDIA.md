@@ -1,6 +1,6 @@
 # 播放引擎、HDR/杜比视界、3D MVC、多源流媒体与字幕（`docs/PLAYBACK_AND_MEDIA.md`）
 
-本文档详述 PureVideo **`v1.0.39`** 的双播放引擎调度、B3110 真机 HDR 零拷贝与 `RGBA16F` 浮点特效管线、杜比视界 DM v4.0 实证红线、2D & 3D MVC 自动去黑边防抖锁死、分辨率单一真相来源、摘下头显自动暂停、3D 蓝光 MVC 秒开架构、多协议媒体源、原生 `libpureass.so` 字幕系统与 B 站 90 Hz VSync 弹幕渲染引擎。
+本文档详述 PureVideo **`v1.0.42`** 的双播放引擎调度、B3110 真机 HDR 零拷贝与 `RGBA16F` 浮点特效管线、杜比视界 DM v4.0 实证红线、2D & 3D MVC 自动去黑边防抖锁死、分辨率单一真相来源、摘下头显自动暂停、3D 蓝光 MVC 秒开架构、多协议媒体源、原生 `libpureass.so` 字幕系统与 B 站 90 Hz VSync 弹幕渲染引擎；当前 `feat/realtime-2d-to-3d-native` 分支新增原生 Mono2Stereo 实时 2D→3D（详见第 11 节）。
 
 ---
 
@@ -186,3 +186,48 @@
 - **B 站外挂字幕（人工 CC + AI 字幕）**：`BiliPlayUrl` / `BiliPgc` 通过 `/x/player/wbi/v2` 拉取 `data.subtitle.subtitles` 注入 `PlaybackTarget.externalSubs`（人工中文 CC 默认开启、AI 字幕保持可选）；`SubtitleTranscodingDataSource` 识别 `*.hdslb.com` 字幕直链并绕开分片流引擎按需将 B 站 BCC JSON 透明转译为标准 WebVTT 供 Media3 渲染。
 - **2D 共面零对焦跳变 + 独立弹幕景深**：移除 `Captions` 与 `BiliDanmakuOverlay` 原有硬编码 `+4 dp` 强制前置；2D 视频下字幕与弹幕默认均为 `0 dp` 与银幕共面（`3D 字幕前置景深` 仅在 3D 播放下生效），并新增完全解耦的 `弹幕景深`（`0–24 dp`，默认贴合画面）。
 - **银幕上方纯浮空弹幕**：挂载于银幕顶边正上方的透明不可触控 `Augment`（`MakeAugmentNonTouchable()`），支持 `2–5 行` 有界高度、按实际视频高度等比缩放字号并自下而上排布、静止弹幕并入防碰撞滚动轨道避免窄条重叠、左右 `9%` GPU `DstIn` 柔羽渐隐消除硬裁切，以及 `0°–35°` 绕底边 X 轴可调上方倾角（默认 `0°` 竖直共面）；所有弹幕外观与空间参数均接入 Tier 3 `GlobalCinemaPrefs` 全局持久化，画内默认亮度提升至 `100%`、不透明度 `85%` 并采用原生 Medium 500 / SemiBold 600 字重。
+
+---
+
+## 11. 原生 Mono2Stereo 实时 2D→3D（`feat/realtime-2d-to-3d-native` 分支增量）
+
+> 本分支基于 `v1.0.42`，将原 ZipDepth/ONNX 外置模型方案替换为 B3110 系统播放器同源的 `libmono2stereo_*` 原生管线；8 个原生/QNN 库随包内置，模型在 B3110 上从当前系统播放器只读 APK 动态提取整个 `assets/mono2stereo/` 子树（源快照刷新缓存，不设固定版本/哈希兼容门槛；原生初始化失败自动恢复 2D 播放），不再下载外部模型包。
+> 包体增量、关闭 3D 时的加载行为、完整实现方案与维护红线统一见 [docs/NATIVE_2D_TO_3D.md](NATIVE_2D_TO_3D.md)。
+
+### 11.1 数据流与进程级复用
+
+- **入口与生效范围**：仅在非 MVC 3D 的 Media3/ExoPlayer 2D 视频上可开启（`!isMvc3d && !p.native && p.mode == "2D"`）。`aiStereoEnabled` 是 Tier 1 会话态，**每次打开视频默认关闭**；全局 `aiStereoFeatureEnabled` 与 `aiStereoStrength` 持久化，「银幕」面板的 `柔和 / 标准 / 强烈` 三档映射为原生 stereo mode `1 / 2 / 3`。
+- **完整链路**：
+  ```text
+  ExoPlayer / MediaCodec
+    → ImageReader(PIXEL_FORMAT_PRIVATE=34, HardwareBuffer, maxImages=8, usage=256)
+    → Mono2StereoJNI.procMono2StereoPipeline
+    → SurfaceTexture(全宽 DIRECT_3D SBS)
+    → AiStereoProcessor GLES3 后处理
+    → PICO SurfaceRenderTexture(SIDE_BY_SIDE)
+  ```
+  `AiStereoProcessor.onImageAvailable` 读取 `Image.hardwareBuffer`、`cropRect`、`dataSpace`、`transform` 与时间戳，构造元数据 JSON 并提交给 `NativeMono2StereoRuntime.submit`；原生输出直接渲染到内部 `SurfaceTexture`，再由 GLES3 后处理输出到最终银幕，确保 PureVideo 的 HDR、裁切、羽化、圆角与柔光叠加在最终 SBS 帧上。
+- **进程级单例**：`NativeMono2StereoRuntime` 只初始化一次模型与 QNN 上下文；首次检查 `filesDir/mono2stereo/` 是否存在非空 `mono2stereo_sv_module.cpt`，并比较 `mono2stereo.source` 侧车记录的源快照（相对路径、未压缩大小、CRC32）；快照不一致时通过 `PackageManager` 定位 `com.picoxr.videoplayer`（回退系统 APK 路径）并用 `ZipFile` 把整个 `assets/mono2stereo/` 子树复制到临时目录后原子替换，失败保留旧缓存。模型版本、文件集合与 SHA-256 不作为兼容门槛。关闭 3D 或换片时只 `setupSurface(null)`、清空会话与队列，不重复初始化模型，避免每次切换数秒重建；`invalidateDepth()` 在 Seek 时调用 `threadSafeResetQueue(-1)`、丢弃待处理 `Image`，下一帧携带 `seek=1` 与 `min_idx` 锚点。
+- **开启失败自动回退 2D**：模型缺失、原生初始化/输出画布失败、分辨率不支持或 GL 初始化失败时，`AiStereoProcessor` 通过 `onInitFailure` 回调给 `Screen` / `Cinema`；`Cinema` 关闭 `aiStereoEnabled`，`Screen` 切回普通 2D 渲染路径并重新绑定 ExoPlayer Surface，同时 HUD 显示 `2D 转 3D 开启失败，已恢复 2D 播放`，不触发“空间银幕初始化失败”的通用异常弹窗。
+- **解码计划与帧率策略（与系统播放器同源）**：
+  - `resolveMono2StereoDecodePlan`：拒绝任一边 `> 4096` 或像素数 `>= 16,777,216`；源帧率 `> 30 fps` 且短边 `> 1440` 时等比缩到短边 1440，SBS 宽度为 `decodeW × 2`（例如 `3840×1606@60` 实测解码 `3443×1440` → SBS `6886×1440`）。
+  - `resolveMono2StereoAlgorithmFrameRate`：`DECODER_TRACK` 取正帧率（上限 60），`TIMESTAMP_STATISTICS` 取负值（上限 -60），未知 `-30`；容器缺少帧率时由 `Mono2StereoFrameRateDetector` 在累计 `>= 1s` 且 `>= 10` 帧后对齐常见标准帧率。
+  - `buildMono2StereoMetadataJson`：每帧携带 `display_timestamp`、`source_frame_rate`、`source_frame_rate_source`、`transform`、`crop_rect`、`data_space`、`hdr.type` 与可选 `static_metadata`（`data_space` 缺失时按 HDR transfer/BT.2020 hint 回退）。
+
+### 11.2 HDR 与 PureVideo 后处理叠加
+
+- **HDR10 / HLG（PASSTHROUGH 且 2D→3D 激活）**：协商 GLES3 **`RGBA16F + SCRGB_LINEAR (0x3350)`**；`POSTPROCESS_FRAGMENT_SHADER` 对每眼 SBS 采样执行 ST.2084 PQ / HLG EOTF，并按 B3110 现有 `156 nit` 标定与 BT.2390 MaxRGB 处理高光，再进入逐眼裁切、羽化与圆角 SDF。
+- **Dolby Vision DM v4.0**：`shouldUseDolbyVisionScrgbLinear(hdrInfo)` 为真时，继续走 `pow(sampled, 2.16) → bt2020ToExtendedSrgbLinear()` 的 `DV_RGBA16F / scRGB` 广色域路径；非 scRGB 回退路径使用 `ShaderTransfer.DV_BT2020_SDR`，不把 BT.2020 Power-2.16 误当 PQ 或坍缩到 `EGL_NONE`。
+- **SDR**：协商 `RGBA8` 输出，保持原 SDR 色彩与透明合成。
+- **静态 HDR 元数据桥接**：`SpaceSurfaceHdrMetadataReader` 通过反射调用 `android.view.SpaceSurface` 的 `getHdrMetadata / setSmpte2086Metadata / setCta8613Metadata / setHdr10PlusMetadata`，把解码输入 Surface 的 `SMPTE2086` / `CTA861.3` / `HDR10+` 元数据复制到最终输出 Surface；不可用时静默降级，仅依赖 JSON 中的 `data_space` 与 `hdr.type`。
+- **光学后处理**：`POSTPROCESS_FRAGMENT_SHADER` 承担逐眼 `uCrop`、色调映射/线性化、圆角 SDF 羽化（`uFeather` / `uCorner`）；`AMBIENT_FRAGMENT_SHADER` 按 `65 ms` 节流把当前帧缩至 `24×14`，生成 `EdgePalette` 与 `AmbientField` 驱动既有屏后 PhotonGlow 与氛围染色。透明视频仍遵守 `depthWrite=false` 与既有分层顺序，不改变纯黑影院/幕布逻辑。
+
+### 11.3 限制与 B3110 实测范围
+
+- 仅对 2D 视频生效；3D MVC 蓝光原盘和 `p.native` 输出不进入该分支。原有 ZipDepth 的 `aiStereoPopOut` / `aiStereoQuality` 字段已移除（旧持久化 JSON 中多余键会被 Gson 自动忽略）。
+- B3110 正式包实测（`dev.njzy.purevideo` `1.0.42` / `versionCode = 142`，覆盖安装复用登录态）：
+  - **系统模型自动提取**：清空模型缓存后实测 `Mono2Stereo model ready source=system_player version=5.3.1.1210 elapsedMs=71`，原生管线初始化 `rc=0 elapsedMs=408`；APK 体积 `54,854,899 B`（`52.31 MiB`）。
+  - **Emby《八仙！》HDR10**：约 `30:20` 起播、`30:40` Seek；`3840×1606@60` → 解码 `3443×1440` / SBS `6886×1440`；约 `52–56 ms`、Seek 后约 `60 fps`；`RGBA16F scRGB`（`data_space=0x18410000`）；Seek 后输出与视差保持正常；羽化、圆角与 PhotonGlow 色场更新正常。
+  - **本地 SDR 回归**：`RGBA8`、约 `59 fps`、Seek 与强度切换正常。
+  - **未单独实播验证**：HLG 与 Dolby Vision 的色彩分支已按现有 HDR 策略接入，但本轮未在《八仙！》上分别验证，交付说明不得把这两项写成真机已通过。
+  - **失败回退未做真机故障注入**：`模型/原生初始化失败 → 关闭 AI 3D → 恢复 2D + HUD 提示` 已接入并通过编译及模型提取单测，但尚未在 B3110 上通过注入损坏模型或强制原生失败单独验证。

@@ -1,6 +1,6 @@
 # PureVideo — AI Engineering Handbook (`AGENTS.md`)
 
-> Single source of truth for AI coding agents working in `PureVideo` (**`v1.0.40` / `versionCode = 140`**).
+> Single source of truth for AI coding agents working in `PureVideo` (**`v1.0.42` / `versionCode = 142`**). The current `feat/realtime-2d-to-3d-native` branch carries the unreleased native Mono2Stereo 2D-to-3D integration.
 > Keep this handbook high-signal and scannable; load deep specs from `docs/` on demand.
 
 ---
@@ -8,36 +8,38 @@
 ## 1. Project Identity & Runtime Constraints
 
 - **App**: `PureVideo` (`dev.njzy.purevideo`) — native spatial cinema player for **PICO Space Pro (B3110)**.
-- **Platform**: Android API 35 (`minSdk = 35`, `targetSdk = 35`, `compileSdk = 35`), `arm64-v8a` only, **16 KiB ZIP & ELF `PT_LOAD` (`0x4000`) alignment mandatory** across all **7** `.so` libraries.
-- **Stack**: Kotlin `2.1.20` · AGP `8.13.2` · Jetpack Compose Spatial + PICO Spatial SDK BOM `6.3.4` · Media3 `1.6.1` (`app/libs/`) · `smbj 0.14.0` · FFmpeg JNI (`SpaceIsoProbe.aar`) · `libpure.so` (`libbluray` + `libudfread`) · `libpureass.so` (static `libass 0.17.3 + harfbuzz + fribidi + freetype`) · `PureMvc.aar` (sibling `SpaceMvcEngine`).
+- **Platform**: Android API 35 (`minSdk = 35`, `targetSdk = 35`, `compileSdk = 35`), `arm64-v8a` only, **16 KiB ZIP & ELF `PT_LOAD` (`0x4000`) alignment mandatory** across all **15** `.so` libraries.
+- **Stack**: Kotlin `2.1.20` · AGP `8.13.2` · Jetpack Compose Spatial + PICO Spatial SDK BOM `6.3.4` · Media3 `1.6.1` (`app/libs/`) · `smbj 0.14.0` · FFmpeg JNI (`SpaceIsoProbe.aar`) · `libpure.so` (`libbluray` + `libudfread`) · `libpureass.so` (static `libass 0.17.3 + harfbuzz + fribidi + freetype`) · `PureMvc.aar` (sibling `SpaceMvcEngine`) · B3110 native Mono2Stereo runtime (`libmono2stereo_jni.so` / `libmono2stereo_module.so` + QNN HTP V81 runtime; model subtree auto-extracted from the current B3110 system player APK without version/hash compatibility gates; native init failure falls back to 2D playback).
 - **Entry Point**: `dev.njzy.purevideo.platform.LaunchActivity` → `dev.njzy.purevideo.Main.kt` (there is **no** `.MainActivity`).
 - **Signing**: Local RSA-2048 keystore via `PUREVIDEO_SIGNING_PROPS`, `local.properties` (`signing.properties=...`), or `~/.pico-signing/signing.properties` (APK Signature Scheme v3; **never** commit or print secrets).
 
 ---
 
-## 2. Task Routing Map (`v1.0.40`)
+## 2. Task Routing Map (`v1.0.42`)
 
 | Task domain | Load doc first | Primary source files |
 | --- | --- | --- |
 | Architecture, 3-tier persistence, offline cache & notification service, window sizing, sources | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | `Main.kt`, `platform/LaunchActivity.kt`, `core/model/Models.kt`, `core/storage/Vault.kt`, `core/offline/*`, `core/source/*`, `core/source/bili/*`, `ui/Library.kt` |
 | Spatial glass UI, Hero carousel, Bili 6-channel/Discover/Detail/Interactions, offline cache UI, icons/badges, glow/feather, directional pure black curtain, CaptionBar & window convergence, eye-gaze controls, keyboard shortcuts | [docs/SPATIAL_UI_AND_OPTICS.md](docs/SPATIAL_UI_AND_OPTICS.md) | `ui/Design.kt`, `ui/Icons.kt`, `ui/CinemaBadges.kt`, `ui/Browse.kt`, `ui/BiliProfile.kt`, `ui/BiliDiscover.kt`, `ui/BiliDetail.kt`, `ui/BiliInteractions.kt`, `ui/FileBrowser.kt`, `ui/OfflineScreen.kt`, `ui/Dialogs.kt`, `ui/Cinema.kt`, `ui/Controls.kt`, `ui/SeriesWing.kt`, `ui/BiliWings.kt`, `ui/DanmakuEngine.kt`, `ui/KeyboardShortcuts.kt`, `ui/SpatialTimeline.kt`, `ui/OverlayLayout.kt`, `ui/Screen.kt`, `ui/Ambient.kt`, `ui/VignetteOverlay.kt` |
 | HDR zero-copy / `RGBA16F`, B3110 DV DM v4.0 `BT.2020 + gamma 2.16`, 2D/3D MVC auto-crop lock, canonical resolution tracker, 3D MVC fast-open & hot-swap, SMB/WebDAV/Emby/Bili, `libpureass.so`, audio, headset-off auto-pause | [docs/PLAYBACK_AND_MEDIA.md](docs/PLAYBACK_AND_MEDIA.md) | `player/Media.kt`, `player/ScreenRenderers.java`, `player/VideoColorPolicy.kt`, `player/Eyes.kt`, `player/MvcPipeline.kt`, `player/MvcSource.kt`, `player/SmbDataSource.kt`, `player/Disc.kt`, `player/TrueHd.kt`, `player/AssSubtitleEngine.kt`, `player/MkvFontScanner.kt`, `player/SubtitleCharset.kt`, `player/PgsCueCache.kt`, `player/SeiStereoParser.kt`, `player/PlaybackResilience.kt`, `player/HeadsetPresenceMonitor.kt`, `probe/AuthReader.java` |
+| Real-time 2D-to-3D (B3110 native Mono2Stereo), system-player model extraction, package-size and feature-off impact, HDR/feather/PhotonGlow integration, native 16 KiB relayout & release instrumentation | [docs/NATIVE_2D_TO_3D.md](docs/NATIVE_2D_TO_3D.md) | `player/stereo/AiStereoProcessor.kt`, `player/stereo/NativeMono2StereoEngine.kt`, `player/stereo/Mono2StereoModelStore.kt`, `com/ss/android/spatial/videoplayer/mono2stereo/Mono2StereoJNI.kt`, `ui/Screen.kt`, `ui/Controls.kt`, `ui/Dialogs.kt`, `AndroidManifest.xml`, `scripts/align_elf_16k.py` |
 | 3D MVC native C++ demuxer / `edge264-mvc` / GLES3 renderer / MVC black-bar stabilizer | `../SpaceMvcEngine/AGENTS.md` | `SpaceMvcEngine/native/src/*` → rebuild `PureMvc.aar` → `app/libs/PureMvc.aar` |
 | Unit tests, R8 Release build, 16 KiB/v3 gate, GitHub Actions CI/Release/Pages, `pico-cli` visual QA, cleanup | [docs/VERIFICATION_AND_RELEASE.md](docs/VERIFICATION_AND_RELEASE.md) | `scripts/verify_release.sh`, `scripts/cleanup_emulator.sh`, `.github/workflows/*`, `app/src/test/java/dev/njzy/purevideo/CoreTest.kt` |
 
 **Project-local skills**:
 - `.agents/skills/purevideo-spatial-verify/SKILL.md` — live emulator install, `pico-cli` interaction, `--spatial --size 1920x1080` visual audit, cleanup.
 - `.agents/skills/purevideo-release-ship/SKILL.md` — version bump, `PureMvc.aar` sync, R8 Release verification, release upload & SHA-256 parity.
+- `.agents/skills/purevideo-native-monostereo-extract/SKILL.md` — read-only B3110 system-player Mono2Stereo model/native-library extraction, 16 KiB runtime overlay, complete resource archive, and archive verification.
 
 ---
 
 ## 3. Canonical Offline Commands
 
 ```bash
-# 1. JVM unit tests (151 tests in CoreTest) + signed R8 Release APK
+# 1. JVM unit tests (159 tests in CoreTest) + signed R8 Release APK
 ./gradlew :app:testReleaseUnitTest :app:assembleRelease --offline
 
-# 2. Deterministic Release gate (CoreTest + aapt2 + apksigner v3 + zipalign 16 KiB + 7x .so ELF 0x4000)
+# 2. Deterministic Release gate (CoreTest + aapt2 + apksigner v3 + zipalign 16 KiB + 15x .so ELF 0x4000)
 bash scripts/verify_release.sh
 
 # 3. Install & launch on local PICO emulator (PICO_Space_Pro_63 / emulator-5554)
@@ -118,17 +120,24 @@ bash scripts/cleanup_emulator.sh
     - **CRITICAL Media3 `HevcConfig.parseImpl:162` Crash on Bilibili SDR `hev1`**: Media3's `HevcConfig.parseImpl` throws `IndexOutOfBoundsException: index (0) must be less than size (0)` when `vpsData.layerInfos` is empty on Bilibili SDR `hev1` DASH streams, causing infinite reconnect loops if misclassified as network failure. `BiliCdnSelector.kt` & `BiliPlayUrl.kt` **MUST** prioritize **`AVC (7) > AV1 (13) > HEVC (12)`** on SDR tiers (`HDR10/DV` tiers still prioritize 10-bit `HEVC/DV`), and `Cinema.kt`'s `isContainerOrDecodeFallbackError()` **MUST** catch `UnexpectedLoaderException(IndexOutOfBoundsException / ParserException)` to fall back immediately to another codec/stream instead of retrying the same broken stream.
     - **Bilibili API Hygiene**: **NEVER** send `drm_tech_type=2` on `pgc/player/web/v2/playurl` (triggers DRM-gated failures) or `gaia_source=view-card` on `wbi/playurl`; for Discover zones (`BiliFeed.kt`), **NEVER** call deprecated `x/web-interface/dynamic/region` (returns `-404` on all 20 zones) — use `x/web-interface/ranking/v2` + `x/web-interface/newlist` dual resolver; for Live (`BiliLive.kt`), keep WBI signing + `-352` self-heal; keep `ResilientChunkedDataSource` multi-CDN failover (`isChunkFailoverEligible`).
     - **90 Hz VSync Danmaku & Multi-Window Keyboard Bridge (`v1.0.39`)**: Never read `a.time` directly in `Cinema()` composition (use `derivedStateOf` + `DanmakuPlayheadClock` in `BiliDanmakuOverlay` draw phase); attach `AttachKeyboardShortcutWindowBridge()` to all interactive `Augment`/`ObsidianSheet` windows with strict `hasWindowFocus()` & 3-layer IME isolation.
+14. **Native Mono2Stereo 2D-to-3D Pipeline (`feat/realtime-2d-to-3d-native`, unreleased)**:
+    - **Single process-wide native runtime**: `NativeMono2StereoRuntime` initializes the QNN/Mono2Stereo pipeline once. On B3110 it resolves `com.picoxr.videoplayer` via PackageManager (fallback `/system/priv-app/PicoVideoPlayer/PicoVideoPlayer.apk`), copies the current `assets/mono2stereo/` subtree verbatim into `filesDir/mono2stereo/` (source snapshot in `mono2stereo.source` refreshes the cache after system updates; no fixed model version, file list, or SHA-256 gate), and swaps only the attached SBS output surface/session across 2D→3D toggles. No model assets are bundled in the APK. A native init failure reports to `Cinema.kt`, disables `aiStereoEnabled`, restores normal 2D rendering, and shows `2D 转 3D 开启失败，已恢复 2D 播放`. Data path: Media3/MediaCodec → `ImageReader(PIXEL_FORMAT_PRIVATE, HardwareBuffer)` → `Mono2StereoJNI` → `SurfaceTexture` (full-width DIRECT_3D SBS) → `AiStereoProcessor` GLES3 post-process → PICO `SurfaceRenderTexture`.
+    - **No ZipDepth/ONNX/old pack**: `ZipDepthEngine`, `DepthStabilizer`, `AiStereoPackManager` and ONNX Runtime are gone. Never reintroduce them or external model downloads. Bundled `.so` files live in `app/src/main/jniLibs/arm64-v8a/`.
+    - **Tier & visibility contract**: `aiStereoEnabled` is Tier 1 (always resets OFF on every video open); `aiStereoFeatureEnabled` and `aiStereoStrength` are Tier 3. Right-drawer strengths `柔和 / 标准 / 强烈` map to native stereo mode `1 / 2 / 3` (`resolveNativeStereoMode`). Only non-MVC 2D Media3 playback is eligible (`!isMvc3d && !p.native && p.mode == "2D"`).
+    - **Decode & frame-rate policy**: `resolveMono2StereoDecodePlan` rejects any side `> 4096` or `>= 16,777,216` pixels, scales `> 30 fps` sources with short side `> 1440` down to short side `1440`, and doubles width for SBS. Keep `resolveMono2StereoAlgorithmFrameRate` sign semantics (`DECODER_TRACK` positive, `TIMESTAMP_STATISTICS` negative, unknown `-30`, capped at `60`) and the metadata JSON fields (`display_timestamp`, `source_frame_rate`, `crop_rect`, `data_space`, `hdr`, static metadata).
+    - **HDR + PureVideo optics redline**: Preserve `RGBA16F + SCRGB_LINEAR (0x3350)` for HDR10/HLG, Dolby Vision DM v4.0 `BT.2020 Power-2.16 → extended linear scRGB`, and `RGBA8` for SDR; run per-eye crop, BT.2390/tone mapping, feathering, rounded-corner SDF, `24×14` ambient field and PhotonGlow on the final SBS frame. Never bypass or regress HDR to make 2D-to-3D pass.
+    - **16 KiB relayout & release testing**: `scripts/align_elf_16k.py` only handles three-`PT_LOAD` `libmono2stereo_{jni,module}.so`, patches ADRP/dynamic/symbol/relocation addresses by whole 4 KiB pages, and **must remain idempotent** (already-aligned files skipped byte-for-byte). `testBuildType = "release"` + `testProguardFiles` keep release instrumentation on the signed R8 app; verify on B3110 with `adb install -r` (formal `dev.njzy.purevideo`, never uninstall or clear app data, never use a debug build for user-state testing).
 
 ### C. Verification, Tooling & Security
-14. **Visual Gate & `pico-cli` Quirks**: Visually inspect `1920×1080 --spatial` screenshots for every affected UI/optical/rendering change. Re-run `pico-cli interact query` before every `set_text` (`action-id 2097152`); toggles report `role == "开关"`, click is `16`, scroll is `4096`.
-15. **Zero Secret Leakage**: Never log, print, screenshot, or commit IPs, device serials, server credentials, tokens, cookies, local user paths, or signing secrets. Always run `bash scripts/cleanup_emulator.sh` after any live emulator session.
+15. **Visual Gate & `pico-cli` Quirks**: Visually inspect `1920×1080 --spatial` screenshots for every affected UI/optical/rendering change. Re-run `pico-cli interact query` before every `set_text` (`action-id 2097152`); toggles report `role == "开关"`, click is `16`, scroll is `4096`.
+16. **Zero Secret Leakage**: Never log, print, screenshot, or commit IPs, device serials, server credentials, tokens, cookies, local user paths, or signing secrets. Always run `bash scripts/cleanup_emulator.sh` after any live emulator session; on B3110 real hardware only restore temporary test settings (stayon/deviceidle/netpolicy) and never `pm clear`.
 
 ---
 
 ## 5. Definition of Done
 
-- [ ] Changes cleanly scoped; `./gradlew :app:testReleaseUnitTest :app:assembleRelease --offline` 100% PASS (**151+ tests**).
-- [ ] `bash scripts/verify_release.sh` PASS (v3 signature, 16 KiB ZIP, all 7 `.so` `PT_LOAD 0x4000`, 5 launcher mipmap densities intact).
+- [ ] Changes cleanly scoped; `./gradlew :app:testReleaseUnitTest :app:assembleRelease --offline` 100% PASS (**159 tests**).
+- [ ] `bash scripts/verify_release.sh` PASS (release `CoreTest`, v3 signature, 16 KiB ZIP, all 15 `.so` `PT_LOAD 0x4000`, 5 launcher mipmap densities intact).
 - [ ] Real spatial screenshots (`--spatial --size 1920x1080`) inspected when UI/optics/rendering changed; `bash scripts/cleanup_emulator.sh` executed after emulator runs.
 - [ ] On version release: bump `versionCode`/`versionName` (`app/build.gradle.kts`, `Dialogs.kt`, `Http.kt`), verify APK byte-size + SHA-256 parity (or tag `vX.Y.Z` for `.github/workflows/release.yml`), and update `REPORT.md` + `docs/CHANGELOG.md`.
 

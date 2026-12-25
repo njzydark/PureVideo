@@ -25,10 +25,15 @@ signing.properties
 .env
 .env.*
 
-# Local evidence, preview captures, agent skills & Vibe Lab upload bundle
+# Local evidence, preview captures, test artifacts, agent skills & Vibe Lab upload bundle
 evidence/
+artifacts/
+__pycache__/
 website/preview/
-.agents/
+.agents/*
+!.agents/skills/
+.agents/skills/*
+!.agents/skills/purevideo-native-monostereo-extract/
 vibelab-assets/
 *.packets
 

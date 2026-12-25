@@ -1,6 +1,6 @@
 # 空间 UI、光学玻璃与视觉渲染体系（`docs/SPATIAL_UI_AND_OPTICS.md`）
 
-本文档详述 PureVideo **`v1.0.39`** 的 PICO Spatial SDK `6.3.4` 空间视觉规范、首页轮播与氛围漫染、电影微章与多密度品牌图标体系、单 Stage 纯黑影院定向空间幕布动效、屏后圆角 SDF 柔光与深度排序根修、窗口比例收敛与 CaptionBar 联动、眼控交互法则，以及蓝牙键盘 / 遥控器快捷键体系。
+本文档详述 PureVideo **`v1.0.42`** 的 PICO Spatial SDK `6.3.4` 空间视觉规范、首页轮播与氛围漫染、电影微章与多密度品牌图标体系、单 Stage 纯黑影院定向空间幕布动效、屏后圆角 SDF 柔光与深度排序根修、窗口比例收敛与 CaptionBar 联动、眼控交互法则，以及蓝牙键盘 / 遥控器快捷键体系。
 
 ---
 
@@ -90,6 +90,7 @@ PICO SDK `6.3.4` 的 `VideoMaterial(BlendingMode.TRANSPARENT)` 默认开启 `dep
   - Emby/Jellyfin 追剧左翼 `SeriesEpisodeLeftWing`（`SeriesWing.kt`：`304 dp`, `+16°`, `z = 28 dp`, `34 dp` 关闭键，支持院内多季切换、正序/倒序切换与自动定位当前集），与右侧技术设置抽屉彻底解耦；
   - B 站左翼 `BiliLeftWing`（`BiliWings.kt`：`312 dp`, `+16°`, `z = 28 dp`, `34 dp` 关闭键）：支持 Photon 气泡弹幕流与带 **16:9 封面缩略图 + 正序/倒序** 的分 P/合集选集；
   - 右侧设置抽屉 `Adjust`（`Controls.kt`：`396 dp`, `-16°`, `z = 28 dp`）：移除顶部 Tab `horizontalScroll`，所有 Tab 等宽平铺（`weight(1f)`, 高度 `>= 44 dp`），统一 `ObsidianOptionRow` / `SettingToggleRow` 全状态 46 dp 眼动高亮；「银幕」面板由 `resolveScreenSettingsVisibility()` 严格隔离 2D 与 3D 选项；
+  - **原生 2D 转 3D 入口（`feat/realtime-2d-to-3d-native` 分支）**：顶部「AI 实验室」仅保留全局功能开关与原生 Mono2Stereo / 系统模型自动提取说明，不再显示模型下载/清理；播放器 2D 非 MVC 影片的「银幕」面板提供「开启实时 2D 转 3D」开关、`柔和 / 标准 / 强烈` 三档分段控件与实时状态（原生后端、解码尺寸、延迟、FPS/错误），默认每次打开视频关闭；
   - **B 站 1:1 空间发现页与响应式主页骨架屏**：`BiliDiscover.kt` 采用原生通透空间玻璃 + 20 枚手绘多色官方风格分区矢量图标；Emby 首页刷新骨架屏（`BrowseSkeletonContent`）使用响应式 `weight(1f)` 网格与按视口自适应 Hero 高度 + `clipToBounds`，彻底消除小窗/刷新态多区卡片重叠。
 
 ---

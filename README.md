@@ -74,6 +74,12 @@
 
 <br />
 
+### 实时 2D 转 3D · 原生 Mono2Stereo
+
+播放普通 2D 影片时可在右侧「银幕」面板一键开启实时立体化，采用与 B3110 系统播放器同源的 Mono2Stereo 原生管线；运行库随应用内置，模型在 B3110 上从当前系统播放器 APK 自动提取（不绑定固定模型版本，初始化失败时自动回退 2D 播放），无需联网下载。支持柔和 / 标准 / 强烈三档强度，并完整保留 PureVideo 的 HDR 色彩管线、羽化圆角、纯黑影院与 PhotonGlow 动态柔光。
+
+<br />
+
 ### 空间双翼 · 离线也能看
 
 在 B 站看视频时，左侧是流动弹幕，右侧是原生评论区，画面始终留在正中；追剧时在左翼随时切换多季选集，摘下头显自动暂停。提前将想看的影片缓存到本地，没有网络时离线也能看。
@@ -133,6 +139,7 @@ adb shell monkey -p dev.njzy.purevideo.debug -c android.intent.category.LAUNCHER
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — 模块架构、原生库构成与设置持久化设计
 - [`docs/PLAYBACK_AND_MEDIA.md`](docs/PLAYBACK_AND_MEDIA.md) — HDR 色彩链路、3D 蓝光原盘播放、多协议媒体源与离线缓存引擎
+- [`docs/NATIVE_2D_TO_3D.md`](docs/NATIVE_2D_TO_3D.md) — 原生 Mono2Stereo 实时 2D→3D 完整实现方案、包体影响、HDR 叠加与验证边界
 - [`docs/SPATIAL_UI_AND_OPTICS.md`](docs/SPATIAL_UI_AND_OPTICS.md) — 空间光学界面、影院光效与眼手交互规范
 - [`docs/VERIFICATION_AND_RELEASE.md`](docs/VERIFICATION_AND_RELEASE.md) — 单元测试、打包对齐验证、自动化 CI 与发布流程
 - [`docs/CHANGELOG.md`](docs/CHANGELOG.md) — 版本迭代记录与重要修复说明
@@ -149,6 +156,7 @@ PureVideo 受益于以下优秀的开源项目（对应许可证正文保存在 
 - **[libbluray](https://www.videolan.org/developers/libbluray.html)** & **[libudfread](https://code.videolan.org/videolan/libudfread)**（LGPL-2.1）— [`licenses/libbluray.txt`](licenses/libbluray.txt) · [`licenses/libudfread.txt`](licenses/libudfread.txt)
 - **[libass](https://github.com/libass/libass)** · **[HarfBuzz](https://github.com/harfbuzz/harfbuzz)** · **[FriBidi](https://github.com/fribidi/fribidi)** · **[FreeType](https://freetype.org/)**
 - **[SMBJ](https://github.com/hierynomus/smbj)**（Apache-2.0）· **[OkHttp](https://square.github.io/okhttp/)**（Apache-2.0）
+- 实时 2D 转 3D 使用 B3110 原生 Mono2Stereo 运行时，模型在 B3110 上从系统播放器只读 APK 动态提取并缓存，不设固定版本/哈希兼容门槛；Qualcomm QNN 及 PICO Spatial SDK 链接例外见 [`LICENSE-EXCEPTION.md`](LICENSE-EXCEPTION.md)。
 - 特别感谢 **[PiliPlus](https://github.com/bggRGjQaUbCoE/PiliPlus)**（GPL-3.0）开源社区项目，为 PureVideo 哔哩哔哩空间版客户端的播放链路、TV/HD 扫码授权与互动接口实现提供了重要参考。
 
-本项目源代码基于 **[GNU General Public License v3.0](LICENSE)** 开源发布。`PureVideo` 品牌名称、应用图标及官方视觉资产归原作者专有，分叉或二次分发请参阅 [`TRADEMARK.md`](TRADEMARK.md)；欢迎通过 [`CONTRIBUTING.md`](CONTRIBUTING.md) 参与贡献。
+本项目源代码基于 **[GNU General Public License v3.0](LICENSE)** 开源发布，并附带基于 GPLv3 第 7 条的 **[Qualcomm QNN & PICO Spatial SDK 链接例外说明](LICENSE-EXCEPTION.md)**。`PureVideo` 品牌名称、应用图标及官方视觉资产归原作者专有，分叉或二次分发请参阅 [`TRADEMARK.md`](TRADEMARK.md)；欢迎通过 [`CONTRIBUTING.md`](CONTRIBUTING.md) 参与贡献。

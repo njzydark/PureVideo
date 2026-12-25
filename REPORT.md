@@ -1,50 +1,61 @@
-# PureVideo v1.0.41 · 正式版验收报告与里程碑总表
+# PureVideo v1.0.42 · 正式版验收报告与原生 2D→3D 分支交付概要
 
 2026-12-24 · 目标平台：PICO Space Pro (`B3110` / Android API 35 / `arm64-v8a`)  
-技术栈：Kotlin `2.1.20` · Jetpack Compose Spatial · PICO Spatial SDK `6.3.4` · Media3 `1.6.1` · `PureMvc.aar`（`SpaceMvcEngine` 多线程 3D MVC + Triple-Buffered GLES 3.0）· 原生 `libpureass.so`（`libass 0.17.3 + harfbuzz + fribidi + freetype`）· `smbj 0.14.0`（4 路无锁并行 SMB 3.1.1 + 32 MiB LRU）· FFmpeg JNI  
-包名：`dev.njzy.purevideo` · 版本：**`1.0.41` (`versionCode = 141`)** · R8 Release + APK Signature Scheme v3 + 全量 16 KiB 对齐
+技术栈：Kotlin `2.1.20` · Jetpack Compose Spatial · PICO Spatial SDK `6.3.4` · Media3 `1.6.1` · `PureMvc.aar`（`SpaceMvcEngine` 多线程 3D MVC + Triple-Buffered GLES 3.0）· 原生 `libpureass.so`（`libass 0.17.3 + harfbuzz + fribidi + freetype`）· 原生 Mono2Stereo 实时 2D→3D（QNN HTP V81 + B3110 系统模型自动提取）· `smbj 0.14.0`（4 路无锁并行 SMB 3.1.1 + 32 MiB LRU）· FFmpeg JNI
+包名：`dev.njzy.purevideo` · 版本：**`1.0.42` (`versionCode = 142`)** · 分支：`feat/realtime-2d-to-3d-native`（原生 2D→3D 增量尚未发布）· R8 Release + APK Signature Scheme v3 + 全量 16 KiB 对齐
 
 > 早期版本的完整功能细节、B3110 硬件探针数据与历史截图矩阵已全部归档至 **[docs/CHANGELOG.md](docs/CHANGELOG.md)**。
 
 ---
 
-## 1. 当前正式版交付与完整性校验（`v1.0.41`）
+## 1. 当前分支交付与完整性校验（`feat/realtime-2d-to-3d-native`，未发布）
 
 | 校验项 | 结果 |
 | --- | --- |
-| **Release APK 大小** | `25,100,715` 字节（`23.94 MiB`） |
-| **包体元数据（`aapt2`）** | `dev.njzy.purevideo` · `versionName = 1.0.41` · `versionCode = 141` · `minSdk = 35` · `targetSdk = 35` · 5 档多密度图标（`mdpi..xxxhdpi`） |
-| **签名与 16 KiB 对齐** | `apksigner verify` v3 PASS · `zipalign -c -P 16 4` PASS · 全部 7 个 `arm64-v8a` `.so`（含 `libpureass.so`、`libpuremvc.so`、`libedge264mvc.so`）均为 `PT_LOAD 0x4000` |
-| **JVM 单元测试** | **155 / 155 PASS**（`0 failures`, `0 errors`, `0 skipped`，Release & Debug 全量通过） |
+| **Release APK 大小** | `54,854,899` 字节（`52.31 MiB`，含 8 个 Mono2Stereo/QNN 运行库；模型不再随包） |
+| **包体元数据（`aapt2`）** | `dev.njzy.purevideo` · `versionName = 1.0.42` · `versionCode = 142` · `minSdk = 35` · `targetSdk = 35` · 5 档多密度图标（`mdpi..xxxhdpi`） |
+| **签名与 16 KiB 对齐** | `apksigner verify` v3 PASS · `zipalign -c -P 16 4` PASS · 全部 15 个 `arm64-v8a` `.so` 均为 `PT_LOAD 0x4000`（含 `libmono2stereo_{jni,module}.so` 与 QNN HTP V81 运行库） |
+| **JVM 单元测试** | **160 / 160 PASS**（Release `CoreTest`：`0 failures`, `0 errors`, `0 skipped`） |
+| **B3110 真机验证** | 正式包 `adb install -r` 覆盖安装复用登录态；清模型缓存后从系统播放器 APK 动态提取（`source=system_player`、当前实测 `version=5.3.1.1210`，约 `71 ms`；不设固定版本/哈希兼容门槛）；Emby《八仙！》HDR10 与本地 SDR 实播、Seek、PhotonGlow 通过；HLG / Dolby Vision 未单独实播 |
+
+> `v1.0.42` 正式版（已发布）基线为 `25,117,099` 字节（`23.95 MiB`）、SHA-256 `15a1e8a6a5a3aaed09785ffd9e2e2f6e473fe939e7b8cc13c1175ecc89785b0e`、`157` 项单测、7 个 `.so`。以上表格仅描述当前未发布集成分支，不替换正式版历史归档。
 
 ---
 
-## 2. `v1.0.39`–`v1.0.41` 核心升级与实测概要
+## 2. `v1.0.39`–`v1.0.42` 正式版基线与本分支核心升级概要
 
-1. **统一客户端标识（`默认 / 兼容 / 自定义`）、7 条请求链路收口与原位编辑来源（`v1.0.41`）**：
+1. **原生 Mono2Stereo 实时 2D→3D 集成（本分支增量，未发布）**：
+   - 彻底移除 ZipDepth / ONNX Runtime / 外置模型包，接入 B3110 系统播放器同源的 `libmono2stereo_{jni,module}.so` 与 QNN HTP V81；模型不再打入 APK，而是在 B3110 上通过 `PackageManager` / `ZipFile` 从系统播放器只读 APK 动态提取整个 `assets/mono2stereo/` 子树，按源快照（相对路径/大小/CRC32）刷新缓存并原子写入 `filesDir/mono2stereo/`；不设固定模型版本/文件清单/SHA-256 兼容门槛，真正兼容性由原生初始化决定，失败时关闭 AI 3D、恢复普通 2D 播放并提示“2D 转 3D 开启失败，已恢复 2D 播放”。数据链路为 ExoPlayer/MediaCodec → `ImageReader(PRIVATE/HardwareBuffer)` → `Mono2StereoJNI` → 全宽 SBS `SurfaceTexture` → GLES3 后处理 → `SurfaceRenderTexture`。
+   - 保留 PureVideo HDR 与光学效果：HDR10/HLG 走 `RGBA16F + SCRGB_LINEAR (0x3350)`，Dolby Vision DM v4.0 保留 `BT.2020 Power-2.16 → extended linear scRGB`，SDR 走 `RGBA8`；逐眼裁切、羽化圆角、`24×14` 色场与 PhotonGlow 柔光继续叠加。
+   - B3110 正式包清缓存实测：模型从系统播放器 APK 提取约 `71 ms`，原生管线初始化约 `408 ms`；Emby《八仙！》HDR10：`3840×1606@60` → 解码 `3443×1440` / SBS `6886×1440`，约 `52–56 ms`、Seek 后约 `60 fps`，Seek 后正常，`RGBA16F scRGB` / `data_space=0x18410000`，圆角羽化与 PhotonGlow 正常；本地 SDR 回归 `RGBA8`、约 `59 fps`、Seek 正常。HLG / Dolby Vision 未在《八仙！》上单独实播。
+   - 工程收口：`Mono2StereoModelStore` 负责版本无关的系统 APK 全子树提取、源快照缓存刷新、路径安全校验与原子替换；`AiStereoProcessor` / `Screen` / `Cinema` 接通初始化失败回退 2D 与 HUD 提示；`AndroidManifest.xml` 增加系统播放器 `<queries>`；`testBuildType = "release"` + `testProguardFiles` 让真机 instrumentation 直接验证正式 R8 包；`scripts/align_elf_16k.py` 幂等重排 `libmono2stereo_{jni,module}.so`；`verify_release.sh` 执行 Release 单测并校验全部 15 个 `.so`。
+2. **B 站自带外挂字幕、0dp 共面景深与银幕上方浮空弹幕（`v1.0.42`）**：
+   - 接入 `/x/player/wbi/v2` 字幕列表与 BCC JSON → WebVTT 透明转译（人工 CC 默认开启、AI 字幕可选）；2D 字幕与弹幕默认 `0 dp` 共面，新增独立 `0–24 dp` 弹幕景深；新增银幕上方不可触控弹幕 `Augment`、`2–5` 行自适应排布与左右 `9%` 柔羽渐隐。
+3. **统一客户端标识（`默认 / 兼容 / 自定义`）、7 条请求链路收口与原位编辑来源（`v1.0.41`）**：
    - 彻底消灭裸 `okhttp/4.12.0` 与硬编码 `Version="1.0.36"`，抽象 `resolveMediaServerIdentity()` + `headersForUrl()` / `buildScopedSourceHttpClient()` 唯一出口覆盖 REST API、ExoPlayer 与 302、Media3/libass 外挂字幕、封面图 `artClient`、详情主题曲、离线缓存与 `AuthReader`（UDF 探测 / 3D&2D ISO / MKV 字体扫描）；跨源 302 严格只剥离 4 个敏感鉴权头并始终保留 `User-Agent`，WebDAV 同步规范化 UA，B 站独立通道零干扰。
    - Emby / Jellyfin 表单新增折叠式三态客户端标识（`默认` / `兼容` 5 枚预设芯片 / `自定义` 自动推导与防注入清洗），并在设置中新增「编辑当前来源」（免重输密码、严格保持原 `DeviceId` 不变）；PR 工作流新增按改动路径过滤与可共存 `dev.njzy.purevideo.debug` 测试包产物。
 
-2. **B 站完整三期空间影院升级（`v1.0.40`）**：
+4. **B 站完整三期空间影院升级（`v1.0.40`）**：
    - **播放稳定性 99%+**：模块化拆分 `core/source/bili/*`，打通 PGC 番剧/电影/纪录片与 `clip_info_list` 片头片尾跳过、多 CDN UPOS 优先打分与 `ResilientChunkedDataSource` 字节级无黑屏热切、SDR `hev1` 避坑（Media3 `HevcConfig` 崩溃自动降级）与 RSA-OAEP `CorrespondPath` 静默 Cookie 续期。
    - **6 大空间频道与直播**：`推荐 / 发现（1:1 空间玻璃与 20 枚多色分区矢量图标） / 直播（HLS + WebSocket 90 Hz 实时弹幕） / 热门 / 动态 / 我的`（个人中心、历史、收藏、稍后再看、追番/追剧、UP 主空间、Apple TV 风格视频详情页与 5 分类搜索）。
    - **全链路互动闭环与 TV/HD 扫码授权**：升级 `passport-tv-login/qrcode/auth_code` 单次同时签发 `access_key` + Web Cookie，投币/三连/点赞优先走 `app.bilibili.com` + `AppSign` 根治 Web `-403`；详情页与播放器右翼评论栏状态通过 `Library.biliInteractionCache` 双向实时同步。
-3. **立体空间交互动效、程序化音效与全端光学精修（`v1.0.40`）**：
+5. **立体空间交互动效、程序化音效与全端光学精修（`v1.0.40`）**：
    - Emby 收藏与 B 站赞/币/藏/追番/三连接入无裁切全画布 `zOffset` 悬浮 `Augment` 3D 爆发动画（双层光波 + 星芒 + 星尘 + 翻转鎏金硬币 + 三连错峰级联）与 48 kHz 程序化音效；`MakeAugmentNonTouchable()` 根治屏后柔光拦截左右翼眼控死区；退出播放器返回主页改用 `waitingBrowseWindowSettle` 消除窗口缩放卡顿；深炭黑 `ObsidianSheet` 与垂直居中光球加载。
-4. **3D 蓝光原盘 ISO Seek 根修 + 4 项真机体验根修（`v1.0.40`）**：
+6. **3D 蓝光原盘 ISO Seek 根修 + 4 项真机体验根修（`v1.0.40`）**：
    - `BdavDemuxer` 双 PID SSIF 二分寻址 + `4.5 MiB` DEP 余量 + 商用 Open-GOP `SPS/SEI` 随机接入点识别 + `SmbMvcBlockSource.cancelPrefetchOnSeek()` 彻底修复 3D ISO 拖进度条卡死；
    - 新增 `PendingSeekTracker` 乐观 Seek 锚定防弹回、`BandwidthMeterSampler` 全协议实时网速与 `350 ms` 防闪胶囊、媒体库刷新/排序稳定条目 Key（消除旧封面串槽位）、`SliderDragArbiter` 方向仲裁解决字幕面板滑块吞噬滚动。
-5. **蓝牙键盘 / 遥控器快捷键与 B 站 90 Hz VSync 丝滑弹幕（`v1.0.39`）**：
+7. **蓝牙键盘 / 遥控器快捷键与 B 站 90 Hz VSync 丝滑弹幕（`v1.0.39`）**：
    - 纯逻辑 `KeyboardShortcuts.kt` + `AttachKeyboardShortcutWindowBridge()` 覆盖主窗与全部 `Augment`/`BasicSheet` 子窗口，严格遵循 `hasWindowFocus()` 与三层输入法安全隔离；B 站银幕弹幕升级为 `withFrameNanos` 锁相单调时钟 + 离屏描边精灵缓存 + 有状态不追尾分轨调度。
 
 ---
 
-## 3. 版本演进里程碑总表（`v1.0.0` → `v1.0.41`）
+## 3. 版本演进里程碑总表（`v1.0.0` → `v1.0.42`）
 
 > 每版详尽技术细节、硬件实证与历史实拍链接请查阅 **[docs/CHANGELOG.md](docs/CHANGELOG.md)**。
 
 | 版本 | `versionCode` | 核心里程碑 |
 | --- | :---: | --- |
+| **v1.0.42** | 142 | B 站自带外挂字幕（人工 CC / AI）· 2D 字幕/弹幕 `0 dp` 共面景深 · 银幕上方浮空弹幕与左右柔羽渐隐（157 单测） |
 | **v1.0.41** | 141 | Emby / Jellyfin 统一客户端标识（`默认 / 兼容 / 自定义`）与 7 条 HTTP/302 链路全透传（消灭裸 `okhttp/4.12.0`、`AuthReader` 跨源 302 保留 UA、WebDAV UA 规范化、B 站严格隔离）· 设置新增原位「编辑当前来源」（免重输密码、恒定 `DeviceId`）· PR 按路径过滤 CI 与可共存 Debug 测试包（155 单测） |
 | **v1.0.40** | 140 | B 站完整三期空间升级（99%+ 播放稳定性 / 6 频道与直播实时弹幕 / TV/HD 扫码授权与全互动闭环）· 3D 蓝光 ISO 双 PID/Open-GOP Seek 根修 · 立体空间爆发交互动效与程序化音效 · 屏后柔光非触摸穿透修复左右翼眼控死区 · 刷新封面防串槽位 / 字幕滑块滚动仲裁 / 乐观 Seek 防回弹与实时网速胶囊（152 单测） |
 | **v1.0.39** | 139 | 蓝牙键盘 / 遥控器全套快捷键（播放器 + 媒体库轻量导航 + PICO OS 6 `Augment`/`Sheet` 子窗口桥接 + 多窗口与输入法安全隔离）· B 站弹幕 90 Hz VSync 锁相单调时钟 + 离屏描边精灵缓存（97 单测） |

@@ -1,6 +1,6 @@
 # PureVideo 架构设计（`docs/ARCHITECTURE.md`）
 
-本文档记录 PureVideo **`v1.0.38` (`versionCode = 138`)** 的模块边界、源码职责、原生库清单、3 层设置持久化架构、离线缓存与前台通知体系、双窗口尺寸收敛持久化与双引擎数据流。
+本文档记录 PureVideo **`v1.0.42` (`versionCode = 142`)** 的模块边界、源码职责、原生库清单、3 层设置持久化架构、离线缓存与前台通知体系、双窗口尺寸收敛持久化与双引擎数据流；当前 `feat/realtime-2d-to-3d-native` 分支额外集成尚未发布的 B3110 原生 Mono2Stereo 实时 2D→3D 管线。
 
 ---
 
@@ -32,13 +32,14 @@
                                               +-----------------+-----------------+
                                                                 |
                        +----------------------------------------+------------------------------------+
-                       | 2D / HDR / DV / 非 MVC 3D / 2D BD ISO                                       | 3D 蓝光 MVC ISO
+                       | 2D / HDR / DV / 非 MVC 3D / 2D BD ISO / 原生 2D→3D (Mono2Stereo)             | 3D 蓝光 MVC ISO
                        v                                                                             v
 +--------------------------------------------------------+     +----------------------------------------------------+
 |  Media3 1.6.1 播放引擎 (player/)                       |     |  3D MVC 原盘引擎 (PureMvc.aar + player/)            |
 |  Media.kt · ScreenRenderers.java · VideoColorPolicy.kt |     |  MvcPipeline.kt · MvcSource.kt · Disc.kt            |
 |  Eyes.kt (RGBA16F SCRGB_LINEAR / DV_RGBA16F / BT.2390) |     |  AuthReader.java (HTTP Range) · SmbDataSource.kt    |
-|  AssSubtitleEngine.kt · MkvFontScanner.kt · PgsCueCache|     |  TrueHd.kt (DtsHdFramer) · libpuremvc + edge264mvc  |
+|  AiStereoProcessor (SBS→GLES3) · NativeMono2Stereo     |     |  TrueHd.kt (DtsHdFramer) · libpuremvc + edge264mvc  |
+|  AssSubtitleEngine.kt · MkvFontScanner.kt · PgsCueCache|     |                                                     |
 +---------------------------+----------------------------+     +-------------------------+--------------------------+
                             |                                                            |
                             +-----------------------------+------------------------------+
@@ -53,7 +54,7 @@
 
 ---
 
-## 2. 源码目录与模块归属（`v1.0.38`）
+## 2. 源码目录与模块归属（`v1.0.42`）
 
 | 分层 | 文件路径（均位于 `app/src/main/` 下） | 核心职责 |
 | --- | --- | --- |
@@ -75,6 +76,7 @@
 | | `player/ScreenRenderers.java` | 自定义 `DefaultRenderersFactory`：FFmpeg 音频扩展优先、PICO 空间音频主线程安全绑定、DV Profile 8.1 解码器排序与 HEVC 回退、H.264/HEVC SEI 3D 自动探测 |
 | | `player/VideoColorPolicy.kt` | Frame-0 + SPS VUI 双通道 HDR/DV/HDR Vivid 识别、`ColorMappingMode`、零拷贝/前遮罩/`DV_RGBA16F + SCRGB_LINEAR` 判定、`computeVideoTrimMarginRect`、`planSpatialAudio`、分辨率单一真相来源（`VideoResolutionTracker` / `formatVideoResolutionBadge` / `formatVideoSourceInfo`） |
 | | `player/Eyes.kt` | GLES 3.0/2.0 离屏视频处理器：`RGBA16F + SCRGB_LINEAR`（含非 BT.2020 原色兜底与 DV `BT.2020 + POWER 2.16` 线性化）、`DV_RGBA16F`、`BT.2390-10` MaxRGB、`HW_SDR_LIFT`、Perlin C2 羽化、`36×144` 采样 FBO、`BlackBarStabilizer` 单调时钟四边黑边防抖锁死 |
+| | `player/stereo/AiStereoProcessor.kt` · `player/stereo/NativeMono2StereoEngine.kt` · `com/ss/android/spatial/videoplayer/mono2stereo/Mono2StereoJNI.kt` | B3110 原生 Mono2Stereo 实时 2D→3D：`ImageReader(PRIVATE/HardwareBuffer)` 输入、进程级原生管线复用、全宽 SBS `SurfaceTexture` 回读、GLES3 `RGBA16F scRGB` / SDR 后处理（HDR10/HLG/DV、裁切、羽化、圆角、`24×14` 色场与 PhotonGlow）、解码尺寸/帧率策略与 `SpaceSurface` HDR 元数据桥接 |
 | | `player/HeadsetPresenceMonitor.kt` | 摘下头显自动暂停检测引擎：仅认 `Sensor.TYPE_PROXIMITY`（`450 ms` 防抖）+ `ACTION_SCREEN_OFF`，`ON_STOP` 仅存进度不误停透视多窗口 |
 | | `player/Disc.kt` | `libpure.so` JNI 封装、蓝光原盘标题扫描、`resolveDisc` 3D MVC 预热注册与 2D M2TS 流式读取 |
 | | `player/MvcPipeline.kt` | `PureMvc.aar` 播放会话生命周期、`PrewarmedMvcRegistry` 零拷贝移交、`MvcSurfaceSwapController` 0ms 热切、`DtsHdFramer` 音频管线、PGS 字幕与 `24×14` 色场回传 |
@@ -99,9 +101,9 @@
 | | `ui/SpatialFeedback.kt` · `ui/SpatialSoundEffects.kt` | 原生立体空间交互动效（主窗口按钮临时非触摸悬浮 `Augment` 无裁切 3D 光波/粒子/720° 翻转硬币 + 双翼原位动效）与 48 kHz 纯程序化玻璃钟琴/金属投币音效合成器 |
 | | `ui/FileBrowser.kt` | SMB/WebDAV/SAF 文件名智能清洗（`formatDisplayFileName`）、列表/网格双视图切换、行尾/底部离线图标、`SpatialPullToRefreshBox` 与自动分页守卫 |
 | | `ui/OfflineScreen.kt` | 内置零网络「离线缓存」页面（存储概览、下载任务实时进度/网速、已缓存影片本地海报/播放/删除）、剧集季缓存烟熏浮层与暗玻璃状态下载钮 |
-| | `ui/Dialogs.kt` | 来源切换与添加表单（含 B 站 QR 登录）、应用设置（`620 dp` 限高 + 窗口预设）、带历史的搜索弹窗与播放记录 |
+| | `ui/Dialogs.kt` | 来源切换与添加表单（含 B 站 QR 登录）、应用设置（`620 dp` 限高 + 窗口预设 + AI 实验室原生 Mono2Stereo 开关）、带历史的搜索弹窗与播放记录 |
 | | `ui/Cinema.kt` | 播放器总容器：Media3 / 3D MVC 分发、首帧激活微标、字幕/ASS/PGS/弹幕锁 `fittedRect`、片头片尾跳过、系统 `STREAM_MUSIC` 音量双向同步 |
-| | `ui/Controls.kt` | `+7°` 前倾对称底控胶囊、音量/倍速/空间场景互斥浮层、2D/3D 严格隔离的右翼设置抽屉 |
+| | `ui/Controls.kt` | `+7°` 前倾对称底控胶囊、音量/倍速/空间场景互斥浮层、2D/3D 严格隔离的右翼设置抽屉（含原生 2D 转 3D 开关与柔和/标准/强烈三档强度及实时状态） |
 | | `ui/SeriesWing.kt` | Emby/Jellyfin 追剧左侧 `+16°`（`304 dp`, `z = 28 dp`）多季选集浮窗（含正序/倒序切换与自动连播开关） |
 | | `ui/BiliWings.kt` | B 站左翼 `+16°`（`312 dp`, `z = 28 dp`）Photon 气泡弹幕流与带 16:9 缩略图/正序倒序的选集面板、右翼 `-16°`（`396 dp`, `z = 28 dp`）原生评论区与紧凑互动条 |
 | | `ui/SpatialTimeline.kt` | `44 dp` 宽容眼控进度条、松手防抖与按需挂载悬浮时间预览 |
@@ -112,14 +114,16 @@
 | **原生与预编译** | `cpp/titles.c` · `cpp/pure_ass_jni.c` | CMake 构建的 `libpure.so` 与 `libpureass.so`（`-Wl,-z,max-page-size=16384`） |
 | | `app/libs/PureMvc.aar` | 源自 `SpaceMvcEngine` 的 3D MVC 原生 AAR（权威 16 KiB `libpuremvc.so` + `libedge264mvc.so`） |
 | | `app/libs/SpaceIsoProbe.aar` | FFmpeg JNI 音频解码库（`libffmpegJNI.so`）与辅助原生库（`libdiscprobe.so`） |
+| | `player/stereo/Mono2StereoModelStore.kt` · `app/src/main/jniLibs/arm64-v8a/` | 8 个随包原生库（Mono2Stereo JNI/module、QNN HTP V81、libc++/dmabufheap）；模型不随包，在 B3110 上从当前系统播放器 APK 动态提取整个 `assets/mono2stereo/` 子树，按源快照刷新缓存，不设固定模型版本/哈希门槛；原生初始化失败时自动恢复 2D 播放 |
+| | `scripts/align_elf_16k.py` | 对 3 个 `PT_LOAD` 段的 `libmono2stereo_{jni,module}.so` 执行 16 KiB 虚拟地址重排 + ADRP/动态指针/符号/重定位修正；已对齐文件幂等跳过 |
 | **图标资源** | `app/src/main/res/mipmap-{mdpi..xxxhdpi}/ic_spatial_launcher.png` · `res/drawable/icon_3d_*` | 3 层 3D 空间图标与 5 档全密度启动器图标（覆盖 B3110 原生 `320 dpi`） |
-| **自动化测试** | `app/src/test/java/dev/njzy/purevideo/CoreTest.kt` | **151 项 JVM 单元测试**，覆盖 B 站模块化核心（WBI/PGC/多 CDN 与 SDR 编码选路/直播/互动/发现分区）、蓝牙键盘与 90 Hz 弹幕引擎、乐观 Seek 与长缓冲测速、SMB Seek 预读重置与空间动效/音效合成、滑块方向仲裁、3 层持久化、离线缓存策略、摘下头显自动暂停防抖、CaptionBar 与窗口收敛计划、定向幕布球体几何与纹理、Emby 主题曲/伪 `theme.strm`/合并季封面、HDR/DV `BT.2020 + gamma 2.16` `SCRGB_LINEAR` 与非 BT.2020 兜底、2D 自动去黑边防抖锁死、分辨率单一真相来源与宽幅分档、3D 预热与热切、SMB/ASS/PGS 与 Hero/顶栏逻辑 |
+| **自动化测试** | `app/src/test/java/dev/njzy/purevideo/CoreTest.kt` | **160 项 JVM 单元测试**，覆盖 B 站模块化核心（WBI/PGC/多 CDN 与 SDR 编码选路/直播/互动/发现分区）、蓝牙键盘与 90 Hz 弹幕引擎、乐观 Seek 与长缓冲测速、SMB Seek 预读重置与空间动效/音效合成、滑块方向仲裁、3 层持久化、离线缓存策略、摘下头显自动暂停防抖、CaptionBar 与窗口收敛计划、定向幕布球体几何与纹理、Emby 主题曲/伪 `theme.strm`/合并季封面、HDR/DV `BT.2020 + gamma 2.16` `SCRGB_LINEAR` 与非 BT.2020 兜底、2D 自动去黑边防抖锁死、分辨率单一真相来源与宽幅分档、3D 预热与热切、SMB/ASS/PGS 与 Hero/顶栏逻辑、原生 Mono2Stereo 解码计划/帧率/元数据/强度映射、系统模型 APK 动态提取/任意版本兼容/源快照缓存刷新/路径安全与旧持久化兼容 |
 
 ---
 
-## 3. 原生动态库清单（`arm64-v8a`，共 7 个）
+## 3. 原生动态库清单（`arm64-v8a`，共 15 个）
 
-Release APK 中全部 7 个原生 `.so` 均强制通过 `llvm-readelf -l` 校验，所有 `PT_LOAD` 段对齐严格为 `0x4000`（16 KiB）：
+Release APK 中全部 15 个原生 `.so` 均强制通过 `llvm-readelf -l` 校验，所有 `PT_LOAD` 段对齐严格为 `0x4000`（16 KiB）：
 
 1. `libpuremvc.so` — 来自 `PureMvc.aar`（`SpaceMvcEngine` 3D MVC 解复用、多线程调度与 GLES 3.0 渲染）
 2. `libedge264mvc.so` — 来自 `PureMvc.aar`（`app/build.gradle.kts` 将 `PureMvc.aar` 置顶并配置 `pickFirsts` 锁定 16 KiB 权威版本）
@@ -128,6 +132,14 @@ Release APK 中全部 7 个原生 `.so` 均强制通过 `llvm-readelf -l` 校验
 5. `libffmpegJNI.so` — 来自 `SpaceIsoProbe.aar`（Media3 FFmpeg 多声道音频解码）
 6. `libdiscprobe.so` — 来自 `SpaceIsoProbe.aar`
 7. `libandroidx.graphics.path.so` — 来自 AndroidX Graphics Path
+8. `libmono2stereo_jni.so` — B3110 原生 Mono2Stereo JNI 桥接（`Mono2StereoJNI.kt` 符号入口；`align_elf_16k.py` 重排）
+9. `libmono2stereo_module.so` — B3110 原生 Mono2Stereo 推理/合成管线（`align_elf_16k.py` 重排）
+10. `libQnnHtp.so` — Qualcomm QNN HTP 运行时
+11. `libQnnSystem.so` — Qualcomm QNN System 运行时
+12. `libQnnHtpV81Stub.so` — B3110 HTP V81 存根（实际 `libQnnHtpV81Skel.so` 由设备 vendor 提供，APK 中裁剪）
+13. `libc++_shared.so` — NDK 27 16 KiB 对齐版 C++ 共享运行库
+14. `libc++.so` — Mono2Stereo 依赖的 C++ 运行库
+15. `libdmabufheap.so` — Mono2Stereo 依赖的 dmabuf heap 库
 
 ---
 
@@ -137,9 +149,9 @@ Release APK 中全部 7 个原生 `.so` 均强制通过 `llvm-readelf -l` 校验
 
 | 层级 | 范围与存储载体 | 字段清单 | 生命周期规则 |
 | --- | --- | --- | --- |
-| **Tier 1 · 会话态** | 仅内存（**永不落盘**） | `colorMap`（恒重置 `2 / PASSTHROUGH`）、`autoCrop`（2D 恒 `1 / 关闭`）、`mvcAutoCrop`（3D MVC 恒 `0 / 开启`）、`aspect`（`0 / 原始`）、`mode` & `swap`（每次由 `detectStereoOnOpen` 自动识别）、`stereoDisparity`（`0f`）、`delay`（`0f`）、`playSpeed`（`1.0f`，仅追剧连播/切集通过内存 `carrySpeed` 继承）、`native`（恒 `false`） | 每次打开新视频自动重置或自动识别；读取旧版 JSON 时自动忽略并剔除历史残留键 |
+| **Tier 1 · 会话态** | 仅内存（**永不落盘**） | `colorMap`（恒重置 `2 / PASSTHROUGH`）、`autoCrop`（2D 恒 `1 / 关闭`）、`mvcAutoCrop`（3D MVC 恒 `0 / 开启`）、`aspect`（`0 / 原始`）、`mode` & `swap`（每次由 `detectStereoOnOpen` 自动识别）、`stereoDisparity`（`0f`）、`delay`（`0f`）、`playSpeed`（`1.0f`，仅追剧连播/切集通过内存 `carrySpeed` 继承）、`aiStereoEnabled`（恒 `false`）、`native`（恒 `false`） | 每次打开新视频自动重置或自动识别；读取旧版 JSON 时自动忽略并剔除历史残留键 |
 | **Tier 2 · 单片态** | `PersistedVideoPrefs`（按 `t.key` 独立存储） | 仅 `pos`（断点进度）、`audio`（已选音轨）、`text`（已选字幕轨） | 严格单片隔离，零跨片泄漏 |
-| **Tier 3 · 全局态** | `GlobalCinemaPrefs` + 窗口尺寸键 | **窗口尺寸**：`browse_w`/`browse_h`、`screen`（播放器宽度）；**空间氛围与银幕外观**：`pureBlack`、`pureBlackHideHands`、`envDim`、`envTint`、`feather`、`glowEnabled`、`glow`、`corner`；**音频与播放体验**：`spatial`、`autoPlayNext`、`autoPauseOnDoff`（默认 `true`，经 `parseGlobalCinemaPrefsJson()` 兼容旧版 JSON）；**字幕外观**：`size`/`color`/`outline`/`bg`/`height`/`dim`/`depth`/`opacity`/`assRichRender`；**B 站弹幕偏好**：`dmMode`/`dmScale`/`dmAlpha`/`speed`/`dmDim`/`biliArea`/`biliDm`；**文件浏览视图**：`fileViewMode` | 跨视频、跨冷启动持久保留；`biliDm` 仅作用于 B 站，非 B 站源恒定关闭弹幕且不覆写 B 站偏好 |
+| **Tier 3 · 全局态** | `GlobalCinemaPrefs` + 窗口尺寸键 | **窗口尺寸**：`browse_w`/`browse_h`、`screen`（播放器宽度）；**空间氛围与银幕外观**：`pureBlack`、`pureBlackHideHands`、`envDim`、`envTint`、`feather`、`glowEnabled`、`glow`、`corner`；**音频与播放体验**：`spatial`、`autoPlayNext`、`autoPauseOnDoff`（默认 `true`，经 `parseGlobalCinemaPrefsJson()` 兼容旧版 JSON）；**2D 转 3D**：`aiStereoFeatureEnabled`、`aiStereoStrength`（柔和/标准/强烈映射原生 mode `1/2/3`）；**字幕外观**：`size`/`color`/`outline`/`bg`/`height`/`dim`/`depth`/`opacity`/`assRichRender`；**B 站弹幕偏好**：`dmMode`/`dmScale`/`dmAlpha`/`speed`/`dmDim`/`biliArea`/`biliDm`；**文件浏览视图**：`fileViewMode` | 跨视频、跨冷启动持久保留；`biliDm` 仅作用于 B 站，非 B 站源恒定关闭弹幕且不覆写 B 站偏好 |
 
 - **加密凭据存储**：Emby/Jellyfin Token、SMB 账号密码、WebDAV 凭据、B 站 Cookie 均经 Android Keystore AES-GCM 加密写入 `Vault.kt`，执行 `adb shell pm clear dev.njzy.purevideo` 后 100% 清除。
 
@@ -152,3 +164,27 @@ Release APK 中全部 7 个原生 `.so` 均强制通过 `llvm-readelf -l` 校验
 - **两条平台硬约束**：
   1. **严禁**在切换 `isPlayer` 时动态修改 `Modifier.windowConstraints` 上下限（PICO `WorldSpace` 会在 ~140 ms 后异步派发 `BOUNDARY_CHANGED` 覆写刚设置的窗口尺寸）；
   2. `LaunchActivity` 必须保留完整 `android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|..."`，防止横竖屏比例拖拽触发 Activity 销毁重建。
+
+---
+
+## 6. 原生 Mono2Stereo 2D→3D 数据流（`feat/realtime-2d-to-3d-native` 分支）
+
+> 包体与关闭 3D 影响、完整生命周期、HDR/光学叠加及验证边界见 [docs/NATIVE_2D_TO_3D.md](NATIVE_2D_TO_3D.md)。
+
+```text
+ExoPlayer / MediaCodec (2D 视频)
+  → ImageReader(PIXEL_FORMAT_PRIVATE=34, HardwareBuffer, 8 slots)
+  → NativeMono2StereoRuntime.submit (JNI: libmono2stereo_jni + libmono2stereo_module + QNN HTP V81)
+  → SurfaceTexture (DIRECT_3D 全宽 SBS，HDR 时默认 RGBA_1010102，SDR 时 RGBA_8888)
+  → AiStereoProcessor GLES3 后处理
+      ├─ HDR10/HLG: RGBA16F + SCRGB_LINEAR (0x3350)，PQ/HLG EOTF + BT.2390 MaxRGB (156 nit)
+      ├─ Dolby Vision DM v4.0: DV BT.2020 Power-2.16 → extended linear scRGB
+      ├─ SDR: RGBA8
+      └─ 逐眼裁切 + 羽化/圆角 SDF + 65 ms 节流 24×14 色场 → PhotonGlow / Ambient
+  → PICO SurfaceRenderTexture (SIDE_BY_SIDE) → videoEntity
+```
+
+- **进程级生命周期**：`NativeMono2StereoRuntime` 单例只初始化一次模型/QNN 上下文；首次先检查 `filesDir/mono2stereo/` 的非空 `mono2stereo_sv_module.cpt` 与源快照侧车，必要时从 B3110 系统播放器只读 APK 提取整个 `assets/mono2stereo/` 子树并原子替换缓存（不校验固定版本或 SHA-256）；无法提取且无可用缓存时初始化返回错误，`Cinema.kt` 关闭 AI 3D、恢复普通 2D 并提示 `2D 转 3D 开启失败，已恢复 2D 播放`；切换开关仅换绑 SBS Surface 与清空会话队列；`AiStereoProcessor.invalidateDepth()` 在 Seek 时清空待处理帧并令下一帧携带 `seek=1/min_idx`。
+- **输入尺寸与帧率**：`resolveMono2StereoDecodePlan` 镜像系统播放器策略（任一边 `> 4096` 或 `>= 16,777,216` 像素拒绝；`> 30 fps` 且短边 `> 1440` 缩放到短边 1440；SBS 宽为两倍）；`resolveMono2StereoAlgorithmFrameRate` 区分解码轨正帧率与时间戳统计负帧率，未知 `-30`，上限 `60`。
+- **色彩与 HDR 元数据**：`AiStereoProcessor` 不把原生 SBS 直接上屏，而是在 `RGBA16F scRGB` 或 `RGBA8` 上复用 PureVideo HDR 色彩策略与后处理；`SpaceSurfaceHdrMetadataReader` 反射复制静态 `SMPTE2086` / `CTA861.3` / `HDR10+` 元数据到最终 Surface，不可用时降级为 JSON 中的 `data_space`/`hdr.type`。
+- **支持边界**：仅对非 MVC 3D 的 2D Media3 播放生效；与 `v1.0.42` 正式版一致，HLG 与 Dolby Vision 的独立真机实播仍需后续在《八仙！》等片源上单独确认（当前已真机验证 HDR10 与 SDR）。

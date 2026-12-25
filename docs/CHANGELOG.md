@@ -5,6 +5,29 @@
 
 ---
 
+## 未发布分支增量 · 原生 Mono2Stereo 实时 2D→3D（`feat/realtime-2d-to-3d-native`）
+
+> 基于已发布 `v1.0.42` / `versionCode = 142` 的集成分支，**尚未作为正式版发布**；下方 `v1.0.42` 条目保留为历史正式版记录。当前分支 Release 单测 `160 / 160 PASS`，Release APK `54,854,899 B`（`52.31 MiB`），APK 内全部 `15` 个原生 `.so` 通过 16 KiB `PT_LOAD` 校验。
+
+1. **B3110 系统播放器同源原生管线（`player/stereo/*` · `mono2stereo/Mono2StereoJNI.kt` · `jniLibs/arm64-v8a/*` · `AndroidManifest.xml`）**
+   - 彻底替换 ZipDepth / ONNX Runtime / 外置模型包下载：删除 `ZipDepthEngine`、`DepthStabilizer`、`AiStereoPackManager` 与 `scripts/build_zipdepth_pack.py`，改由随包的 `libmono2stereo_jni.so` / `libmono2stereo_module.so` 与 QNN HTP V81 运行库提供推理。
+   - 模型不再随包：B3110 上通过 `PackageManager` 定位 `com.picoxr.videoplayer`（回退系统 APK 路径），用 `ZipFile` 动态提取当前 `assets/mono2stereo/` 全部文件到 `filesDir/mono2stereo/`；不设固定模型版本、文件清单或 SHA-256 兼容门槛，改以 `mono2stereo.source` 源快照（相对路径/大小/CRC32）决定缓存复用与刷新，失败时保留旧缓存。APK 因此从 `93.35 MiB` 降至 `52.31 MiB`。
+   - 初始化失败自动回退：模型缺失/提取失败、原生 `tryStartMono2StereoPipeline` / `setupSurface` 失败、分辨率不支持或 GL 初始化失败时，`AiStereoProcessor` 通过 `onInitFailure` 通知 `Cinema.kt` 关闭 `aiStereoEnabled`，`Screen.kt` 恢复普通 2D 渲染并重新绑定 ExoPlayer Surface，HUD 提示“2D 转 3D 开启失败，已恢复 2D 播放”，不触发通用银幕初始化失败弹窗。
+   - 进程级 `NativeMono2StereoRuntime` 复用单一模型/QNN 上下文，仅换绑输出 Surface；输入走 `ImageReader(PRIVATE/HardwareBuffer)` → JNI → 全宽 SBS `SurfaceTexture` → `AiStereoProcessor` GLES3 后处理 → PICO `SurfaceRenderTexture`，保留 Seek 队列重置、解码尺寸缩放与帧率元数据策略（含 `SpaceSurface` 静态 HDR 元数据反射复制）。
+   - 解码计划镜像系统播放器（拒绝任一边 `> 4096` 或 `>= 16,777,216` 像素；`>30 fps` 且短边 `>1440` 缩至短边 `1440`，SBS 宽为两倍）；算法帧率保留 `DECODER_TRACK` 正值 / `TIMESTAMP_STATISTICS` 负值 / 未知 `-30` 与 `60` 上限语义。
+2. **HDR 与 PureVideo 光学效果无损叠加（`AiStereoProcessor.kt` · `Screen.kt` · `Cinema.kt`）**
+   - HDR10 / HLG 在 `RGBA16F + SCRGB_LINEAR (0x3350)` 上完成逐眼 PQ/HLG EOTF 与 BT.2390 MaxRGB（`156 nit` 标定）；Dolby Vision DM v4.0 在 `decodedOutputBt2020` 时走 `pow(sampled, 2.16) → BT.2020→extended sRGB linear` 的 `DV_RGBA16F / scRGB` 路径；SDR 使用 `RGBA8`。
+   - 原生 SBS 帧继续经过逐眼裁切、圆角 SDF 羽化、`24×14` 色场与 PhotonGlow 柔光链路，保留纯黑影院分层与透明材质 `depthWrite=false` 约束。
+3. **会话态 UI、构建与验证（`Models.kt` · `Controls.kt` · `Dialogs.kt` · `build.gradle.kts` · `scripts/*`）**
+   - `aiStereoEnabled` 保持 Tier 1 每次打开视频关闭；全局开关与 `柔和 / 标准 / 强烈` 三档强度持久化（映射原生 mode `1/2/3`）；清理仅服务于 ZipDepth 的 `aiStereoPopOut` / `aiStereoQuality` 字段，旧 JSON 多余键自动忽略。
+   - `testBuildType = "release"` + `testProguardFiles` 让真机 instrumentation 直接验证正式 R8 包；`scripts/align_elf_16k.py` 幂等对齐 `libmono2stereo_{jni,module}.so`；`verify_release.sh` 改为 `testReleaseUnitTest`、启用 `pipefail` 并校验全部 15 个 `.so`。
+   - B3110 正式包（`dev.njzy.purevideo`，`adb install -r` 覆盖安装、复用已有 Emby 登录态）清模型缓存实测：模型从系统播放器 APK 提取 `source=system_player`、`version=5.3.1.1210`，约 `71 ms`；Emby《八仙！》HDR10（`3443×1440 → 6886×1440`、约 `52–56 ms`、Seek 后约 `60 fps`、`RGBA16F scRGB` / `data_space=0x18410000`、PhotonGlow 正常）与本地 SDR（`RGBA8`、约 `59 fps`、Seek 正常）均通过。HLG / Dolby Vision 未在《八仙！》上单独实播，交付时需明确标注验证范围。
+4. **可复用提取 skill 与完整资源归档（`.agents/skills/purevideo-native-monostereo-extract/*` · `docs/NATIVE_2D_TO_3D.md`）**
+   - 新增项目级 `purevideo-native-monostereo-extract` skill：只读提取 B3110 系统播放器 APK 当前的整个 `assets/mono2stereo/` 模型子树和 9 个原生 `.so`，按实际模型版本动态命名归档，生成完整 `raw/` 归档与可直接接入的 16 KiB `runtime/` overlay；独立校验器检查 manifest/SHA-256 完整性、原始/运行时模型一致性、运行库集合与 ELF `PT_LOAD` 对齐，模型版本/哈希仅作审计而非运行时 pin。
+   - 本地归档输出到被忽略目录 `artifacts/native-2d-to-3d-b3110/b3110-mono2stereo-<model-version>-complete.tar.gz`（当前 B3110 实测模型版本 `5.3.1.1210`），同时保存 `manifest.json`、`SHA256SUMS` 与说明文档；归档不提交到版本库。
+
+---
+
 ## `v1.0.42` B 站自带外挂字幕（人工 CC / AI）+ 2D 零对焦共面景深 + 银幕上方浮空弹幕与清透字形升级
 
 > 正式版 `v1.0.42` (`versionCode = 142`) · 字节数 `25,117,099` B（`23.95 MiB`） · SHA-256 `15a1e8a6a5a3aaed09785ffd9e2e2f6e473fe939e7b8cc13c1175ecc89785b0e` · JVM 单测 `157 / 157 PASS` · 补齐 B 站外挂字幕全链路，根修 2D 弹幕/字幕切换对焦疲劳，并首创无底框左右柔羽渐隐的「银幕上方」空间弹幕体验。

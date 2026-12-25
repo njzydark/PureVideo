@@ -1,6 +1,6 @@
 # 自动化验证、空间模拟器实拍与开源 CI/发布规范（`docs/VERIFICATION_AND_RELEASE.md`）
 
-PureVideo **`v1.0.40`** 的离线构建测试、16 KiB 与 v3 签名门禁、GitHub Actions 开源自动化工作流、`pico-cli` 空间实拍规范与环境清理铁律。
+PureVideo **`v1.0.42`** 的离线构建测试、16 KiB 与 v3 签名门禁、GitHub Actions 开源自动化工作流、`pico-cli` 空间实拍规范、B3110 正式包真机验证与环境清理铁律。`feat/realtime-2d-to-3d-native` 分支的发布校验覆盖新增的 8 个 Mono2Stereo/QNN 原生库。
 
 ---
 
@@ -9,19 +9,23 @@ PureVideo **`v1.0.40`** 的离线构建测试、16 KiB 与 v3 签名门禁、Git
 所有 Gradle 任务支持离线执行（`--offline`）：
 
 ```bash
-# 1. 运行全量 JVM 单元测试（152 项 CoreTest）并编译 R8 Release APK
+# 1. 运行全量 Release JVM 单元测试（160 项 CoreTest）并编译 R8 Release APK
 ./gradlew :app:testReleaseUnitTest :app:assembleRelease --offline
 
-# 2. 执行完整发布验证门禁（JVM 单测 + aapt2 + apksigner v3 + zipalign 16 KiB + 全量 .so ELF 0x4000）
+# 2. 执行完整发布验证门禁（Release CoreTest + aapt2 + apksigner v3 + zipalign 16 KiB + 全部 15 个 .so ELF 0x4000）
 bash scripts/verify_release.sh
 ```
 
 `scripts/verify_release.sh` 依次校验并落盘证据：
-1. **JVM 单元测试**：运行 `CoreTest`（**152 / 152 PASS**，`0 failures, 0 errors, 0 skipped`），归档 XML 至 `evidence/TEST-dev.njzy.purevideo.CoreTest.xml`。
+1. **Release JVM 单元测试**：运行 `:app:testReleaseUnitTest` 的 `CoreTest`（**160 / 160 PASS**，`0 failures, 0 errors, 0 skipped`），归档 XML 至 `evidence/TEST-dev.njzy.purevideo.CoreTest.xml`。
 2. **包体元数据（`aapt2 dump badging`）**：校验包名 `dev.njzy.purevideo`、`minSdk = 35`、`targetSdk = 35`、目标 `versionName`/`versionCode`，以及 `mipmap-{mdpi..xxxhdpi}` 全部 5 档多密度启动图标齐备。
 3. **签名验证（`apksigner verify`）**：确认 **APK Signature Scheme v3** 校验通过（`1 signer`）。
 4. **ZIP 16 KiB 对齐（`zipalign -c -P 16 4`）**：确认 APK 内未压缩 `.so` 按 16 KiB 边界对齐。
-5. **ELF 16 KiB 页面对齐（`llvm-readelf -l`）**：遍历 `lib/arm64-v8a/*.so` 全部 **7 个**原生库（`libpuremvc.so`、`libedge264mvc.so`、`libpureass.so`、`libpure.so`、`libffmpegJNI.so`、`libdiscprobe.so`、`libandroidx.graphics.path.so`），确认全部 `PT_LOAD` 段对齐为 `0x4000`（或 `0x10000`），输出校验日志至 `evidence/apk.txt`。
+5. **ELF 16 KiB 页面对齐（`llvm-readelf -l`）**：遍历 `lib/arm64-v8a/*.so` 全部 **15 个**原生库，确认全部 `PT_LOAD` 段对齐为 `0x4000`（或 `0x10000`），输出校验日志至 `evidence/apk.txt`：
+   - 原有 7 个：`libpuremvc.so`、`libedge264mvc.so`、`libpureass.so`、`libpure.so`、`libffmpegJNI.so`、`libdiscprobe.so`、`libandroidx.graphics.path.so`；
+   - Mono2Stereo/QNN 新增 8 个：`libmono2stereo_jni.so`、`libmono2stereo_module.so`、`libQnnHtp.so`、`libQnnSystem.so`、`libQnnHtpV81Stub.so`、`libc++_shared.so`、`libc++.so`、`libdmabufheap.so`。
+
+> 对齐说明：`libmono2stereo_{jni,module}.so` 由 `scripts/align_elf_16k.py` 仅针对 3 个 `PT_LOAD` 段进行 16 KiB 虚拟地址重排并修正 ADRP/动态指针/符号/重定位；脚本带幂等检查，已对齐文件不会再次改写。`libc++_shared.so` 采用 NDK 27 的 16 KiB 对齐版本；其余 QNN 库随包即已 16 KiB 对齐。`verify_release.sh` 已启用 `set -euo pipefail`，任一校验失败立即中止。
 
 ---
 
@@ -54,6 +58,13 @@ pico-cli capture screenshot --spatial --size 1920x1080 --replace --out evidence/
 2. **首页轮播、详情与微章**：Hero 多片切换与下方氛围色同步过渡，续看行展示剩余时长且海报零遮挡；电影/剧集详情 ClearLogo、多版本差异卡、演职员与相似推荐排版自然；`18 dp` 银白电影微章与右上角启播激活微标清晰克制。
 3. **柔光、羽化与纯黑定向幕布**：屏后圆角 SDF 柔光自然外溢无矩形硬边、无 90° 深度空洞、开启不缩小画面；纯黑影院进入前→后包裹、关闭后→前消散且零闪屏，退出后 `getSelfSpaceState() == SpaceState.SHARED_SPACE`。
 4. **控条、CaptionBar、双翼与 3D MVC**：底控 `+7°` 前倾居中对称，系统底部 CaptionBar 随控制条显隐联动，音量/倍速/场景互斥浮层与底控保留净空零遮挡；窗口比例严格收敛无空隙；底控分辨率徽章与右侧诊断面板一致；左侧选集浮窗与右侧 2D/3D 隔离抽屉布局无错位；3D MVC 诊断维持 `24.0 fps`、`丢帧 0`、`缺眼 0`、`POC 错配 0`。
+
+### B3110 正式包真机验证约定（原生 2D→3D 等）
+- **正式包与测试包对齐**：`app/build.gradle.kts` 设置 `testBuildType = "release"`，并通过 `testProguardFiles("proguard-rules.pro")` 共享 keep 规则，确保 instrumentation 直接验证已签名的 R8 正式包而不是 Debug 包。
+- **保留用户状态**：统一使用正式包 `dev.njzy.purevideo`，通过 `adb install -r` 覆盖安装；**禁止卸载、`pm clear`、切换 Debug 包或清除登录数据**，以便复用已有 Emby 登录态与片库。
+- **设备测试命令形态**：`am instrument -w -e mode ai_stereo -e query 八仙 ...` 的具体序列号/地址只在本机环境中传入，不写入仓库或文档；验证系统模型提取时可追加 `-e resetModelCache true`（只清 `filesDir/mono2stereo/` 模型缓存，不触碰登录态与播放数据），日志应出现 `Mono2Stereo model ready source=system_player`；HDR/色彩结果以脱敏日志与截图归档到忽略目录 `evidence/v1.0.42-native/`。
+- **实测范围**：HDR10 的《八仙！》与本地 SDR 已通过；HLG 与 Dolby Vision 分支已接入但未在《八仙！》上单独实播，不得将两者写成已通过。
+- **临时设置清理**：仅卸载测试期间临时设置的 `svc power stayon`、`deviceidle whitelist` 与 `netpolicy` 白名单，恢复设备原状；绝不清理应用数据。
 
 ---
 
@@ -91,6 +102,6 @@ bash scripts/cleanup_emulator.sh
 
 1. **原生 3D MVC 联动（仅当 `SpaceMvcEngine` 有改动时）**：先在 `SpaceMvcEngine` 运行宿主机单测与 Android 16 KiB 原生构建，重新打包 `PureMvc.aar` 并同步至 `app/libs/PureMvc.aar`。
 2. **版本对齐**：同步更新 `app/build.gradle.kts` 中的 `versionCode` / `versionName`、`Dialogs.kt` 回退版本文案及 `Http.kt` 客户端版本头。
-3. **本地全门禁通过**：执行 `./gradlew :app:testReleaseUnitTest :app:assembleRelease --offline` 与 `bash scripts/verify_release.sh`，确保 151+ 项单测、v3 签名与 7 个 `.so` 16 KiB 校验全部 PASS；若同步更新官网，执行 `cd website && npm run typecheck && npm run build`。
+3. **本地全门禁通过**：执行 `./gradlew :app:testReleaseUnitTest :app:assembleRelease --offline` 与 `bash scripts/verify_release.sh`，确保 160 项 Release 单测、v3 签名与 15 个 `.so` 16 KiB 校验全部 PASS；若同步更新官网，执行 `cd website && npm run typecheck && npm run build`。
 4. **实拍验收与清理**：完成空间实拍复核并执行 `bash scripts/cleanup_emulator.sh`；如在真机联调，测试完毕必须恢复正常休眠设置且绝不对真机执行 `pm clear`。
 5. **发布与归档**：更新 `REPORT.md` 与 `docs/CHANGELOG.md`，推送 `v<VER>` 标签由 `.github/workflows/release.yml` 自动构建并发布带 `SHA256SUMS.txt` 的 GitHub Release（若额外分发至私有存储，务必校验字节数与 SHA-256 100% 一致）。
