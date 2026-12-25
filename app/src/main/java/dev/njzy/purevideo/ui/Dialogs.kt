@@ -391,6 +391,7 @@ fun Dialogs(l: Library, local: () -> Unit) {
         title = what.ifBlank { "无法加载" },
         onDismissRequest = { l.cancel() },
         width = if (what == "检查更新") 512.dp else 468.dp,
+        onBack = if (l.canPopModal) ({ l.popModal() }) else null,
         headerContent =
             if (what == "设置") {
                 {
@@ -555,7 +556,7 @@ fun Dialogs(l: Library, local: () -> Unit) {
                             horizontalArrangement = Arrangement.End,
                         ) {
                             Pill("添加新来源", icons.Add, compact = true) {
-                                l.modal("添加来源")
+                                l.pushModal("添加来源")
                             }
                         }
                     }
@@ -563,20 +564,20 @@ fun Dialogs(l: Library, local: () -> Unit) {
                     "添加来源" -> {
                         Column(Modifier.fillMaxWidth()) {
                             SheetRowItem("连接 Emby 媒体库", "支持海报墙、继续观看与多版本", PVIcons.BrandEmby) {
-                                l.modal("Emby")
+                                l.pushModal("Emby")
                             }
                             SheetRowItem("连接 Jellyfin 媒体库", "支持海报墙、继续观看、HDR 与 3D 原盘", PVIcons.BrandJellyfin, showTopDivider = true) {
-                                l.modal("Jellyfin")
+                                l.pushModal("Jellyfin")
                             }
                             SheetRowItem("连接 SMB 局域网共享", "直连 NAS 共享目录，支持 3D 蓝光原盘与外挂字幕", PVIcons.SmbServer, showTopDivider = true) {
-                                l.modal("SMB")
+                                l.pushModal("SMB")
                             }
                             SheetRowItem("添加 WebDAV 网盘", "支持目录浏览、Range 播放与同目录字幕", PVIcons.BrandWebDav, showTopDivider = true) {
-                                l.modal("WebDAV")
+                                l.pushModal("WebDAV")
                             }
                             SheetRowItem("授权本机目录", "通过系统文件选择器读取本机视频与 ISO", icons.Folder, showTopDivider = true, onClick = local)
                             SheetRowItem("哔哩哔哩扫码登录", "同步账号画质权限与弹幕体验", PVIcons.BrandBilibili, showTopDivider = true) {
-                                l.modal("扫码登录")
+                                l.pushModal("扫码登录")
                             }
                         }
                     }
@@ -636,7 +637,7 @@ fun Dialogs(l: Library, local: () -> Unit) {
                                         icon = icons.Link,
                                         modifier = Modifier.weight(1f),
                                     ) {
-                                        l.modal("打开链接")
+                                        l.pushModal("打开链接")
                                     }
                                     SettingsQuickActionTile(
                                         title = "观看历史",
@@ -644,7 +645,7 @@ fun Dialogs(l: Library, local: () -> Unit) {
                                         icon = icons.PlayCircle,
                                         modifier = Modifier.weight(1f),
                                     ) {
-                                        l.modal("观看历史")
+                                        l.pushModal("观看历史")
                                     }
                                 }
                             }
@@ -655,7 +656,7 @@ fun Dialogs(l: Library, local: () -> Unit) {
                                     icons.QrCode,
                                     showTopDivider = true,
                                 ) {
-                                    l.modal("扫码登录")
+                                    l.pushModal("扫码登录")
                                 }
                             }
 
@@ -668,7 +669,7 @@ fun Dialogs(l: Library, local: () -> Unit) {
                                     "连接 Emby、Jellyfin、SMB、WebDAV 或本机目录",
                                     icons.Add,
                                 ) {
-                                    l.modal("添加来源")
+                                    l.pushModal("添加来源")
                                 }
                                 if (l.s.isMediaServer) {
                                     SheetRowItem(
@@ -677,7 +678,7 @@ fun Dialogs(l: Library, local: () -> Unit) {
                                         icons.Edit,
                                         showTopDivider = true,
                                     ) {
-                                        l.modal("编辑来源")
+                                        l.pushModal("编辑来源")
                                     }
                                 }
                                 if (l.s != l.guest && l.s != l.offlineSource) {
@@ -687,7 +688,7 @@ fun Dialogs(l: Library, local: () -> Unit) {
                                         icons.Delete,
                                         showTopDivider = true,
                                     ) {
-                                        l.modal("移除来源")
+                                        l.pushModal("移除来源")
                                     }
                                 }
                             }
@@ -756,7 +757,7 @@ fun Dialogs(l: Library, local: () -> Unit) {
                                             subtitle = resolveUpdateSettingsSubtitle(updateState, versionName),
                                             onClick = {
                                                 l.updateManager.clearNotice()
-                                                l.modal("检查更新")
+                                                l.pushModal("检查更新")
                                                 if (
                                                     updateState is dev.njzy.purevideo.core.update.AppUpdateState.Idle ||
                                                         updateState is dev.njzy.purevideo.core.update.AppUpdateState.UpToDate ||
@@ -847,7 +848,7 @@ fun Dialogs(l: Library, local: () -> Unit) {
                             Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
                         ) {
-                            Pill("取消", compact = true) { l.cancel() }
+                            Pill("取消", compact = true) { l.popModal() }
                             Pill("确认移除", icons.Delete, white = true, compact = true) { l.remove() }
                         }
                     }

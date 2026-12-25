@@ -4288,7 +4288,7 @@ fun WindowContainerScope.HomePage() {
     BackHandler(enabled = !isPlayer) {
         if (l.seasonDownloadSheetOpen) l.seasonDownloadSheetOpen = false
         else if (l.navOverflowOpen) l.navOverflowOpen = false
-        else if (l.sheet != "" || l.error != "") l.cancel()
+        else if (l.sheet != "" || l.error != "") l.dismissOrPopModal()
         else if (l.shelf.frames.size > 1) l.back() else l.modal("切换来源")
     }
 
@@ -4415,7 +4415,7 @@ fun WindowContainerScope.HomePage() {
                     when (action.step) {
                         BrowseEscapeStep.CLOSE_SEASON_DOWNLOAD_SHEET -> l.seasonDownloadSheetOpen = false
                         BrowseEscapeStep.CLOSE_NAV_OVERFLOW -> l.navOverflowOpen = false
-                        BrowseEscapeStep.CLOSE_DIALOG -> l.cancel()
+                        BrowseEscapeStep.CLOSE_DIALOG -> l.dismissOrPopModal()
                         BrowseEscapeStep.NAVIGATE_BACK -> l.back()
                     }
                 }

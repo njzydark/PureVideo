@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.runtime.Composable
@@ -503,6 +504,7 @@ fun ObsidianSheet(
     title: String,
     onDismissRequest: () -> Unit,
     width: Dp = 472.dp,
+    onBack: (() -> Unit)? = null,
     headerContent: (@Composable BoxScope.() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
@@ -518,7 +520,7 @@ fun ObsidianSheet(
                             native.action == android.view.KeyEvent.ACTION_DOWN &&
                             native.repeatCount == 0
                     ) {
-                        onDismissRequest()
+                        if (onBack != null) onBack() else onDismissRequest()
                         true
                     } else {
                         false
@@ -536,13 +538,32 @@ fun ObsidianSheet(
                     .padding(horizontal = 24.dp, vertical = 22.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
-                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
+                Box(
+                    Modifier.fillMaxWidth().heightIn(min = 34.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    if (onBack != null) {
+                        GlassIconButton(
+                            icon = Icons.AutoMirrored.Rounded.ArrowBack,
+                            label = "返回上一级",
+                            modifier = Modifier.align(Alignment.CenterStart),
+                            size = 34.dp,
+                            iconSize = 16.dp,
+                        ) {
+                            onBack()
+                        }
+                    }
                     if (headerContent != null) {
                         headerContent()
                     } else {
                         PVText(
                             title,
-                            modifier = Modifier.padding(end = 44.dp),
+                            modifier =
+                                if (onBack != null) {
+                                    Modifier.align(Alignment.Center).padding(horizontal = 44.dp)
+                                } else {
+                                    Modifier.padding(end = 44.dp)
+                                },
                             style =
                                 PicoTheme.typography.headlineMedium.copy(
                                     fontSize = 19.sp,

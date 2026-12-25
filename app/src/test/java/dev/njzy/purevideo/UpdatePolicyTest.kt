@@ -4,6 +4,9 @@ import dev.njzy.purevideo.core.update.*
 import dev.njzy.purevideo.ui.SpatialSoundKind
 import dev.njzy.purevideo.ui.generateSpatialSoundPcm
 import dev.njzy.purevideo.ui.isUpdateStateOrbVisible
+import dev.njzy.purevideo.ui.openRootModalStack
+import dev.njzy.purevideo.ui.popModalStack
+import dev.njzy.purevideo.ui.pushModalStack
 import dev.njzy.purevideo.ui.resolveTopNavOffsetX
 import dev.njzy.purevideo.ui.resolveUpdateOrbTooltipText
 import dev.njzy.purevideo.ui.resolveUpdateSettingsSubtitle
@@ -735,5 +738,45 @@ class UpdatePolicyTest {
         assertEquals(listOf("1.0.48", "1.0.47"), parsed.recentReleases.map { it.versionName })
         assertFalse(parsed.recentReleases[0].notesMarkdown.contains("安装方式"))
         assertTrue(parsed.recentReleases[1].notesMarkdown.contains("47 亮点"))
+    }
+
+    @Test
+    fun modalNavigationStackHandlesRootPushDedupeMultiLevelPopAndReset() {
+        // Root modal opens at depth 1 (no back button)
+        val root = openRootModalStack("设置")
+        assertEquals(listOf("设置"), root)
+        assertFalse(root.size > 1)
+
+        // Blank root clears stack
+        assertEquals(emptyList<String>(), openRootModalStack("  "))
+
+        // Pushing from empty stack behaves like root open
+        assertEquals(listOf("检查更新"), pushModalStack(emptyList(), "检查更新"))
+
+        // Multi-level push: 设置 -> 添加来源 -> SMB
+        val lvl2 = pushModalStack(root, "添加来源")
+        assertEquals(listOf("设置", "添加来源"), lvl2)
+        assertTrue(lvl2.size > 1)
+
+        val lvl3 = pushModalStack(lvl2, "SMB")
+        assertEquals(listOf("设置", "添加来源", "SMB"), lvl3)
+
+        // Duplicate top push is ignored (idempotent)
+        assertEquals(lvl3, pushModalStack(lvl3, "SMB"))
+        assertEquals(lvl3, pushModalStack(lvl3, " "))
+
+        // Step-by-step pop (Esc / Back button): SMB -> 添加来源 -> 设置 -> closed
+        val backToAdd = popModalStack(lvl3)
+        assertEquals(listOf("设置", "添加来源"), backToAdd)
+        val backToRoot = popModalStack(backToAdd)
+        assertEquals(listOf("设置"), backToRoot)
+        assertFalse(backToRoot.size > 1)
+        val closed = popModalStack(backToRoot)
+        assertEquals(emptyList<String>(), closed)
+
+        // Opening a new root modal resets any previous deep stack
+        val freshRoot = openRootModalStack("检查更新")
+        assertEquals(listOf("检查更新"), freshRoot)
+        assertFalse(freshRoot.size > 1)
     }
 }

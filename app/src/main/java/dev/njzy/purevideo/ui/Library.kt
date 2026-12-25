@@ -88,6 +88,23 @@ fun buildStableEntryRowKey(
     rowSlotKeys: List<String>,
 ): String = "row:$sectionIndex:$sectionName:${rowSlotKeys.joinToString("|")}"
 
+/** Pure JVM modal navigation stack transitions for deterministic unit testing. */
+fun openRootModalStack(target: String): List<String> {
+    val clean = target.trim()
+    return if (clean.isEmpty()) emptyList() else listOf(clean)
+}
+
+fun pushModalStack(current: List<String>, target: String): List<String> {
+    val clean = target.trim()
+    if (clean.isEmpty()) return current
+    if (current.isEmpty()) return listOf(clean)
+    if (current.last() == clean) return current
+    return current + clean
+}
+
+fun popModalStack(current: List<String>): List<String> =
+    if (current.size > 1) current.dropLast(1) else emptyList()
+
 /**
  * Pure JVM policy deciding whether a failed page load should render cleanly inline inside the
  * page's own empty state instead of stacking a redundant blocking modal dialog over an empty screen.
@@ -168,7 +185,12 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
     val frame
         get() = shelf.frames.last()
 
-    var sheet by mutableStateOf("")
+    var modalStack by mutableStateOf<List<String>>(emptyList())
+        private set
+    val sheet: String
+        get() = modalStack.lastOrNull().orEmpty()
+    val canPopModal: Boolean
+        get() = modalStack.size > 1
     var settingsTab by mutableIntStateOf(0)
     var error by mutableStateOf("")
     var resize by mutableIntStateOf(0)
@@ -447,7 +469,7 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         navOverflowOpen = false
         seasonDownloadSheetOpen = false
         error = ""
-        sheet = ""
+        modalStack = emptyList()
         retry = null
         pending = null
         pendingPlaySpeed = null
@@ -509,7 +531,35 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
 
     fun modal(name: String) {
         cancel()
-        sheet = name
+        modalStack = openRootModalStack(name)
+    }
+
+    fun pushModal(target: String) {
+        val next = pushModalStack(modalStack, target)
+        if (next == modalStack) return
+        job?.cancel()
+        generation.next()
+        busy = false
+        error = ""
+        retry = null
+        modalStack = next
+    }
+
+    fun popModal() {
+        if (!canPopModal) {
+            cancel()
+            return
+        }
+        job?.cancel()
+        generation.next()
+        busy = false
+        error = ""
+        retry = null
+        modalStack = popModalStack(modalStack)
+    }
+
+    fun dismissOrPopModal() {
+        if (canPopModal) popModal() else cancel()
     }
 
     private fun formatTaskError(e: Exception): String =
@@ -1122,7 +1172,7 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         pendingPlaySpeed = carrySpeed
         if (t.titles.size > 1) {
             pending = t
-            sheet = "原盘标题"
+            modalStack = openRootModalStack("原盘标题")
         } else {
             // Release prewarmed 3D MVC handle immediately if the sole title is not 3D stereo
             val keepToken =
