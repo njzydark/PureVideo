@@ -1135,12 +1135,20 @@ private fun DetailThemeAudioPlayer(
                         .setUsage(C.USAGE_MEDIA)
                         .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
                         .build()
-                val originUrl = runCatching { safe(themeAudioUrl) }.getOrNull()
-                val reqHeaders =
+                val sanitizedTheme = runCatching { sanitizeMediaUrl(themeAudioUrl) }.getOrNull()
+                val originUrl = sanitizedTheme?.url
+                val playThemeUrl = sanitizedTheme?.url?.toString() ?: themeAudioUrl
+                val baseReqHeaders =
                     if (source.isMediaServer || source.kind == Kind.DAV) {
                         source.headersForUrl(originUrl)
                     } else {
                         emptyMap()
+                    }
+                val reqHeaders =
+                    if (sanitizedTheme?.basicAuthHeader != null) {
+                        baseReqHeaders + ("Authorization" to sanitizedTheme.basicAuthHeader)
+                    } else {
+                        baseReqHeaders
                     }
                 val scopedClient =
                     buildScopedSourceHttpClient(
@@ -1154,7 +1162,7 @@ private fun DetailThemeAudioPlayer(
                         .setDefaultRequestProperties(reqHeaders)
                 val mediaSource =
                     ProgressiveMediaSource.Factory(httpFactory, DefaultExtractorsFactory())
-                        .createMediaSource(MediaItem.fromUri(themeAudioUrl))
+                        .createMediaSource(MediaItem.fromUri(playThemeUrl))
                 val renderers =
                     DefaultRenderersFactory(ctx)
                         .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)

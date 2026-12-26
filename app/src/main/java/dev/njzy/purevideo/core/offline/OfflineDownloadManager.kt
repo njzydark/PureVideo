@@ -13,6 +13,7 @@ import dev.njzy.purevideo.core.source.Emby
 import dev.njzy.purevideo.core.source.artClient
 import dev.njzy.purevideo.core.source.auth
 import dev.njzy.purevideo.core.source.client
+import dev.njzy.purevideo.core.source.enableMediaStreamRedirects
 import dev.njzy.purevideo.core.source.headersForUrl
 import dev.njzy.purevideo.core.source.openSmbShare
 import dev.njzy.purevideo.core.source.safe
@@ -88,6 +89,7 @@ class OfflineDownloadManager private constructor(private val appCtx: Context) {
     private val downloadHttp: OkHttpClient =
         client
             .newBuilder()
+            .enableMediaStreamRedirects()
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)

@@ -10055,4 +10055,181 @@ class CoreTest {
             eval(ColorMappingMode.FILMIC, isInputHdrOrDv = false, inputHintIsHdr = false, isDv = false, isDvProfile5 = false),
         )
     }
+
+    @Test
+    fun mediaRedirectAllowsHttpsToHttpReadOnlyAndStripsCredentialsWhileApiStaysStrict() {
+        fun executeChain(
+            allowDowngrade: Boolean,
+            initialMethod: String,
+            location: String,
+        ): okhttp3.Request {
+            val seen = mutableListOf<okhttp3.Request>()
+            val interceptor = dev.njzy.purevideo.core.source.createRedirectInterceptor(allowDowngrade)
+            val initialReq =
+                okhttp3.Request.Builder()
+                    .url("https://emby.example.com:8920/emby/Videos/1/stream")
+                    .method(
+                        initialMethod,
+                        if (initialMethod == "POST") okhttp3.RequestBody.create(null, ByteArray(0)) else null,
+                    )
+                    .header("User-Agent", "Infuse-Direct/8.1")
+                    .header("Cookie", "sid=secret")
+                    .header("Authorization", "Bearer tok")
+                    .header("X-Emby-Token", "emby_tok")
+                    .header("X-Emby-Authorization", "MediaBrowser Token=\"emby_tok\"")
+                    .build()
+            val chain =
+                object : okhttp3.Interceptor.Chain {
+                    private var hop = 0
+                    override fun request(): okhttp3.Request = initialReq
+                    override fun proceed(request: okhttp3.Request): okhttp3.Response {
+                        seen += request
+                        val code = if (hop++ == 0) 302 else 200
+                        val b =
+                            okhttp3.Response.Builder()
+                                .request(request)
+                                .protocol(okhttp3.Protocol.HTTP_1_1)
+                                .code(code)
+                                .message(if (code == 302) "Found" else "OK")
+                                .body(okhttp3.ResponseBody.create(null, ByteArray(0)))
+                        if (code == 302) b.header("Location", location)
+                        return b.build()
+                    }
+                    override fun connection(): okhttp3.Connection? = null
+                    override fun call(): okhttp3.Call = error("unused")
+                    override fun connectTimeoutMillis(): Int = 1000
+                    override fun withConnectTimeout(timeout: Int, unit: java.util.concurrent.TimeUnit) = this
+                    override fun readTimeoutMillis(): Int = 1000
+                    override fun withReadTimeout(timeout: Int, unit: java.util.concurrent.TimeUnit) = this
+                    override fun writeTimeoutMillis(): Int = 1000
+                    override fun withWriteTimeout(timeout: Int, unit: java.util.concurrent.TimeUnit) = this
+                }
+            interceptor.intercept(chain).close()
+            return seen.last()
+        }
+
+        // 1. Strict API redirect interceptor STILL rejects HTTPS -> HTTP downgrade
+        try {
+            executeChain(false, "GET", "http://cdn.example.net:8080/movie.mkv")
+            fail("Strict API redirect interceptor must reject HTTPS->HTTP downgrade")
+        } catch (_: java.io.IOException) {
+            // expected
+        }
+
+        // 2. Media redirect interceptor permits GET & HEAD HTTPS -> HTTP, preserves query tokens, and strips ALL auth headers
+        val signedHttpUrl = "http://cdn.example.net:8080/movie.mkv?token=cdn_sig&sign=abc123"
+        for (method in listOf("GET", "HEAD")) {
+            val hopped = executeChain(true, method, signedHttpUrl)
+            assertEquals(signedHttpUrl, hopped.url.toString())
+            assertEquals("Infuse-Direct/8.1", hopped.header("User-Agent"))
+            assertNull(hopped.header("Cookie"))
+            assertNull(hopped.header("Authorization"))
+            assertNull(hopped.header("X-Emby-Token"))
+            assertNull(hopped.header("X-Emby-Authorization"))
+        }
+
+        // 3. Same-host HTTPS -> HTTP downgrade STILL strips ALL auth headers (protocol differs)
+        val sameHostDowngrade = executeChain(true, "GET", "http://emby.example.com:8920/stream.mkv")
+        assertEquals("http://emby.example.com:8920/stream.mkv", sameHostDowngrade.url.toString())
+        assertEquals("Infuse-Direct/8.1", sameHostDowngrade.header("User-Agent"))
+        assertNull(sameHostDowngrade.header("X-Emby-Token"))
+        assertNull(sameHostDowngrade.header("X-Emby-Authorization"))
+
+        // 4. Non-read-only POST downgrade remains strictly blocked; media GET with user:pass@ strips userinfo into hop-scoped Basic Auth (and clears on next hop)
+        try {
+            executeChain(true, "POST", "http://cdn.example.net:8080/movie.mkv")
+            fail("POST HTTPS->HTTP downgrade must be rejected")
+        } catch (_: java.io.IOException) {
+            // expected
+        }
+        try {
+            executeChain(false, "GET", "https://user:pass@cdn.example.net:8080/movie.mkv")
+            fail("Strict API redirect interceptor must still reject embedded user:pass@")
+        } catch (_: java.io.IOException) {
+            // expected
+        }
+        val userInfoHop =
+            executeChain(true, "GET", "http://alice:p%40ss@alist.example.net:5244/d/movie.mkv?sign=xyz")
+        assertEquals("http://alist.example.net:5244/d/movie.mkv?sign=xyz", userInfoHop.url.toString())
+        assertEquals("Infuse-Direct/8.1", userInfoHop.header("User-Agent"))
+        assertEquals(
+            okhttp3.Credentials.basic("alice", "p@ss", Charsets.UTF_8),
+            userInfoHop.header("Authorization"),
+        )
+        assertNull(userInfoHop.header("Cookie"))
+        assertNull(userInfoHop.header("X-Emby-Token"))
+        assertNull(userInfoHop.header("X-Emby-Authorization"))
+
+        // Multi-hop: Emby -> user:pass@alist -> final CDN must strip alist Basic Auth on hop 2
+        val multiSeen = mutableListOf<okhttp3.Request>()
+        val multiInterceptor = dev.njzy.purevideo.core.source.createRedirectInterceptor(true)
+        val multiInit =
+            okhttp3.Request.Builder()
+                .url("https://emby.example.com:8920/emby/Videos/1/stream")
+                .header("User-Agent", "Infuse-Direct/8.1")
+                .header("X-Emby-Token", "emby_tok")
+                .build()
+        val multiChain =
+            object : okhttp3.Interceptor.Chain {
+                private var hop = 0
+                override fun request(): okhttp3.Request = multiInit
+                override fun proceed(request: okhttp3.Request): okhttp3.Response {
+                    multiSeen += request
+                    val h = hop++
+                    val code = if (h < 2) 302 else 200
+                    val b =
+                        okhttp3.Response.Builder()
+                            .request(request)
+                            .protocol(okhttp3.Protocol.HTTP_1_1)
+                            .code(code)
+                            .message(if (code == 302) "Found" else "OK")
+                            .body(okhttp3.ResponseBody.create(null, ByteArray(0)))
+                    if (h == 0) b.header("Location", "http://alice:secret@alist.example.net:5244/d/m.mkv")
+                    if (h == 1) b.header("Location", "http://cdn2.example.net/blob.mkv?token=t1")
+                    return b.build()
+                }
+                override fun connection(): okhttp3.Connection? = null
+                override fun call(): okhttp3.Call = error("unused")
+                override fun connectTimeoutMillis(): Int = 1000
+                override fun withConnectTimeout(timeout: Int, unit: java.util.concurrent.TimeUnit) = this
+                override fun readTimeoutMillis(): Int = 1000
+                override fun withReadTimeout(timeout: Int, unit: java.util.concurrent.TimeUnit) = this
+                override fun writeTimeoutMillis(): Int = 1000
+                override fun withWriteTimeout(timeout: Int, unit: java.util.concurrent.TimeUnit) = this
+            }
+        multiInterceptor.intercept(multiChain).close()
+        assertEquals(3, multiSeen.size)
+        assertEquals(
+            okhttp3.Credentials.basic("alice", "secret", Charsets.UTF_8),
+            multiSeen[1].header("Authorization"),
+        )
+        assertNull(multiSeen[1].header("X-Emby-Token"))
+        assertEquals("http://cdn2.example.net/blob.mkv?token=t1", multiSeen[2].url.toString())
+        assertNull(multiSeen[2].header("Authorization"))
+        assertNull(multiSeen[2].header("X-Emby-Token"))
+
+        // Direct sanitizeMediaUrl helper strips userinfo and preserves query tokens
+        val sanitized =
+            dev.njzy.purevideo.core.source.sanitizeMediaUrl("http://u1:pw%231@192.168.1.9:5244/d/a.mkv?sign=ok")
+        assertEquals("http://192.168.1.9:5244/d/a.mkv?sign=ok", sanitized.url.toString())
+        assertEquals(okhttp3.Credentials.basic("u1", "pw#1", Charsets.UTF_8), sanitized.basicAuthHeader)
+
+        // 5. HTTPS Emby -> HTTP STRM direct URL strips auth headers via SourceInstance.headersForUrl
+        val httpsEmby =
+            SourceInstance(
+                kind = Kind.EMBY,
+                name = "PublicEmby",
+                root = "https://emby.example.com:8920",
+                user = "alice",
+                secret = "secret_tok",
+                accountScope = "uid1",
+                id = "dev-1",
+                identityMode = ClientIdentityMode.COMPAT.id,
+                compatPresetId = "infuse",
+            )
+        val httpDirectHeaders = httpsEmby.headersForUrl(safe("http://115cdn.example.net:8080/video.mkv"), "1.0.48")
+        assertEquals(mapOf("User-Agent" to "Infuse-Direct/8.1"), httpDirectHeaders)
+        val sameHostHttpHeaders = httpsEmby.headersForUrl(safe("http://emby.example.com:8920/video.mkv"), "1.0.48")
+        assertEquals(mapOf("User-Agent" to "Infuse-Direct/8.1"), sameHostHttpHeaders)
+    }
 }

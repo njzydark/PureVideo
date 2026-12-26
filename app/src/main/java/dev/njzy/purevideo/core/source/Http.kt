@@ -14,6 +14,29 @@ open class Failure(val label: String) : IOException()
 
 fun safe(s: String) = s.toHttpUrl().also { require(it.username.isEmpty() && it.password.isEmpty()) }
 
+data class SanitizedMediaUrl(
+    val url: HttpUrl,
+    val basicAuthHeader: String? = null,
+)
+
+private object ScopedRedirectBasicAuthTag
+
+/**
+ * Parses a media playback or redirect URL, stripping any embedded `user:pass@` userinfo from the
+ * URL and converting it into an `Authorization: Basic ...` header scoped strictly to that target
+ * origin (never left in URLs/logs or forwarded across subsequent redirects).
+ */
+fun sanitizeMediaUrl(raw: String): SanitizedMediaUrl = sanitizeMediaHttpUrl(raw.toHttpUrl())
+
+fun sanitizeMediaHttpUrl(parsed: HttpUrl): SanitizedMediaUrl {
+    if (parsed.username.isEmpty() && parsed.password.isEmpty()) {
+        return SanitizedMediaUrl(parsed, null)
+    }
+    val clean = parsed.newBuilder().username("").password("").build()
+    val auth = Credentials.basic(parsed.username, parsed.password, Charsets.UTF_8)
+    return SanitizedMediaUrl(clean, auth)
+}
+
 fun HttpUrl.same(b: HttpUrl) = scheme == b.scheme && host == b.host && port == b.port
 
 @Volatile var pureVideoAppVersion: String = DEFAULT_PUREVIDEO_VERSION
@@ -24,30 +47,61 @@ val SENSITIVE_AUTH_HEADER_NAMES: List<String> =
 fun isSensitiveAuthHeader(name: String): Boolean =
     SENSITIVE_AUTH_HEADER_NAMES.any { it.equals(name, ignoreCase = true) }
 
-private val secureRedirectInterceptor = Interceptor { chain ->
-    var request = chain.request()
-    var hops = 0
-    while (true) {
-        val res = chain.proceed(request)
-        if (!res.isRedirect) return@Interceptor res
-        res.close()
-        val u = request.url
-        val next = u.resolve(res.header("Location").orEmpty()) ?: throw IOException()
-        if (
-            ++hops > 5 ||
-                u.isHttps && !next.isHttps ||
-                next.username.isNotEmpty() ||
-                next.password.isNotEmpty()
-        )
-            throw IOException()
-        val b = request.newBuilder().url(next)
-        if (!u.same(next)) {
-            if (request.method != "GET") throw IOException()
-            SENSITIVE_AUTH_HEADER_NAMES.forEach { b.removeHeader(it) }
+internal fun createRedirectInterceptor(allowHttpsToHttpMediaDowngrade: Boolean): Interceptor =
+    Interceptor { chain ->
+        var request = chain.request()
+        var hops = 0
+        while (true) {
+            val res = chain.proceed(request)
+            if (!res.isRedirect) return@Interceptor res
+            res.close()
+            val u = request.url
+            val next = u.resolve(res.header("Location").orEmpty()) ?: throw IOException()
+            val isDowngrade = u.isHttps && !next.isHttps
+            val isReadOnlyMethod = request.method == "GET" || request.method == "HEAD"
+            val hasUserInfo = next.username.isNotEmpty() || next.password.isNotEmpty()
+            if (
+                ++hops > 5 ||
+                    (hasUserInfo && (!allowHttpsToHttpMediaDowngrade || !isReadOnlyMethod)) ||
+                    (isDowngrade && (!allowHttpsToHttpMediaDowngrade || !isReadOnlyMethod))
+            ) {
+                throw IOException()
+            }
+            val sanitized =
+                if (allowHttpsToHttpMediaDowngrade && hasUserInfo) sanitizeMediaHttpUrl(next)
+                else SanitizedMediaUrl(next, null)
+            val targetUrl = sanitized.url
+            val b =
+                request
+                    .newBuilder()
+                    .url(targetUrl)
+                    .tag(ScopedRedirectBasicAuthTag::class.java, null)
+            if (!u.same(targetUrl)) {
+                if (!isReadOnlyMethod) throw IOException()
+                SENSITIVE_AUTH_HEADER_NAMES.forEach { b.removeHeader(it) }
+            }
+            if (sanitized.basicAuthHeader != null) {
+                b.header("Authorization", sanitized.basicAuthHeader)
+                b.tag(ScopedRedirectBasicAuthTag::class.java, ScopedRedirectBasicAuthTag)
+            }
+            request = b.build()
         }
-        request = b.build()
+        error("redirect")
     }
-    error("redirect")
+
+private val secureRedirectInterceptor = createRedirectInterceptor(allowHttpsToHttpMediaDowngrade = false)
+
+private val mediaRedirectInterceptor = createRedirectInterceptor(allowHttpsToHttpMediaDowngrade = true)
+
+/**
+ * Replaces the strict API redirect interceptor on [OkHttpClient.Builder] with the media-stream
+ * redirect interceptor (permits read-only `GET`/`HEAD` HTTPS->HTTP 302 CDN hops while strictly
+ * stripping all sensitive auth headers across protocol/origin changes).
+ */
+fun OkHttpClient.Builder.enableMediaStreamRedirects(): OkHttpClient.Builder {
+    interceptors().removeAll { it === secureRedirectInterceptor || it === mediaRedirectInterceptor }
+    addInterceptor(mediaRedirectInterceptor)
+    return this
 }
 
 /**
@@ -73,12 +127,19 @@ fun buildScopedSourceHttpClient(
         }
     return base
         .newBuilder()
+        .enableMediaStreamRedirects()
         .addNetworkInterceptor { chain ->
             val req = chain.request()
             val allowed = !hasInitialAuthHeaders || allAllowed.any { req.url.same(it) }
+            val hasScopedRedirectBasicAuth =
+                req.tag(ScopedRedirectBasicAuthTag::class.java) != null
             val b = req.newBuilder()
             if (!allowed) {
-                SENSITIVE_AUTH_HEADER_NAMES.forEach { b.removeHeader(it) }
+                SENSITIVE_AUTH_HEADER_NAMES.forEach { name ->
+                    if (!(hasScopedRedirectBasicAuth && name.equals("Authorization", ignoreCase = true))) {
+                        b.removeHeader(name)
+                    }
+                }
             }
             if (source != null && (source.isMediaServer || source.kind == Kind.DAV)) {
                 val isSameRoot = rootHttp != null && req.url.same(rootHttp)

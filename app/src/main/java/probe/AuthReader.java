@@ -450,7 +450,7 @@ public final class AuthReader {
                             throw new IOException("cached redirect moved");
                         }
                         HttpUrl dest = next.resolve(r.header("Location", ""));
-                        if (!safe(dest) || (next.isHttps() && !dest.isHttps())) {
+                        if (!safe(dest)) {
                             throw new IOException("unsafe redirect");
                         }
                         auth &= sameOrigin(next, dest);

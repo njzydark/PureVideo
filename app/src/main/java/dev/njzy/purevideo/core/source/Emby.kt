@@ -1303,9 +1303,8 @@ fun parseEmbyThemeAudioUrl(base: String, themeMedia: JSONObject): String {
     val originalPath = ms?.optString("Path").orEmpty().trim()
     val directUrl = ms?.optString("DirectStreamUrl").orEmpty().trim()
     if (originalPath.startsWith("https://", true) || originalPath.startsWith("http://", true)) {
-        val baseUrl = runCatching { safe(cleanBase) }.getOrNull()
-        val remoteUrl = runCatching { safe(originalPath) }.getOrNull()
-        if (remoteUrl != null && (baseUrl == null || !baseUrl.isHttps || remoteUrl.isHttps)) {
+        val remoteUrl = runCatching { sanitizeMediaUrl(originalPath) }.getOrNull()
+        if (remoteUrl != null) {
             return originalPath
         }
     }
@@ -1919,13 +1918,22 @@ class Emby(val s: SourceInstance) {
                 else -> null
             }
         if (href != null) {
-            val remote = safe(href)
-            if (safe(b).isHttps && !remote.isHttps) throw Failure("拒绝不安全的降级跳转")
-            val headers = s.headersForUrl(remote)
+            val sanitized = sanitizeMediaUrl(href)
+            // Allow HTTPS Emby -> HTTP CDN/STRM direct media URLs (and strip any embedded
+            // `user:pass@` userinfo into a scoped Basic Auth header); `headersForUrl()` checks
+            // scheme+host+port via `HttpUrl.same()`, so Emby auth headers are stripped whenever
+            // protocol or origin differs (only `User-Agent` is retained).
+            val baseHeaders = s.headersForUrl(sanitized.url)
+            val headers =
+                if (sanitized.basicAuthHeader != null) {
+                    baseHeaders + ("Authorization" to sanitized.basicAuthHeader)
+                } else {
+                    baseHeaders
+                }
             return PlaybackTarget(
                 source = s,
                 item = updatedEntry,
-                url = href,
+                url = sanitized.url.toString(),
                 headers = headers,
                 externalSubs = externalSubs,
                 episodeQueue = episodeQueue,

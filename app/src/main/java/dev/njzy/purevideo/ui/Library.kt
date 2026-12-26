@@ -1100,11 +1100,18 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         task({
             share(input)
                 ?: run {
-                    val u = safe(input)
+                    val sanitized = sanitizeMediaUrl(input)
                     val src = SourceInstance(Kind.LINK, "临时链接", id = "temporary")
+                    val linkHeaders =
+                        sanitized.basicAuthHeader?.let { mapOf("Authorization" to it) }.orEmpty()
                     resolveDisc(
                         ctx,
-                        PlaybackTarget(src, Entry(digest(input), "临时视频"), u.toString()),
+                        PlaybackTarget(
+                            src,
+                            Entry(digest(sanitized.url.toString()), "临时视频"),
+                            sanitized.url.toString(),
+                            headers = linkHeaders,
+                        ),
                     )
                 }
         }) { result ->
