@@ -28,8 +28,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import com.pico.spatial.core.container.SpatialViewContent
 import com.pico.spatial.core.ecs.CollisionComponent
 import com.pico.spatial.core.ecs.Entity
 import com.pico.spatial.core.ecs.InteractableComponent
@@ -66,6 +71,7 @@ import com.pico.spatial.ui.foundation.window.AugmentContentAlignment
 import com.pico.spatial.ui.platform.LengthUnit
 import com.pico.spatial.ui.platform.LocalPhysicalLengthConverter
 import dev.njzy.purevideo.core.model.Prefs
+import dev.njzy.purevideo.core.model.SQUARE_CORNER_LEVEL
 import dev.njzy.purevideo.core.model.sanitizeStereoDisparity
 import dev.njzy.purevideo.player.ColorMappingMode
 import dev.njzy.purevideo.player.Eyes
@@ -105,11 +111,11 @@ fun shouldUseTransparentVideoMaterial(
 /**
  * Computes the physical 3D corner radius (meters) for `MeshResource.createVideoPanel`.
  *
- * Never drops corner radius to 0f when edge feathering is active: because the feathered SDF outer
+ * Rounded presets keep their radius when edge feathering is active: the feathered SDF outer
  * zero-alpha contour has normalized corner radius `r = max(cornerNorm, featherNorm * 1.15)` (in
  * height units), clamping the mesh corner radius to `<= 0.92 * r * heightMeter` guarantees ZERO
  * clipping of any semi-transparent pixel while keeping the 3D panel geometry genuinely rounded at
- * all four corners (preventing ugly 90° corners from ever showing).
+ * all four corners. Only the explicit square preset opts out of rounding.
  */
 fun computeVideoPanelCornerRadiusMeter(
     widthMeter: Float,
@@ -123,9 +129,17 @@ fun computeVideoPanelCornerRadiusMeter(
     val baseCap = minOf(safeW, safeH) * 0.12f
     val clamped = rawCornerMeter.coerceIn(0f, baseCap)
     if (featherNorm <= 0.0005f) return clamped
-    val sdfCornerNorm = maxOf(cornerNorm, featherNorm * 1.15f).coerceIn(0f, 0.34f)
+    val sdfCornerNorm = featheredCornerNorm(cornerNorm, featherNorm)
     val featherSafeCap = (sdfCornerNorm * safeH * 0.92f).coerceAtMost(baseCap)
     return clamped.coerceAtMost(featherSafeCap)
+}
+
+// PICO 默认的 1920×1080 表面会限制 EGL 输出。只扩大 2D 光效所需的表面，
+// 保留原片宽高比，超大视频按 4K 上限缩放，避免为 8K 分配三张全尺寸浮点纹理。
+internal fun lightingSurfaceSize(width: Int, height: Int): IntSize? {
+    if (width < 16 || height < 16 || (width <= 1920 && height <= 1080)) return null
+    val scale = maxOf(1f, maxOf(width, height) / 4096f, minOf(width, height) / 2160f)
+    return IntSize((width / scale).toInt().coerceAtLeast(16), (height / scale).toInt().coerceAtLeast(16))
 }
 
 @Composable
@@ -134,6 +148,7 @@ fun Screen(
     ratio: Float,
     videoW: Int,
     videoH: Int,
+    lightingSize: IntSize? = null,
     videoFps: Float = 0f,
     isMvc3d: Boolean,
     hdrColor: HdrColorInfo = HdrColorInfo.Unknown,
@@ -150,6 +165,7 @@ fun Screen(
     onEyesSurfaceFormat: ((EyesSurfaceFormat?) -> Unit)? = null,
     onAiStereoStats: ((AiStereoLiveStats?) -> Unit)? = null,
     onAiStereoFailure: ((String) -> Unit)? = null,
+    cinemaSession: Session? = null,
     onScreenTap: () -> Unit = {},
     ready: (Output?) -> Unit,
     failed: () -> Unit,
@@ -173,6 +189,15 @@ fun Screen(
     val rawBaseAspect = effectiveVideoAspect(ratio, aspectPreset = 0, stereoMode = p.mode)
     val glowActive = !p.native && p.glowEnabled && p.glow > 0.01f
     val envTintActive = !p.native && !p.pureBlack && p.envDim > 0.01f && p.envTint
+    val aiStereoActive = !isMvc3d && !p.native && p.mode == "2D" && p.aiStereoEnabled
+    val showWindowGlow = glowActive && cinemaSession == null
+    val roomLight = cinemaSession?.dynamicCinemaLight == true
+    val sampleAmbient = showWindowGlow || envTintActive || roomLight
+    // 直通时只读取光影小图，不让开关改变主画面的色彩映射或输出 Surface。
+    val nativeLight = !p.native && (p.mode == "2D" || cinemaSession != null) && !aiStereoActive && !isMvc3d &&
+        colorMode == ColorMappingMode.PASSTHROUGH
+    val glowNeedsEyes = showWindowGlow && !nativeLight
+    val roomNeedsEyes = roomLight && !nativeLight && !aiStereoActive && !isMvc3d
     val featherActive = !p.native && p.feather > 0
     val wants2dAutoCropScan =
         !isMvc3d &&
@@ -193,7 +218,7 @@ fun Screen(
             videoH >= 32
     val needsEyesManualCrop = needsManualCrop && !canUseZeroCopyTrimMargin
 
-    val usePureBlackZeroCopyVignette =
+    val canUseZeroCopyVignette =
         shouldUsePureBlackZeroCopyVignette(
             pureBlack = p.pureBlack,
             mode = colorMode,
@@ -201,20 +226,21 @@ fun Screen(
             featherLevel = p.feather,
             isMvc3d = isMvc3d,
             isNativeSurface = p.native,
-            glowActive = glowActive,
+            glowActive = glowNeedsEyes,
             needsEyesSwap = needsEyesSwap,
             wants2dAutoCropScan = wants2dAutoCropScan,
             needsEyesManualCrop = needsEyesManualCrop,
         )
 
+    val usePureBlackZeroCopyVignette = canUseZeroCopyVignette && !roomNeedsEyes
     val hasActiveSpatialEffectsForEyes =
         needsEyesSwap ||
-            (featherActive && !usePureBlackZeroCopyVignette) ||
-            glowActive ||
+            (featherActive && !canUseZeroCopyVignette) ||
+            glowNeedsEyes ||
             envTintActive ||
             needsEyesManualCrop ||
             wants2dAutoCropScan
-    val bypassEyesForHdrPassthrough =
+    val canBypassEyesForHdr =
         shouldBypassEyesForHdrPassthrough(
             mode = colorMode,
             hdrInfo = hdrColor,
@@ -254,7 +280,7 @@ fun Screen(
             Box(
                 modifier =
                     Modifier.size(width, height)
-                        .clip(RoundedCornerShape(20.dp))
+                        .clip(RoundedCornerShape(if (p.corner == SQUARE_CORNER_LEVEL) 0.dp else 20.dp))
                         .semantics {
                             contentDescription = "银幕 · 显示或隐藏控制条"
                             onClick(label = "显示或隐藏控制条") {
@@ -301,7 +327,8 @@ fun Screen(
             val glowAugHeight = height + haloDp * 2
 
             val cornerDp =
-                when (p.corner.coerceIn(0, 2)) {
+                when (p.corner.coerceIn(0, SQUARE_CORNER_LEVEL)) {
+                    SQUARE_CORNER_LEVEL -> 0.dp
                     2 -> 32.dp
                     1 -> 14.dp
                     else -> 22.dp
@@ -335,12 +362,12 @@ fun Screen(
             val glowRenderGate = remember { PhotonGlowRenderGate() }
             var glowImageBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
 
-            LaunchedEffect(glowActive, envTintActive) {
-                if (!glowActive) {
+            LaunchedEffect(showWindowGlow, envTintActive) {
+                if (!showWindowGlow) {
                     glowImageBitmap = null
                     glowRenderGate.markCleared()
                 }
-                if (!glowActive && !envTintActive) return@LaunchedEffect
+                if (!showWindowGlow && !envTintActive) return@LaunchedEffect
 
                 var lastMs = SystemClock.elapsedRealtime()
                 var lastEnvAvg: Rgb? = null
@@ -434,7 +461,7 @@ fun Screen(
             // Unclipped Photon optical halo mounted in a dedicated behind-screen Augment (z = -36dp)
             // so WindowContainer never clips the luminous aura radiating into physical space and the
             // Augment sorts cleanly behind videoEntity (-0.008m bias) for seamless transparent feather blend.
-            if (glowActive) {
+            if (showWindowGlow) {
                 val activeGlowBmp = glowImageBitmap
                 Augment(
                     anchor = NormalizedPoint3D(0.5f, 0.5f, 0f),
@@ -460,7 +487,6 @@ fun Screen(
                 }
             }
 
-            val aiStereoActive = !isMvc3d && !p.native && p.mode == "2D" && p.aiStereoEnabled
             val surfaceModeKey =
                 when {
                     aiStereoActive -> "SBS"
@@ -476,11 +502,20 @@ fun Screen(
                 }
             // Insert GPU processor ONLY when active spatial effects, eye swap, crop, or GPU HDR
             // tone-mapping/calibration are enabled; bypass 100% zero-copy when HDR passthrough has no Eyes-dependent effects!
-            val needsMedia3Processor =
+            val bypassEyesForHdrPassthrough = canBypassEyesForHdr && !roomNeedsEyes
+            val needsEyesWithoutRoom =
                 !isMvc3d &&
                     !aiStereoActive &&
-                    !bypassEyesForHdrPassthrough &&
+                    !canBypassEyesForHdr &&
                     (hasActiveSpatialEffectsForEyes || toneMapDecision.needsEyesForColor)
+            val needsMedia3Processor = needsEyesWithoutRoom || roomNeedsEyes
+            val readNativeLight = nativeLight && !needsMedia3Processor && (roomLight || showWindowGlow)
+            // 片源尺寸可能晚于首次建屏到达。仅在实际输出尺寸变化时重建，保留原生直通和立体路径。
+            var sizeFailed by remember(lightingSize) { mutableStateOf(false) }
+            // 巨幕去黑边已使用 GPU，固定输出尺寸，避免开关光影时在 1080p 和 4K 间重建银幕。
+            val lightOutput = lightingSize.takeIf {
+                !sizeFailed && needsMedia3Processor && p.mode == "2D" && (cinemaSession != null || showWindowGlow)
+            }
             val transparentVideo =
                 shouldUseTransparentVideoMaterial(
                     isMvc3d = isMvc3d || aiStereoActive,
@@ -535,6 +570,7 @@ fun Screen(
                 surfaceModeKey,
                 aiStereoActive,
                 needsMedia3Processor,
+                lightOutput,
                 needsEyesSwap,
                 transparentVideo,
                 isMvc3d,
@@ -551,7 +587,29 @@ fun Screen(
                 val eyesRef = remember { arrayOfNulls<Eyes>(1) }
                 val aiStereoRef = remember { arrayOfNulls<AiStereoProcessor>(1) }
                 var activeSurface by remember { mutableStateOf<Surface?>(null) }
-                var entityInScene by remember { mutableStateOf(false) }
+                var videoWindow by remember { mutableStateOf<SpatialViewContent?>(null) }
+                val entityInScene = videoWindow != null
+
+                val lightSource = activeSurface.takeIf { readNativeLight }
+                val owner = LocalLifecycleOwner.current
+                LaunchedEffect(lightSource, owner, cinemaSession, cropLeftFrac, cropTopFrac, cropRightFrac, cropBottomFrac) {
+                    val source = lightSource ?: return@LaunchedEffect
+                    owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                        var last: AmbientField? = null
+                        try {
+                            sampleNativeLight(source, stereoLayoutInt, cropLeftFrac, cropTopFrac, cropRightFrac, cropBottomFrac) {
+                                last = it
+                                rawAmbientFieldRef.set(it)
+                            }
+                            if (source.isValid && cinemaSession != null) {
+                                cinemaSession.cinemaLightUnavailable = true
+                                cinemaSession.flashShortcutHud("无法开启画面取色，已恢复静态光影")
+                            }
+                        } finally {
+                            last?.let { rawAmbientFieldRef.compareAndSet(it, AmbientField.Black) }
+                        }
+                    }
+                }
 
                 // Emit Output ONLY after BOTH Surface is ready AND videoEntity is live inside SpatialView's scene,
                 // guaranteeing SpatialAudioTrackExtension.attachToEntityWithBuilder always binds a live 3D Entity.
@@ -585,7 +643,7 @@ fun Screen(
                     eyesRef[0]?.updateEffects(
                         feather = featherNorm,
                         corner = cornerNorm,
-                        sampleAmbientColor = glowActive || envTintActive,
+                        sampleAmbientColor = sampleAmbient,
                         aspect = aspect,
                         transfer = shaderTransfer,
                         bt2020 = shaderBt2020,
@@ -601,7 +659,7 @@ fun Screen(
                         strength = p.aiStereoStrength,
                         feather = featherNorm,
                         corner = cornerNorm,
-                        sampleAmbientColor = glowActive || envTintActive,
+                        sampleAmbientColor = sampleAmbient,
                         aspect = aspect,
                         transfer = aiToneTransfer,
                         bt2020 = aiToneBt2020,
@@ -670,6 +728,7 @@ fun Screen(
                             // from Frame 0 so each eye receives full horizontal clarity without surface recreation.
                             val srt =
                                 if (isMvc3d || aiStereoActive) SurfaceRenderTexture(3840, 1080, 3)
+                                else if (lightOutput != null) SurfaceRenderTexture(lightOutput.width, lightOutput.height, 3)
                                 else SurfaceRenderTexture()
                             texture = srt
                             srt.toGlobal()
@@ -802,7 +861,7 @@ fun Screen(
                                         initialStrength = p.aiStereoStrength,
                                         initialFeather = featherNorm,
                                         initialCorner = cornerNorm,
-                                        initialSampleAmbient = glowActive || envTintActive,
+                                        initialSampleAmbient = sampleAmbient,
                                         initialToneMapTransfer = aiToneTransfer,
                                         initialToneMapBt2020 = aiToneBt2020,
                                         hdrPassthroughTransfer = aiHdrPassthroughTransfer,
@@ -832,11 +891,11 @@ fun Screen(
                                         output = srf,
                                         stereoLayout = stereoLayoutInt,
                                         swapEyes = needsEyesSwap,
-                                        w = videoW.coerceAtLeast(16),
-                                        h = videoH.coerceAtLeast(16),
+                                        w = lightOutput?.width ?: videoW.coerceAtLeast(16),
+                                        h = lightOutput?.height ?: videoH.coerceAtLeast(16),
                                         initialFeather = featherNorm,
                                         initialCorner = cornerNorm,
-                                        initialSampleAmbient = glowActive || envTintActive,
+                                        initialSampleAmbient = sampleAmbient,
                                         initialToneMapTransfer = shaderTransfer,
                                         initialToneMapBt2020 = shaderBt2020,
                                         initialCropLeft = cropLeftFrac,
@@ -856,7 +915,12 @@ fun Screen(
                                         onAmbientField = { field -> rawAmbientFieldRef.set(field) },
                                         onDetectedBars = onDetectedBars,
                                     ) {
-                                        if (it == null) failed() else activeSurface = it
+                                        if (it != null) activeSurface = it
+                                        else if (lightOutput != null) sizeFailed = true
+                                        else if (!needsEyesWithoutRoom && roomNeedsEyes && cinemaSession != null) {
+                                            cinemaSession.cinemaLightUnavailable = true
+                                            cinemaSession.flashShortcutHud("无法开启画面取色，已恢复静态光影")
+                                        } else failed()
                                     }
                                 eyesRef[0] = eyes
                             } else {
@@ -865,11 +929,13 @@ fun Screen(
                                 activeSurface = srf
                             }
                         }
-                        .onFailure { failed() }
+                        .onFailure {
+                            if (lightOutput != null) sizeFailed = true else failed()
+                        }
 
                     onDispose {
                         activeSurface = null
-                        entityInScene = false
+                        videoWindow = null
                         ready(null)
                         eyesRef[0] = null
                         aiStereoRef[0] = null
@@ -1001,9 +1067,15 @@ fun Screen(
                                 detectTapGestures(onTap = { latestScreenTap() })
                             },
                     initial = { content, _ ->
+                        // A new direct/GPU surface starts life in the near window. Hide it
+                        // until its giant-screen placement has been verified on the Stage.
+                        if (GrandCinema.awaitingRoom(cinemaSession)) {
+                            videoEntity.enabled = false
+                            vignetteEntity?.enabled = false
+                        }
                         content.addEntity(videoEntity)
                         if (vignetteEntity != null) content.addEntity(vignetteEntity)
-                        entityInScene = true
+                        videoWindow = content
                     },
                     update = { _, _ ->
                         // Capture activeLayoutSyncTick so Compose re-invokes SpatialView's AndroidView.update
@@ -1046,6 +1118,19 @@ fun Screen(
                         }
                     },
                 )
+
+                val window = videoWindow
+                if (!GrandCinema.awaitingRoom(cinemaSession)) {
+                    LaunchedEffect(videoEntity) {
+                        videoEntity.enabled = true
+                        vignetteEntity?.enabled = true
+                    }
+                } else if (cinemaSession != null && window != null) {
+                    GrandCinema.Present(
+                        cinemaSession, window, videoEntity, vignetteEntity, lastW, lastH,
+                        cropTopFrac, cropBottomFrac, aiStereoActive,
+                    )
+                }
             }
         }
     }

@@ -26,7 +26,7 @@ fun evaluateRoundedFeatherAlpha(
     val halfH = 0.5f
     val posX = (u - 0.5f) * asp
     val posY = v - 0.5f
-    val r = max(cornerNorm, featherNorm * 1.15f).coerceIn(0f, 0.34f)
+    val r = featheredCornerNorm(cornerNorm, featherNorm)
     val qx = abs(posX) - (halfW - r)
     val qy = abs(posY) - (halfH - r)
     val outLen = hypot(max(qx, 0f).toDouble(), max(qy, 0f).toDouble()).toFloat()

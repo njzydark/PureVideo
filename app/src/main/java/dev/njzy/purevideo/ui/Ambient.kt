@@ -9,6 +9,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.pico.spatial.core.container.SpaceState
 import com.pico.spatial.core.container.getSelfSpaceState
 import com.pico.spatial.core.ecs.BoundingBox
@@ -40,6 +41,7 @@ import com.pico.spatial.ui.platform.containers.OpenStageResult
 import com.pico.spatial.ui.platform.containers.StageStyle
 import dev.njzy.purevideo.core.model.CinemaEnvMode
 import dev.njzy.purevideo.core.model.Prefs
+import dev.njzy.purevideo.core.model.SQUARE_CORNER_LEVEL
 import dev.njzy.purevideo.core.model.resolveCinemaEnvMode
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -758,11 +760,20 @@ fun featherNormForLevel(level: Int): Float =
     }
 
 fun cornerNormForLevel(level: Int): Float =
-    when (level.coerceIn(0, 2)) {
+    when (level.coerceIn(0, SQUARE_CORNER_LEVEL)) {
         1 -> 0.028f // 紧致
         2 -> 0.068f // 大圆角
+        SQUARE_CORNER_LEVEL -> 0f
         else -> 0.046f // 标准
     }
+
+// PureMvc.aar forces a nonzero radius whenever its feather pass is enabled.
+internal fun mvcFeatherNorm(p: Prefs): Float =
+    if (p.corner == SQUARE_CORNER_LEVEL) 0f else featherNormForLevel(p.feather)
+
+// Keep the mesh, zero-copy vignette, external glow and GLES edge profiles aligned.
+internal fun featheredCornerNorm(cornerNorm: Float, featherNorm: Float): Float =
+    if (cornerNorm == 0f) 0f else max(cornerNorm, featherNorm * 1.15f).coerceIn(0f, 0.34f)
 
 /**
  * High-resolution 2D spatial ambient color field (24x14 = 336 independent local color cells,
@@ -994,7 +1005,7 @@ fun computePhotonGlowRoundedOutDist(
     val posY = vRaw - 0.5f
     val effectiveCorner =
         if (featherNorm > 0.0005f) {
-            max(cornerNorm, featherNorm * 1.15f).coerceIn(0f, 0.34f)
+            featheredCornerNorm(cornerNorm, featherNorm)
         } else {
             cornerNorm.coerceIn(0f, 0.20f)
         }
@@ -1398,13 +1409,42 @@ enum class ActiveStageKind {
     FULL,
 }
 
+internal fun missingCinemaStage(
+    seat: CinemaSeat?,
+    target: CinemaEnvTarget,
+    transitioning: Boolean,
+    attached: Boolean,
+): Boolean = seat != null && target.mode == CinemaEnvMode.PURE_BLACK && !transitioning && !attached
+
+// A denied openStage or failed SpatialView initialization never reaches GrandCinema.Present.
+// FULL alone only confirms the curtain animation finished. Wait for the actual host to attach.
+@Composable
+internal fun WatchCinemaStage(a: Session) {
+    fun missing() = missingCinemaStage(
+        a.cinemaSeat, CinemaEnvironmentState.target, CinemaEnvironmentState.transitioning, GrandCinema.awaitingRoom(a)
+    )
+    if (!missing()) return
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(a, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            delay(1_000L) // Allow a late stage composition after the curtain settles.
+            if (missing()) {
+                Log.w("PureVideoRoom", "Cinema stage unavailable, returning to passthrough")
+                a.cinemaOrigin = null
+                a.cinemaStageUnavailable = true
+                a.flashShortcutHud("无法打开巨幕影厅，已恢复透视")
+            }
+        }
+    }
+}
+
 /** Formats concise diagnostic text for the Diagnostics tab reflecting active Stage & hand state. */
-fun formatCinemaEnvDiag(p: Prefs, activeStage: ActiveStageKind): String =
+internal fun formatCinemaEnvDiag(p: Prefs, activeStage: ActiveStageKind, seat: CinemaSeat? = null): String =
     when (resolveCinemaEnvMode(p.pureBlack, p.envDim)) {
         CinemaEnvMode.PURE_BLACK -> {
             val handLabel = if (p.pureBlackHideHands) "手部隐藏" else "手部显示"
             val stageTag = if (activeStage == ActiveStageKind.FULL) "无光幕布" else "过渡中"
-            "纯黑影院 ($stageTag · $handLabel) · 底标自动隐藏"
+            "${currentPlayerScene(p, seat).title} ($stageTag · $handLabel) · 底标自动隐藏"
         }
         CinemaEnvMode.DIMMED -> {
             val pct = (p.envDim.coerceIn(0f, 0.90f) * 100f + 0.5f).toInt()
@@ -1541,6 +1581,8 @@ fun CinemaEnvironmentStage() {
     val texOptHolder = remember { arrayOfNulls<TextureCreateOption>(1) }
 
     val sealPureBlack = shouldSealPureBlackVoidDome(active, dim, pureBlackBlend, sweepProgress)
+    val attachRoom = GrandCinema.rememberStage(sealPureBlack)
+    val subtitles = GrandCinema.subtitlePanel()
 
     LaunchedEffect(hideHands) {
         val mode = if (hideHands) UpperLimbRenderMode.Hidden else UpperLimbRenderMode.Visible
@@ -1637,6 +1679,8 @@ fun CinemaEnvironmentStage() {
     }
 
     SpatialView(
+        modifier = GrandCinema.tapTarget(),
+        attachments = subtitles?.content,
         initial = { content, _ ->
             runCatching {
                 val sampler =
@@ -1785,11 +1829,12 @@ fun CinemaEnvironmentStage() {
                 content.addEntity(opaqueEntity)
                 content.addEntity(entity)
                 CinemaEnvironmentState.domeReadyEpoch++
+                attachRoom(content, entity, opaqueEntity)
             }.onFailure { err ->
                 Log.w("PureVideoEnv", "CinemaEnvironmentStage initial setup failed", err)
             }
         },
-        update = { _, _ -> },
+        update = { _, attachments -> subtitles?.place(attachments) },
     )
 }
 

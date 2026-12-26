@@ -35,6 +35,7 @@ import com.pico.spatial.ui.foundation.hover.spatialHoverEffectGroup
 import dev.njzy.puremvc.MvcStreamLayout
 import dev.njzy.purevideo.core.model.CINEMA_SCENE_CATALOG
 import dev.njzy.purevideo.core.model.CinemaEnvMode
+import dev.njzy.purevideo.core.model.CinemaSceneDescriptor
 import dev.njzy.purevideo.core.model.DanmakuDisplayMode
 import dev.njzy.purevideo.core.model.DanmakuPosition
 import dev.njzy.purevideo.core.model.Kind
@@ -42,6 +43,7 @@ import dev.njzy.purevideo.core.model.MAX_SAFE_STEREO_DISPARITY
 import dev.njzy.purevideo.core.model.NON_MVC_STEREO_LAYOUT_OPTIONS
 import dev.njzy.purevideo.core.model.PLAYBACK_SPEED_PRESETS
 import dev.njzy.purevideo.core.model.Prefs
+import dev.njzy.purevideo.core.model.SQUARE_CORNER_LEVEL
 import dev.njzy.purevideo.core.model.isAutoCropEnabledForMode
 import dev.njzy.purevideo.core.model.resolveCinemaEnvMode
 import dev.njzy.purevideo.core.model.resolveDanmakuTiltDeg
@@ -99,6 +101,38 @@ private fun formatSpeedLabel(spd: Float): String =
     else if (kotlin.math.abs(spd - spd.toInt()) < 0.01f) "${spd.toInt()}.0×"
     else "${spd}×"
 
+// Both dark scenes share the existing black Stage. Only the seated view owns a fixed screen.
+private val grandCinemaScene = CinemaSceneDescriptor("grand_cinema", CinemaEnvMode.PURE_BLACK, "巨幕影厅", "固定银幕")
+private val spatialCinemaScenes = CINEMA_SCENE_CATALOG + grandCinemaScene
+
+internal fun playerScenes(native: Boolean) = if (native) CINEMA_SCENE_CATALOG else spatialCinemaScenes
+
+internal fun currentPlayerScene(p: Prefs, seat: CinemaSeat?): CinemaSceneDescriptor {
+    if (p.pureBlack && !p.native && seat != null) return grandCinemaScene
+    val mode = resolveCinemaEnvMode(p.pureBlack, p.envDim)
+    return CINEMA_SCENE_CATALOG.first { it.mode == mode }
+}
+
+private val CinemaSceneDescriptor.sceneIcon
+    get() = when (mode) {
+        CinemaEnvMode.PASSTHROUGH -> PVIcons.ScenePassthrough
+        CinemaEnvMode.DIMMED -> PVIcons.SceneDimmed
+        CinemaEnvMode.PURE_BLACK -> if (this == grandCinemaScene) icons.Tv else PVIcons.ScenePureBlack
+    }
+
+internal fun CinemaSceneDescriptor.selectedSeat(previous: CinemaSeat?): CinemaSeat? =
+    if (this == grandCinemaScene) previous ?: CinemaSeat.MIDDLE else null
+
+private fun Session.selectScene(scene: CinemaSceneDescriptor, rememberedDim: Float) {
+    cinemaSeat = scene.selectedSeat(preferredCinemaSeat)
+    p = when (scene.mode) {
+        CinemaEnvMode.PASSTHROUGH -> p.copy(pureBlack = false, envDim = 0f)
+        CinemaEnvMode.DIMMED -> p.copy(pureBlack = false, envDim = if (p.envDim > 0.05f) p.envDim else rememberedDim)
+        CinemaEnvMode.PURE_BLACK -> p.copy(pureBlack = true)
+    }
+    touch()
+}
+
 @Composable
 fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
     val barWidth = (windowWidth - 80.dp).coerceIn(600.dp, 696.dp)
@@ -108,7 +142,8 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
         mutableFloatStateOf(if (a.p.envDim > 0.05f) a.p.envDim else 0.60f)
     }
     if (a.p.envDim > 0.05f) rememberedDim = a.p.envDim.coerceIn(0.10f, 0.90f)
-    val envMode = resolveCinemaEnvMode(a.p.pureBlack, a.p.envDim)
+    val currentScene = currentPlayerScene(a.scenePrefs, a.cinemaSeat)
+    val envMode = currentScene.mode
     val settingsVis =
         resolveScreenSettingsVisibility(
             isMvcDisc = a.t.title?.stereo == true,
@@ -692,14 +727,8 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                         val sceneActive =
                             activePopover == BottomPopover.SCENE ||
                                 envMode != CinemaEnvMode.PASSTHROUGH
-                        val activeSceneIcon =
-                            when (envMode) {
-                                CinemaEnvMode.PASSTHROUGH -> PVIcons.ScenePassthrough
-                                CinemaEnvMode.DIMMED -> PVIcons.SceneDimmed
-                                CinemaEnvMode.PURE_BLACK -> PVIcons.ScenePureBlack
-                            }
                         GlassIconButton(
-                            icon = activeSceneIcon,
+                            icon = currentScene.sceneIcon,
                             label = "空间场景",
                             size = 38.dp,
                             iconSize = 19.dp,
@@ -939,14 +968,9 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            CINEMA_SCENE_CATALOG.forEach { scene ->
-                                val selected = envMode == scene.mode
-                                val icon =
-                                    when (scene.mode) {
-                                        CinemaEnvMode.PASSTHROUGH -> PVIcons.ScenePassthrough
-                                        CinemaEnvMode.DIMMED -> PVIcons.SceneDimmed
-                                        CinemaEnvMode.PURE_BLACK -> PVIcons.ScenePureBlack
-                                    }
+                            playerScenes(a.p.native).forEach { scene ->
+                                val selected = currentScene == scene
+                                val icon = scene.sceneIcon
                                 val cardGroup = remember { SpatialHoverEffectGroup.obtain() }
                                 val cardShape = RoundedCornerShape(16.dp)
                                 Box(
@@ -954,21 +978,7 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                                         .height(66.dp)
                                         .spatialHoverEffectGroup(cardGroup)
                                         .silentClick("空间场景 ${scene.title}") {
-                                            when (scene.mode) {
-                                                CinemaEnvMode.PASSTHROUGH -> {
-                                                    a.p = a.p.copy(pureBlack = false, envDim = 0f)
-                                                }
-                                                CinemaEnvMode.DIMMED -> {
-                                                    val nextDim =
-                                                        if (a.p.envDim > 0.05f) a.p.envDim
-                                                        else rememberedDim
-                                                    a.p = a.p.copy(pureBlack = false, envDim = nextDim)
-                                                }
-                                                CinemaEnvMode.PURE_BLACK -> {
-                                                    a.p = a.p.copy(pureBlack = true)
-                                                }
-                                            }
-                                            a.touch()
+                                            a.selectScene(scene, rememberedDim)
                                         },
                                     contentAlignment = Alignment.Center,
                                 ) {
@@ -1068,6 +1078,7 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                                 a.p = a.p.copy(pureBlackHideHands = !showHands)
                                 a.touch()
                             }
+                            if (currentScene == grandCinemaScene) GrandCinema.SeatPicker(a)
                         }
                     }
                 }
@@ -1237,7 +1248,7 @@ fun Adjust(a: Session, offsets: PlayerAugmentOffsets) {
                                     ) {
                                         when (a.eyesSurfaceFormat) {
                                             null ->
-                                                if (p.pureBlack && p.feather > 0)
+                                                if (a.scenePrefs.pureBlack && p.feather > 0)
                                                     "当前生效：零拷贝 P010 原生直通（纯黑无损羽化）"
                                                 else "当前生效：零拷贝 P010 原生直通"
                                             EyesSurfaceFormat.HDR_RGBA16F ->
@@ -1515,31 +1526,43 @@ fun Adjust(a: Session, offsets: PlayerAugmentOffsets) {
                                     a.touch()
                                 },
                             )
-                            SettingToggleRow(
-                                title = "动态外沿柔光",
-                                subtitle = "随画面四边主色泛出璀璨空间流光",
-                                checked = p.glowEnabled,
-                            ) { on ->
-                                val cur = a.p
-                                a.p =
-                                    cur.copy(
-                                        glowEnabled = on,
-                                        glow =
-                                            if (on && cur.glow < 0.05f) 0.72f
-                                            else cur.glow,
-                                    )
-                                a.touch()
-                            }
-                            if (p.glowEnabled) {
-                                slide("柔光强度", p.glow.coerceIn(0.05f, 1f), 0.05f..1f) {
-                                    a.p.copy(glow = it)
+                            if (a.cinemaSeat == null) {
+                                SettingToggleRow(
+                                    title = "动态外沿柔光",
+                                    subtitle = "随画面四边主色泛出璀璨空间流光",
+                                    checked = p.glowEnabled,
+                                ) { on ->
+                                    val cur = a.p
+                                    a.p =
+                                        cur.copy(
+                                            glowEnabled = on,
+                                            glow =
+                                                if (on && cur.glow < 0.05f) 0.72f
+                                                else cur.glow,
+                                        )
+                                    a.touch()
+                                }
+                                if (p.glowEnabled) {
+                                    slide("柔光强度", p.glow.coerceIn(0.05f, 1f), 0.05f..1f) {
+                                        a.p.copy(glow = it)
+                                    }
                                 }
                             }
                             ObsidianSegmentedControl(
-                                options = listOf("标准圆角", "紧致圆角", "大圆角"),
-                                selectedIndex = p.corner.coerceIn(0, 2),
-                                onSelect = { i -> a.p = a.p.copy(corner = i) },
+                                options = listOf("标准圆角", "紧致圆角", "大圆角", "直角"),
+                                selectedIndex = p.corner.coerceIn(0, SQUARE_CORNER_LEVEL),
+                                onSelect = { i ->
+                                    a.p = a.p.copy(corner = i)
+                                    a.touch()
+                                },
                             )
+                            if (a.isMvc3d && p.corner == SQUARE_CORNER_LEVEL && p.feather > 0) {
+                                PVText(
+                                    "3D MVC 直角模式暂时关闭边缘虚化，切回圆角后恢复",
+                                    style = PicoTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
+                                    color = PVColors.textTertiary,
+                                )
+                            }
 
                             HairlineHorizontalDivider()
 
@@ -1549,26 +1572,13 @@ fun Adjust(a: Session, offsets: PlayerAugmentOffsets) {
                                 mutableFloatStateOf(if (p.envDim > 0.05f) p.envDim else 0.60f)
                             }
                             if (p.envDim > 0.05f) rememberedDim = p.envDim.coerceIn(0.10f, 0.90f)
-                            val envMode = resolveCinemaEnvMode(p.pureBlack, p.envDim)
+                            val scenes = playerScenes(p.native)
+                            val currentScene = currentPlayerScene(a.scenePrefs, a.cinemaSeat)
+                            val envMode = currentScene.mode
                             ObsidianSegmentedControl(
-                                options = CinemaEnvMode.entries.map { it.label },
-                                selectedIndex = envMode.prefIndex,
-                                onSelect = { idx ->
-                                    when (CinemaEnvMode.fromIndex(idx)) {
-                                        CinemaEnvMode.PASSTHROUGH -> {
-                                            a.p = a.p.copy(pureBlack = false, envDim = 0f)
-                                        }
-                                        CinemaEnvMode.DIMMED -> {
-                                            val nextDim =
-                                                if (a.p.envDim > 0.05f) a.p.envDim else rememberedDim
-                                            a.p = a.p.copy(pureBlack = false, envDim = nextDim)
-                                        }
-                                        CinemaEnvMode.PURE_BLACK -> {
-                                            a.p = a.p.copy(pureBlack = true)
-                                        }
-                                    }
-                                    a.touch()
-                                },
+                                options = scenes.map { it.title },
+                                selectedIndex = scenes.indexOf(currentScene),
+                                onSelect = { idx -> a.selectScene(scenes[idx], rememberedDim) },
                             )
                             when (envMode) {
                                 CinemaEnvMode.PASSTHROUGH -> {
@@ -1608,28 +1618,32 @@ fun Adjust(a: Session, offsets: PlayerAugmentOffsets) {
 
                             HairlineHorizontalDivider()
 
-                            // 6. Screen Size Presets
-                            ObsidianSectionHeader("银幕尺寸预设")
-                            val screenPresets = listOf(1280 to "标准", 1600 to "宽幕", 2048 to "巨幕")
-                            val savedScreen = a.l.screenWidthDp
-                            val matchedPresetIdx =
-                                screenPresets.indexOfFirst { kotlin.math.abs(it.first - savedScreen) <= 16 }
-                            ObsidianSegmentedControl(
-                                options = screenPresets.map { (w, lbl) -> "$lbl $w" },
-                                selectedIndex = matchedPresetIdx,
-                                onSelect = { idx ->
-                                    val w = screenPresets[idx].first
-                                    a.l.setScreenWidthPreset(w)
-                                    a.touch()
-                                },
-                            )
-                            PVText(
-                                if (matchedPresetIdx >= 0) "已记忆 · 支持自由拖拽缩放并自动适配比例"
-                                else "自定义宽度 $savedScreen dp（已记忆，跨视频自动适配）",
-                                style = PicoTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
-                                color = PVColors.textTertiary,
-                                maxLines = 1,
-                            )
+                            if (currentScene == grandCinemaScene) {
+                                ObsidianSectionHeader("座位")
+                                GrandCinema.SeatPicker(a)
+                            } else {
+                                ObsidianSectionHeader("银幕尺寸预设")
+                                val screenPresets = listOf(1280 to "标准", 1600 to "宽幕", 2048 to "巨幕")
+                                val savedScreen = a.l.screenWidthDp
+                                val matchedPresetIdx =
+                                    screenPresets.indexOfFirst { kotlin.math.abs(it.first - savedScreen) <= 16 }
+                                ObsidianSegmentedControl(
+                                    options = screenPresets.map { (w, lbl) -> "$lbl $w" },
+                                    selectedIndex = matchedPresetIdx,
+                                    onSelect = { idx ->
+                                        val w = screenPresets[idx].first
+                                        a.l.setScreenWidthPreset(w)
+                                        a.touch()
+                                    },
+                                )
+                                PVText(
+                                    if (matchedPresetIdx >= 0) "已记忆 · 支持自由拖拽缩放并自动适配比例"
+                                    else "自定义宽度 $savedScreen dp（已记忆，跨视频自动适配）",
+                                    style = PicoTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
+                                    color = PVColors.textTertiary,
+                                    maxLines = 1,
+                                )
+                            }
                         }
 
                         "字幕",
@@ -1913,7 +1927,7 @@ fun Adjust(a: Session, offsets: PlayerAugmentOffsets) {
                                 if (isAboveScreen) {
                                     val rows = computeAboveScreenDanmakuRowCount(p.area)
                                     SettingSliderRow(
-                                        label = "上方行数",
+                                        label = if (a.cinemaSeat != null) "上方行数上限" else "上方行数",
                                         valueText = "$rows 行",
                                         value = p.area.coerceIn(0.2f, 1f),
                                         range = 0.2f..1f,
@@ -2074,8 +2088,8 @@ fun Adjust(a: Session, offsets: PlayerAugmentOffsets) {
                                     DiagnosticRow("空间音频", a.mvcSpatialDiag)
                                     DiagnosticRow(
                                         "沉浸环境",
-                                        formatCinemaEnvDiag(p, CinemaEnvironmentState.activeStageKind),
-                                        accent = p.pureBlack,
+                                        formatCinemaEnvDiag(a.scenePrefs, CinemaEnvironmentState.activeStageKind, a.cinemaSeat),
+                                        accent = a.scenePrefs.pureBlack,
                                     )
                                 }
                             } else {
@@ -2122,7 +2136,7 @@ fun Adjust(a: Session, offsets: PlayerAugmentOffsets) {
                                         run {
                                             val fmtTag =
                                                 a.eyesSurfaceFormat?.label
-                                                    ?: if (p.pureBlack && p.feather > 0 && a.hdrColor.isHdr)
+                                                    ?: if (a.scenePrefs.pureBlack && p.feather > 0 && a.hdrColor.isHdr)
                                                         "零拷贝 P010 直出（纯黑无损羽化）"
                                                     else "零拷贝 P010 直出"
                                             "VideoComponent · ${stereoModeDisplayLabel(p.mode)} · $fmtTag"
@@ -2134,8 +2148,8 @@ fun Adjust(a: Session, offsets: PlayerAugmentOffsets) {
                                     DiagnosticRow("空间音频", a.spatialDiag)
                                     DiagnosticRow(
                                         "沉浸环境",
-                                        formatCinemaEnvDiag(p, CinemaEnvironmentState.activeStageKind),
-                                        accent = p.pureBlack,
+                                        formatCinemaEnvDiag(a.scenePrefs, CinemaEnvironmentState.activeStageKind, a.cinemaSeat),
+                                        accent = a.scenePrefs.pureBlack,
                                     )
                                     t.title?.let { DiagnosticRow("原盘轨道", it.tracks) }
                                 }

@@ -142,6 +142,11 @@ fun computeEffectiveVolumeStep(
     return if (isMuted) safeMin else rawStep.coerceIn(safeMin, safeMax)
 }
 
+// Only the environment and on-screen controls see this fallback. Keep the user's saved scene intact.
+internal fun Prefs.sceneForCinemaStage(unavailable: Boolean): Prefs =
+    if (unavailable && pureBlack && grandCinema && !native) copy(pureBlack = false, grandCinema = false, envDim = 0f)
+    else this
+
 class Session(val l: Library, initialTarget: PlaybackTarget) {
     var t by mutableStateOf(initialTarget)
     var p by mutableStateOf(
@@ -150,6 +155,33 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
             carriedPlaySpeed = l.pendingPlaySpeed.also { l.pendingPlaySpeed = null },
         )
     )
+
+    // Keep temporary renderer failures local to this session. Only explicit choices change prefs.
+    internal var cinemaStageUnavailable by mutableStateOf(false)
+    internal val scenePrefs by derivedStateOf { p.sceneForCinemaStage(cinemaStageUnavailable) }
+    internal var cinemaRoomUnavailable by mutableStateOf(false)
+    internal var cinemaLightUnavailable by mutableStateOf(false)
+    internal val preferredCinemaSeat: CinemaSeat
+        get() = CinemaSeat.entries.getOrNull(p.cinemaRow) ?: CinemaSeat.MIDDLE
+    internal var cinemaOrigin: CinemaOrigin? = null
+    internal var cinemaSeat: CinemaSeat?
+        get() = if (scenePrefs.pureBlack && p.grandCinema && !p.native && !cinemaRoomUnavailable) preferredCinemaSeat else null
+        set(value) {
+            if (value == null) cinemaOrigin = null
+            cinemaStageUnavailable = false
+            cinemaRoomUnavailable = false
+            p = p.copy(grandCinema = value != null, cinemaRow = value?.ordinal ?: p.cinemaRow)
+        }
+    internal var cinemaLevel: CinemaLevel
+        get() = if (p.cinemaBalcony) CinemaLevel.BALCONY else CinemaLevel.FLOOR
+        set(value) { p = p.copy(cinemaBalcony = value == CinemaLevel.BALCONY) }
+    internal var dynamicCinemaLight: Boolean
+        get() = p.dynamicCinemaLight && !cinemaLightUnavailable
+        set(value) {
+            cinemaLightUnavailable = false
+            p = p.copy(dynamicCinemaLight = value)
+        }
+
     var autoStereo by mutableStateOf(
         detectStereoOnOpen(
             isMvc3d = initialTarget.title?.stereo == true,
@@ -2075,7 +2107,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                 onError = { msg ->
                     handleRecoverableError(msg)
                 },
-                initialFeatherNorm = featherNormForLevel(p.feather),
+                initialFeatherNorm = mvcFeatherNorm(p),
                 initialCornerNorm = cornerNormForLevel(p.corner),
                 initialAutoCrop = isAutoCropEnabledForMode(p, isMvc3d = true) && p.aspect == 0,
                 initialManualCropTop = computeManualVerticalCrop(ratio, p.aspect, p.mode),
@@ -2138,14 +2170,16 @@ fun Cinema(l: Library, t: PlaybackTarget) {
 
     // Publish desired cinema environment target to app-level CinemaEnvironmentStageController
     // (handles smooth optical curtain fade-in/out between Passthrough, Mixed Dimming, and Full Pure Black)
-    LaunchedEffect(p.pureBlack, p.envDim, p.envTint, p.pureBlackHideHands) {
+    WatchCinemaStage(a)
+    val scene = a.scenePrefs
+    LaunchedEffect(scene.pureBlack, scene.envDim, scene.envTint, scene.pureBlackHideHands) {
         CinemaEnvironmentState.publishTarget(
             CinemaEnvTarget(
                 inPlayer = true,
-                pureBlack = p.pureBlack,
-                dim = p.envDim,
-                tint = p.envTint,
-                hideHands = p.pureBlackHideHands,
+                pureBlack = scene.pureBlack,
+                dim = scene.envDim,
+                tint = scene.envTint,
+                hideHands = scene.pureBlackHideHands,
             )
         )
     }
@@ -2209,7 +2243,7 @@ fun Cinema(l: Library, t: PlaybackTarget) {
     }
     LaunchedEffect(a.mvc, p.swap) { a.mvc?.setSwapEyes(p.swap) }
     LaunchedEffect(a.mvc, p.feather, p.corner) {
-        a.mvc?.setEdgeFeather(featherNormForLevel(p.feather), cornerNormForLevel(p.corner))
+        a.mvc?.setEdgeFeather(mvcFeatherNorm(p), cornerNormForLevel(p.corner))
     }
     val manualCropFrac = computeManualVerticalCrop(a.ratio, p.aspect, p.mode)
     val autoCropActive = isAutoCropEnabledForMode(p, a.isMvc3d)
@@ -2686,10 +2720,13 @@ fun Cinema(l: Library, t: PlaybackTarget) {
         }
 
         Screen(
-            p = p,
+            p = scene,
+            cinemaSession = a.takeIf { it.cinemaSeat != null },
             ratio = a.ratio,
             videoW = a.w,
             videoH = a.h,
+            lightingSize = if (a.decodedW > 0 && a.decodedH > 0) lightingSurfaceSize(a.decodedW, a.decodedH)
+                else lightingSurfaceSize(a.srcW, a.srcH),
             videoFps = a.sourceFps,
             isMvc3d = useMvc,
             hdrColor = a.hdrColor,
@@ -2805,7 +2842,7 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                 .size(fittedRect.width.dp, fittedRect.height.dp)
                 .clipToBounds()
         ) {
-            Captions(
+            if (GrandCinema.useWindowCaptions(a)) Captions(
                 a = a,
                 videoW = fittedRect.width.dp,
                 videoH = fittedRect.height.dp,
@@ -2927,12 +2964,9 @@ fun Cinema(l: Library, t: PlaybackTarget) {
         if (a.visible || a.panel.isNotBlank() || a.leftPanel == "选集") {
             Controls(a, windowW, augmentOffsets)
         }
-        val showAboveScreenDanmaku =
-            a.t.source.kind == Kind.BILI &&
-                a.p.dm &&
-                DanmakuDisplayMode.fromPref(a.p.dmMode) != DanmakuDisplayMode.SIDEBAR &&
-                DanmakuPosition.fromPref(a.p.dmPosition) == DanmakuPosition.ABOVE_SCREEN
-        if (showAboveScreenDanmaku) {
+        if (danmakuOverlayPosition(a.t.source.kind, a.p) == DanmakuPosition.ABOVE_SCREEN &&
+            GrandCinema.useWindowDanmaku(a)
+        ) {
             val stripH = computeAboveScreenDanmakuHeightDp(fittedRect.height, a.p.area)
             val dmDepthDp = resolveDanmakuZOffsetDp(a.p.dmDepth)
             val dmTiltDeg = resolveDanmakuTiltDeg(a.p.dmTilt)
@@ -2955,15 +2989,7 @@ fun Cinema(l: Library, t: PlaybackTarget) {
             ) {
                 MakeAugmentNonTouchable()
                 Box(Modifier.size(fittedRect.width.dp, stripH.dp).clipToBounds()) {
-                    BiliDanmakuOverlay(
-                        a = a,
-                        areaRatioOverride = 1f,
-                        applyInternalZOffset = false,
-                        referenceVideoHeightDp = fittedRect.height,
-                        alignBottomUp = true,
-                        highContrastFloating = true,
-                        edgeFadeFraction = 0.09f,
-                    )
+                    AboveScreenDanmaku(a, fittedRect.height)
                 }
             }
         }
@@ -3025,6 +3051,7 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                     Pill("切换渲染输出", icons.Settings, compact = true) {
                         a.error = ""
                         a.retryController.resetForManualRetry(a.time)
+                        a.cinemaOrigin = null
                         a.p = p.copy(native = !p.native, mode = "2D")
                         a.retry++
                     }
@@ -3041,6 +3068,24 @@ fun Cinema(l: Library, t: PlaybackTarget) {
             }
         }
     }
+}
+
+internal fun danmakuOverlayPosition(kind: Kind, p: Prefs): DanmakuPosition? =
+    if (kind == Kind.BILI && p.dm && DanmakuDisplayMode.fromPref(p.dmMode) != DanmakuDisplayMode.SIDEBAR)
+        DanmakuPosition.fromPref(p.dmPosition)
+    else null
+
+@Composable
+internal fun AboveScreenDanmaku(a: Session, videoHeightDp: Float) {
+    BiliDanmakuOverlay(
+        a = a,
+        areaRatioOverride = 1f,
+        applyInternalZOffset = false,
+        referenceVideoHeightDp = videoHeightDp,
+        alignBottomUp = true,
+        highContrastFloating = true,
+        edgeFadeFraction = 0.09f,
+    )
 }
 
 @Composable
