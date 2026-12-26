@@ -33,6 +33,29 @@ fun shouldRequestCodecSdrToneMap(
     isMvc3d: Boolean,
 ): Boolean = mode == ColorMappingMode.AUTO && !isNativeSurface && !isMvc3d
 
+/**
+ * Whether `ScreenRenderers.getMediaFormat` should request Android API 31+ hardware SDR
+ * tone-mapping (`KEY_COLOR_TRANSFER_REQUEST = COLOR_TRANSFER_SDR_VIDEO`) for a given video format.
+ *
+ * - In `PASSTHROUGH` mode (`isPassthroughMode == true`), ALWAYS returns `false` so Dolby Vision
+ *   Profile 5 / Profile 8.1 / HDR10 / HLG streams are never silently forced down to BT.709 SDR.
+ * - In non-passthrough modes (`AUTO` / `FILMIC`), honors `requestCodecSdrToneMap` for HDR/DV
+ *   inputs and retains hardware SDR decoding fallback for non-backward-compatible DV Profile 5.
+ */
+fun shouldRequestCodecSdrForVideoFormat(
+    requestCodecSdrToneMap: Boolean,
+    isPassthroughMode: Boolean,
+    isInputHdrOrDv: Boolean,
+    inputHintIsHdr: Boolean,
+    isDv: Boolean,
+    isDvProfile5: Boolean,
+): Boolean {
+    if (isPassthroughMode) return false
+    return (requestCodecSdrToneMap && (isInputHdrOrDv || inputHintIsHdr)) ||
+        (isDv && requestCodecSdrToneMap) ||
+        isDvProfile5
+}
+
 /** Transfer function identifier passed to the Eyes.kt GLSL tone-mapping shader. */
 object ShaderTransfer {
     const val SDR = 0

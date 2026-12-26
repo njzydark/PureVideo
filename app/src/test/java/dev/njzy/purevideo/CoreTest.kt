@@ -188,6 +188,7 @@ import dev.njzy.purevideo.player.computeVideoTrimMarginRect
 import dev.njzy.purevideo.player.resolveEyesSurfaceSize
 import dev.njzy.purevideo.player.resolveToneMapPipeline
 import dev.njzy.purevideo.player.shouldBypassEyesForHdrPassthrough
+import dev.njzy.purevideo.player.shouldRequestCodecSdrForVideoFormat
 import dev.njzy.purevideo.player.shouldRequestCodecSdrToneMap
 import dev.njzy.purevideo.player.shouldUseDolbyVisionFp16
 import dev.njzy.purevideo.player.shouldUseDolbyVisionScrgbLinear
@@ -9802,5 +9803,94 @@ class CoreTest {
         val extremeThin = resolveEyesSurfaceSize(10000, 16)!!
         assertEquals(4096, extremeThin.width)
         assertEquals(16, extremeThin.height)
+    }
+
+    @Test
+    fun codecSdrVideoFormatPolicyRespectsPassthroughForDvProfile5() {
+        fun eval(
+            mode: ColorMappingMode,
+            isInputHdrOrDv: Boolean,
+            inputHintIsHdr: Boolean,
+            isDv: Boolean,
+            isDvProfile5: Boolean,
+        ): Boolean =
+            shouldRequestCodecSdrForVideoFormat(
+                requestCodecSdrToneMap =
+                    shouldRequestCodecSdrToneMap(
+                        mode = mode,
+                        isNativeSurface = false,
+                        isMvc3d = false,
+                    ),
+                isPassthroughMode = mode == ColorMappingMode.PASSTHROUGH,
+                isInputHdrOrDv = isInputHdrOrDv,
+                inputHintIsHdr = inputHintIsHdr,
+                isDv = isDv,
+                isDvProfile5 = isDvProfile5,
+            )
+
+        // PASSTHROUGH: NEVER force COLOR_TRANSFER_SDR_VIDEO for DV P5, DV P8.1, HDR10, or SDR
+        assertFalse(
+            "DV P5 in PASSTHROUGH must not request codec SDR tone-map",
+            eval(ColorMappingMode.PASSTHROUGH, isInputHdrOrDv = true, inputHintIsHdr = true, isDv = true, isDvProfile5 = true),
+        )
+        assertFalse(
+            "DV P5 in PASSTHROUGH without hint must not request codec SDR tone-map",
+            eval(ColorMappingMode.PASSTHROUGH, isInputHdrOrDv = true, inputHintIsHdr = false, isDv = true, isDvProfile5 = true),
+        )
+        assertFalse(
+            "DV P8.1 in PASSTHROUGH must not request codec SDR tone-map",
+            eval(ColorMappingMode.PASSTHROUGH, isInputHdrOrDv = true, inputHintIsHdr = true, isDv = true, isDvProfile5 = false),
+        )
+        assertFalse(
+            "HDR10 in PASSTHROUGH must not request codec SDR tone-map",
+            eval(ColorMappingMode.PASSTHROUGH, isInputHdrOrDv = true, inputHintIsHdr = true, isDv = false, isDvProfile5 = false),
+        )
+        assertFalse(
+            "SDR in PASSTHROUGH must not request codec SDR tone-map",
+            eval(ColorMappingMode.PASSTHROUGH, isInputHdrOrDv = false, inputHintIsHdr = false, isDv = false, isDvProfile5 = false),
+        )
+        assertFalse(
+            "isPassthroughMode=true overrides even requestCodecSdrToneMap=true",
+            shouldRequestCodecSdrForVideoFormat(
+                requestCodecSdrToneMap = true,
+                isPassthroughMode = true,
+                isInputHdrOrDv = true,
+                inputHintIsHdr = true,
+                isDv = true,
+                isDvProfile5 = true,
+            ),
+        )
+
+        // AUTO: request hardware SDR tone-map for DV P5, DV P8.1, HDR10 (and hint-only HDR), never SDR
+        assertTrue(
+            eval(ColorMappingMode.AUTO, isInputHdrOrDv = true, inputHintIsHdr = true, isDv = true, isDvProfile5 = true),
+        )
+        assertTrue(
+            eval(ColorMappingMode.AUTO, isInputHdrOrDv = true, inputHintIsHdr = false, isDv = true, isDvProfile5 = false),
+        )
+        assertTrue(
+            eval(ColorMappingMode.AUTO, isInputHdrOrDv = true, inputHintIsHdr = false, isDv = false, isDvProfile5 = false),
+        )
+        assertTrue(
+            eval(ColorMappingMode.AUTO, isInputHdrOrDv = false, inputHintIsHdr = true, isDv = false, isDvProfile5 = false),
+        )
+        assertFalse(
+            eval(ColorMappingMode.AUTO, isInputHdrOrDv = false, inputHintIsHdr = false, isDv = false, isDvProfile5 = false),
+        )
+
+        // FILMIC (BT.2390): keep DV P5 non-passthrough SDR fallback, leave DV P8.1 / HDR10 / SDR unmapped by codec
+        assertTrue(
+            "DV P5 in FILMIC keeps hardware SDR compatibility fallback",
+            eval(ColorMappingMode.FILMIC, isInputHdrOrDv = true, inputHintIsHdr = true, isDv = true, isDvProfile5 = true),
+        )
+        assertFalse(
+            eval(ColorMappingMode.FILMIC, isInputHdrOrDv = true, inputHintIsHdr = true, isDv = true, isDvProfile5 = false),
+        )
+        assertFalse(
+            eval(ColorMappingMode.FILMIC, isInputHdrOrDv = true, inputHintIsHdr = true, isDv = false, isDvProfile5 = false),
+        )
+        assertFalse(
+            eval(ColorMappingMode.FILMIC, isInputHdrOrDv = false, inputHintIsHdr = false, isDv = false, isDvProfile5 = false),
+        )
     }
 }

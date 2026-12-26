@@ -273,6 +273,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
             )
         } ?: HdrColorInfo.Unknown
     )
+    var observedDvProfile5 by mutableStateOf(hdrColor.isDolbyVision && hdrColor.dvProfile == 5)
     private var lastVideoFormat: Format? = null
     private var decodedColorSpace = Format.NO_VALUE
     private var decodedColorTransfer = Format.NO_VALUE
@@ -381,6 +382,14 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                 isMvc3d = isMvc3d,
             )
 
+    val codecSdrRebuildKey: Boolean
+        get() =
+            wantCodecSdrToneMap ||
+                (ColorMappingMode.fromPref(p.colorMap) != ColorMappingMode.PASSTHROUGH &&
+                    !p.native &&
+                    !isMvc3d &&
+                    observedDvProfile5)
+
     val toneMapDecision: ToneMapDecision
         get() =
             resolveToneMapPipeline(
@@ -444,6 +453,9 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                 codecToneMappedToSdr = codecToneMappedToSdr,
             )
         hdrColor = analyzed
+        if (analyzed.isDolbyVision && analyzed.dvProfile == 5) {
+            observedDvProfile5 = true
+        }
         val (canonW, canonH) = canonicalVideoDimensions
         // Auto-detect container-declared SBS/OU stereo metadata (e.g. MKV StereoMode) for non-MVC 3D videos
         val fmtStereo = f?.stereoMode ?: Format.NO_VALUE
@@ -865,6 +877,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         loading = true
         val updatedItem = t.item.copy(colorHint = biliColorHintForOption(option))
         t = t.withBiliStreams(option, t.activeAudioOption, itemOverride = updatedItem)
+        observedDvProfile5 = false
         resetVideoStreamMetrics(option.width, option.height)
         speedMeter.reset()
         retry++
@@ -1657,6 +1670,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         }
         val hintIsHdr = hdrColor.isHdr
         val reqCodecSdr = wantCodecSdrToneMap
+        val isPassthroughMode = ColorMappingMode.fromPref(p.colorMap) == ColorMappingMode.PASSTHROUGH
         spatialDiag =
             if (p.spatial == 2) "声道直出 (CHANNEL)" else "初始化中…"
         val factory =
@@ -1669,6 +1683,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                 { diag -> spatialDiag = diag },
                 { cs, ct, cr, sdrMapped -> updateDecodedColor(cs, ct, cr, sdrMapped) },
                 { layout, rightFirst -> onSeiStereoDetected(layout, rightFirst) },
+                isPassthroughMode,
             )
         activeRenderers = factory
         val renderer = RenderersFactory { handler, video, audio, text, meta ->
@@ -2248,7 +2263,7 @@ fun Cinema(l: Library, t: PlaybackTarget) {
     }
     val out = a.output
     val useMvc = a.isMvc3d
-    val reqCodecSdrKey = a.wantCodecSdrToneMap
+    val reqCodecSdrKey = a.codecSdrRebuildKey
     // Keep BOTH ExoPlayer and MvcPlaybackSession alive across Surface swaps (e.g. HDR tone-map switch,
     // edge feathering, ambient glow) even when out briefly transitions non-null -> null -> non-null!
     var hasInitialOutput by remember(useMvc, p.spatial, reqCodecSdrKey, a.retry) { mutableStateOf(false) }

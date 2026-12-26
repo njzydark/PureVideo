@@ -67,6 +67,7 @@ public final class ScreenRenderers extends DefaultRenderersFactory implements Au
     @Nullable private volatile Entity screen;
     private final int userSpatialPref;
     private final boolean requestCodecSdrToneMap;
+    private final boolean isPassthroughMode;
     private final boolean inputHintIsHdr;
     @Nullable private final Consumer<String> onSpatialAudioState;
     @Nullable private final DecodedColorListener onDecodedColor;
@@ -117,11 +118,34 @@ public final class ScreenRenderers extends DefaultRenderersFactory implements Au
             @Nullable Consumer<String> onSpatialAudioState,
             @Nullable DecodedColorListener onDecodedColor,
             @Nullable SeiStereoListener onSeiStereo) {
+        this(
+                context,
+                screen,
+                userSpatialPref,
+                requestCodecSdrToneMap,
+                inputHintIsHdr,
+                onSpatialAudioState,
+                onDecodedColor,
+                onSeiStereo,
+                false);
+    }
+
+    public ScreenRenderers(
+            Context context,
+            @Nullable Entity screen,
+            int userSpatialPref,
+            boolean requestCodecSdrToneMap,
+            boolean inputHintIsHdr,
+            @Nullable Consumer<String> onSpatialAudioState,
+            @Nullable DecodedColorListener onDecodedColor,
+            @Nullable SeiStereoListener onSeiStereo,
+            boolean isPassthroughMode) {
         super(context);
         this.hostContext = context;
         this.screen = screen;
         this.userSpatialPref = userSpatialPref;
         this.requestCodecSdrToneMap = requestCodecSdrToneMap;
+        this.isPassthroughMode = isPassthroughMode;
         this.inputHintIsHdr = inputHintIsHdr;
         this.onSpatialAudioState = onSpatialAudioState;
         this.onDecodedColor = onDecodedColor;
@@ -314,13 +338,17 @@ public final class ScreenRenderers extends DefaultRenderersFactory implements Au
                                 isDv
                                         && (lowerCodecs.contains("dvhe.05")
                                                 || lowerCodecs.contains("dvh1.05"));
-                        // Request Qualcomm hardware SDR tone-map in AUTO mode; also allow hardware
-                        // DV Profile 5 (IPTPQc2 non-backward-compatible) decoding in non-passthrough mode.
+                        // Request Qualcomm hardware SDR tone-map in AUTO mode; allow hardware
+                        // DV Profile 5 (IPTPQc2 non-backward-compatible) SDR fallback only in
+                        // non-passthrough modes so PASSTHROUGH stays untouched.
                         boolean wantSdr =
-                                (requestCodecSdrToneMap
-                                                && (isInputHdrOrDv(format) || inputHintIsHdr))
-                                        || (isDv && requestCodecSdrToneMap)
-                                        || isDvProfile5;
+                                VideoColorPolicyKt.shouldRequestCodecSdrForVideoFormat(
+                                        requestCodecSdrToneMap,
+                                        isPassthroughMode,
+                                        isInputHdrOrDv(format),
+                                        inputHintIsHdr,
+                                        isDv,
+                                        isDvProfile5);
                         requestedSdrTransfer = false;
                         if (wantSdr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                             mf.setInteger(
