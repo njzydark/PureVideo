@@ -1229,7 +1229,7 @@ class AiStereoProcessor(
                     float asp = max(uAspect, 0.5);
                     vec2 halfSize = vec2(0.5 * asp, 0.5);
                     vec2 pos = (eyeUv - vec2(0.5)) * vec2(asp, 1.0);
-                    float r = clamp(max(uCorner, uFeather * 1.15), 0.0, 0.34);
+                    float r = uCorner == 0.0 ? 0.0 : clamp(max(uCorner, uFeather * 1.15), 0.0, 0.34);
                     float sdf = roundedBoxSdf(pos, halfSize, r);
                     float d = clamp(-sdf / max(uFeather, 1e-4), 0.0, 1.0);
                     float s = d * d * d * (d * (d * 6.0 - 15.0) + 10.0);

@@ -726,7 +726,7 @@ class Eyes(
                     vec2 halfSize = vec2(0.5 * asp, 0.5);
                     vec2 pos = (eyeUv - vec2(0.5)) * vec2(asp, 1.0);
                     // Harmonize corner radius with feather depth so corners dissolve organically into space
-                    float r = clamp(max(uCorner, uFeather * 1.15), 0.0, 0.34);
+                    float r = uCorner == 0.0 ? 0.0 : clamp(max(uCorner, uFeather * 1.15), 0.0, 0.34);
                     vec2 q = abs(pos) - (halfSize - vec2(r));
                     float sdf = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
                     // C2 quintic smootherstep + perceptual gamma: wide, airy Gaussian-like falloff, zero inner ledge

@@ -796,6 +796,10 @@ data class Prefs(
     val pureBlack: Boolean = false,
     // Stored as hide-flag (default false = hands VISIBLE) so Gson deserializing legacy prefs defaults to visible hands
     val pureBlackHideHands: Boolean = false,
+    val grandCinema: Boolean = false,
+    val cinemaRow: Int = 1,
+    val cinemaBalcony: Boolean = false,
+    val dynamicCinemaLight: Boolean = true,
     val corner: Int = 0,
     // Auto-advance to the next TV episode after a short countdown when current episode finishes
     val autoPlayNext: Boolean = true,
@@ -804,6 +808,7 @@ data class Prefs(
 )
 
 const val DEFAULT_COLOR_MAP_PREF = 2 // ColorMappingMode.PASSTHROUGH.prefValue
+const val SQUARE_CORNER_LEVEL = 3 // 0–2 are the existing rounded presets.
 const val DEFAULT_AUTO_CROP_PREF = 1 // 1 = OFF (guarantees default 100% zero-copy P010 HDR passthrough)
 const val DEFAULT_MVC_AUTO_CROP_PREF = 0 // 0 = ON (crops baked-in 2.39:1 Blu-ray bars for 3D MVC)
 const val DEFAULT_SUBTITLE_SIZE_SP = 34f // Crisp cinema subtitle size matching PICO OS 6 system cinema
@@ -983,7 +988,7 @@ fun detectStereoOnOpen(
 /**
  * Tier 3 global spatial cinema preferences persisted across all videos and cold restarts:
  * - Spatial atmosphere & screen look: `pureBlack`, `pureBlackHideHands`, `envDim`, `envTint`,
- *   `feather`, `glowEnabled`, `glow`, `corner`
+ *   `feather`, `glowEnabled`, `glow`, `corner`, `grandCinema`, `cinemaRow`, `cinemaBalcony`, `dynamicCinemaLight`
  * - Spatial audio & series habit: `spatial`, `autoPlayNext`
  * - Subtitle appearance: `size`, `color`, `outline`, `bg`, `height`, `dim`, `depth`, `opacity`, `assRichRender`
  * - Bilibili danmaku preferences: `dmMode`, `dmScale`, `dmAlpha`, `speed`, `dmDim`, `biliArea`, `biliDm`
@@ -1047,6 +1052,10 @@ data class GlobalCinemaPrefs(
     val envTint: Boolean = true,
     val pureBlack: Boolean = false,
     val pureBlackHideHands: Boolean = false,
+    val grandCinema: Boolean = false,
+    val cinemaRow: Int = 1,
+    val cinemaBalcony: Boolean = false,
+    val dynamicCinemaLight: Boolean = true,
     val corner: Int = 0,
     val dmMode: Int = 0,
     val dmPosition: Int = 0,
@@ -1106,6 +1115,14 @@ fun parseGlobalCinemaPrefsJson(
             size = upgradedSize,
             dim = upgradedDim,
             subtitleStyleVersion = CURRENT_SUBTITLE_STYLE_VERSION,
+            cinemaRow =
+                if (jsonObj.has("cinemaRow") && !jsonObj.get("cinemaRow").isJsonNull)
+                    parsed.cinemaRow
+                else 1,
+            dynamicCinemaLight =
+                if (jsonObj.has("dynamicCinemaLight") && !jsonObj.get("dynamicCinemaLight").isJsonNull)
+                    parsed.dynamicCinemaLight
+                else true,
             dmAlpha =
                 if (jsonObj.has("dmAlpha") && !jsonObj.get("dmAlpha").isJsonNull)
                     parsed.dmAlpha
@@ -1158,7 +1175,11 @@ fun sanitizeGlobalCinemaPrefs(g: GlobalCinemaPrefs): GlobalCinemaPrefs =
         envTint = g.envTint,
         pureBlack = g.pureBlack,
         pureBlackHideHands = g.pureBlackHideHands,
-        corner = g.corner.coerceIn(0, 2),
+        grandCinema = g.pureBlack && g.grandCinema,
+        cinemaRow = g.cinemaRow.takeIf { it in 0..2 } ?: 1,
+        cinemaBalcony = g.cinemaBalcony,
+        dynamicCinemaLight = g.dynamicCinemaLight,
+        corner = g.corner.coerceIn(0, SQUARE_CORNER_LEVEL),
         dmMode = g.dmMode.coerceIn(0, 2),
         dmPosition = g.dmPosition.coerceIn(0, 1),
         dmDepth = clampFinite(g.dmDepth, 0f, 0f, 24f),
@@ -1202,6 +1223,10 @@ fun extractGlobalCinemaPrefs(
             envTint = p.envTint,
             pureBlack = p.pureBlack,
             pureBlackHideHands = p.pureBlackHideHands,
+            grandCinema = p.grandCinema,
+            cinemaRow = p.cinemaRow,
+            cinemaBalcony = p.cinemaBalcony,
+            dynamicCinemaLight = p.dynamicCinemaLight,
             corner = p.corner,
             dmMode = p.dmMode,
             dmPosition = p.dmPosition,
@@ -1279,6 +1304,10 @@ fun applyGlobalCinemaPrefs(
         envTint = g.envTint,
         pureBlack = g.pureBlack,
         pureBlackHideHands = g.pureBlackHideHands,
+        grandCinema = g.grandCinema,
+        cinemaRow = g.cinemaRow,
+        cinemaBalcony = g.cinemaBalcony,
+        dynamicCinemaLight = g.dynamicCinemaLight,
         corner = g.corner,
         autoPlayNext = g.autoPlayNext,
         autoPauseOnDoff = g.autoPauseOnDoff,
