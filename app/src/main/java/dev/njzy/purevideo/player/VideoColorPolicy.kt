@@ -73,6 +73,38 @@ fun shouldUseDolbyVisionFp16(hdrInfo: HdrColorInfo): Boolean =
 fun shouldUseDolbyVisionScrgbLinear(hdrInfo: HdrColorInfo): Boolean =
     shouldUseDolbyVisionFp16(hdrInfo) && hdrInfo.decodedOutputBt2020
 
+/** Pixel buffer size for an Eyes.kt `SurfaceRenderTexture`. */
+data class VideoSurfaceSize(
+    val width: Int,
+    val height: Int,
+)
+
+/**
+ * Resolves the explicit `SurfaceRenderTexture(width, height, 3)` allocation size for `Eyes.kt`
+ * when GPU spatial effects (ambient glow, edge feathering, auto-crop) or GPU tone-mapping are
+ * active.
+ *
+ * PICO Spatial SDK `6.3.4`'s no-arg `SurfaceRenderTexture()` hardcodes a `1920×1080` buffer,
+ * which silently downscales 4K playback to 1080p whenever `Eyes.kt` is inserted.
+ *
+ * - For `<= 1920×1080` (landscape or portrait) or invalid dimensions (`< 16`), returns `null` so
+ *   callers continue using default `SurfaceRenderTexture()` with zero extra overhead.
+ * - Above 1080p, preserves the original aspect ratio and caps at `4096` (long side) × `2160`
+ *   (short side) so 4K (`3840×2160`, `4096×2160`, `3840×1600`, portrait `2160×3840`) keeps native
+ *   clarity while 8K is proportionally capped to avoid oversized FP16 FBO allocations.
+ * - Both dimensions are aligned to even numbers and coerced to at least `16`.
+ */
+fun resolveEyesSurfaceSize(videoW: Int, videoH: Int): VideoSurfaceSize? {
+    if (videoW < 16 || videoH < 16) return null
+    val longSide = maxOf(videoW, videoH)
+    val shortSide = minOf(videoW, videoH)
+    if (longSide <= 1920 && shortSide <= 1080) return null
+    val scale = maxOf(1f, longSide / 4096f, shortSide / 2160f)
+    val width = (kotlin.math.round(videoW / scale).toInt() and 1.inv()).coerceAtLeast(16)
+    val height = (kotlin.math.round(videoH / scale).toInt() and 1.inv()).coerceAtLeast(16)
+    return VideoSurfaceSize(width = width, height = height)
+}
+
 /** Pure-JVM pixel rectangle matching Android `android.graphics.Rect(left, top, right, bottom)`. */
 data class VideoPixelRect(
     val left: Int,

@@ -74,6 +74,7 @@ import dev.njzy.purevideo.player.HdrColorInfo
 import dev.njzy.purevideo.player.ShaderTransfer
 import dev.njzy.purevideo.player.ToneMapDecision
 import dev.njzy.purevideo.player.computeVideoTrimMarginRect
+import dev.njzy.purevideo.player.resolveEyesSurfaceSize
 import dev.njzy.purevideo.player.shouldBypassEyesForHdrPassthrough
 import dev.njzy.purevideo.player.shouldUseDolbyVisionFp16
 import dev.njzy.purevideo.player.shouldUseDolbyVisionScrgbLinear
@@ -481,6 +482,15 @@ fun Screen(
                     !aiStereoActive &&
                     !bypassEyesForHdrPassthrough &&
                     (hasActiveSpatialEffectsForEyes || toneMapDecision.needsEyesForColor)
+            val eyesSurfaceSize =
+                if (needsMedia3Processor && !isMvc3d && !aiStereoActive) {
+                    resolveEyesSurfaceSize(videoW, videoH)
+                } else {
+                    null
+                }
+            var eyesSurfaceSizeFallback by remember(videoW, videoH) { mutableStateOf(false) }
+            val activeEyesSurfaceSize =
+                if (needsMedia3Processor && !eyesSurfaceSizeFallback) eyesSurfaceSize else null
             val transparentVideo =
                 shouldUseTransparentVideoMaterial(
                     isMvc3d = isMvc3d || aiStereoActive,
@@ -535,6 +545,7 @@ fun Screen(
                 surfaceModeKey,
                 aiStereoActive,
                 needsMedia3Processor,
+                activeEyesSurfaceSize,
                 needsEyesSwap,
                 transparentVideo,
                 isMvc3d,
@@ -620,6 +631,7 @@ fun Screen(
                 }
 
                 DisposableEffect(videoEntity) {
+                    var disposed = false
                     var texture: SurfaceRenderTexture? = null
                     var surface: Surface? = null
                     var eyes: Eyes? = null
@@ -667,10 +679,18 @@ fun Screen(
                                     .format(cornerRadiusMeter),
                             )
                             // Pre-size 3D MVC and AI 2D-to-3D Full-Width SBS SurfaceRenderTexture (3840x1080, 3 buffers)
-                            // from Frame 0 so each eye receives full horizontal clarity without surface recreation.
+                            // from Frame 0; size >1080p Eyes.kt surfaces up to 4K so spatial effects preserve 4K clarity.
                             val srt =
-                                if (isMvc3d || aiStereoActive) SurfaceRenderTexture(3840, 1080, 3)
-                                else SurfaceRenderTexture()
+                                when {
+                                    isMvc3d || aiStereoActive -> SurfaceRenderTexture(3840, 1080, 3)
+                                    activeEyesSurfaceSize != null ->
+                                        SurfaceRenderTexture(
+                                            activeEyesSurfaceSize.width,
+                                            activeEyesSurfaceSize.height,
+                                            3,
+                                        )
+                                    else -> SurfaceRenderTexture()
+                                }
                             texture = srt
                             srt.toGlobal()
                             material.bindSurfaceRenderTexture(srt)
@@ -786,6 +806,7 @@ fun Screen(
                                 "PureVideoColor",
                                 "Surface pipeline ready mode=$colorMode hdr=${hdrColor.isHdr} " +
                                     "bypassEyes=$bypassEyesForHdrPassthrough needsEyes=$needsMedia3Processor " +
+                                    "eyesSurface=${activeEyesSurfaceSize?.let { "${it.width}x${it.height}" } ?: "default"} " +
                                     "pureBlackVignette=$usePureBlackZeroCopyVignette zeroCopyTrim=$canUseZeroCopyTrimMargin " +
                                     "shaderTransfer=$shaderTransfer hdrPassthroughTransfer=$hdrPassthroughTransfer " +
                                     "dvFp16=$useDolbyVisionFp16 dvBt2020Scrgb=$useDolbyVisionBt2020Scrgb",
@@ -832,8 +853,8 @@ fun Screen(
                                         output = srf,
                                         stereoLayout = stereoLayoutInt,
                                         swapEyes = needsEyesSwap,
-                                        w = videoW.coerceAtLeast(16),
-                                        h = videoH.coerceAtLeast(16),
+                                        w = activeEyesSurfaceSize?.width ?: videoW.coerceAtLeast(16),
+                                        h = activeEyesSurfaceSize?.height ?: videoH.coerceAtLeast(16),
                                         initialFeather = featherNorm,
                                         initialCorner = cornerNorm,
                                         initialSampleAmbient = glowActive || envTintActive,
@@ -856,7 +877,20 @@ fun Screen(
                                         onAmbientField = { field -> rawAmbientFieldRef.set(field) },
                                         onDetectedBars = onDetectedBars,
                                     ) {
-                                        if (it == null) failed() else activeSurface = it
+                                        if (disposed) return@Eyes
+                                        if (it == null) {
+                                            if (activeEyesSurfaceSize != null && !eyesSurfaceSizeFallback) {
+                                                Log.w(
+                                                    "PureVideoColor",
+                                                    "High-res Eyes init failed for ${activeEyesSurfaceSize.width}x${activeEyesSurfaceSize.height}, falling back to default SurfaceRenderTexture",
+                                                )
+                                                eyesSurfaceSizeFallback = true
+                                            } else {
+                                                failed()
+                                            }
+                                        } else {
+                                            activeSurface = it
+                                        }
                                     }
                                 eyesRef[0] = eyes
                             } else {
@@ -865,9 +899,21 @@ fun Screen(
                                 activeSurface = srf
                             }
                         }
-                        .onFailure { failed() }
+                        .onFailure { err ->
+                            if (!disposed && activeEyesSurfaceSize != null && !eyesSurfaceSizeFallback) {
+                                Log.w(
+                                    "PureVideoColor",
+                                    "High-res SurfaceRenderTexture(${activeEyesSurfaceSize.width}x${activeEyesSurfaceSize.height}) failed, falling back to default SurfaceRenderTexture",
+                                    err,
+                                )
+                                eyesSurfaceSizeFallback = true
+                            } else if (!disposed) {
+                                failed()
+                            }
+                        }
 
                     onDispose {
+                        disposed = true
                         activeSurface = null
                         entityInScene = false
                         ready(null)

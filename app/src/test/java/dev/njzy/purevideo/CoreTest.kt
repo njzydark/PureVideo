@@ -141,6 +141,7 @@ import dev.njzy.purevideo.player.SpatialAudioTier
 import dev.njzy.purevideo.player.SubtitleCharset
 import dev.njzy.purevideo.player.TransferSpeedMeter
 import dev.njzy.purevideo.player.VideoResolutionTracker
+import dev.njzy.purevideo.player.VideoSurfaceSize
 import dev.njzy.purevideo.player.analyzeVideoColor
 import dev.njzy.purevideo.player.classifyAudioSyncAction
 import dev.njzy.purevideo.player.formatVideoResolutionBadge
@@ -184,6 +185,7 @@ import dev.njzy.purevideo.ui.stepHeroCarouselIndex
 import dev.njzy.purevideo.ui.SpatialScrubGeometry
 import dev.njzy.purevideo.ui.resolveControlBarFadeSpec
 import dev.njzy.purevideo.player.computeVideoTrimMarginRect
+import dev.njzy.purevideo.player.resolveEyesSurfaceSize
 import dev.njzy.purevideo.player.resolveToneMapPipeline
 import dev.njzy.purevideo.player.shouldBypassEyesForHdrPassthrough
 import dev.njzy.purevideo.player.shouldRequestCodecSdrToneMap
@@ -9759,5 +9761,46 @@ class CoreTest {
         } finally {
             root.deleteRecursively()
         }
+    }
+
+    @Test
+    fun eyesSurfaceSizeScalesAbove1080pUpTo4kAndCaps8k() {
+        // Invalid dimensions -> null (default SurfaceRenderTexture)
+        assertNull(resolveEyesSurfaceSize(0, 0))
+        assertNull(resolveEyesSurfaceSize(-3840, 2160))
+        assertNull(resolveEyesSurfaceSize(15, 2160))
+        assertNull(resolveEyesSurfaceSize(3840, 15))
+
+        // 1080p and below (landscape & portrait) -> null (zero extra allocation)
+        assertNull(resolveEyesSurfaceSize(1280, 720))
+        assertNull(resolveEyesSurfaceSize(1920, 1080))
+        assertNull(resolveEyesSurfaceSize(1080, 1920))
+        assertNull(resolveEyesSurfaceSize(1920, 800))
+
+        // 1440p -> native size
+        assertEquals(VideoSurfaceSize(2560, 1440), resolveEyesSurfaceSize(2560, 1440))
+
+        // 4K 16:9, 4K DCI, 4K 2.39:1 widescreen, portrait 4K -> native size
+        assertEquals(VideoSurfaceSize(3840, 2160), resolveEyesSurfaceSize(3840, 2160))
+        assertEquals(VideoSurfaceSize(4096, 2160), resolveEyesSurfaceSize(4096, 2160))
+        assertEquals(VideoSurfaceSize(3840, 1600), resolveEyesSurfaceSize(3840, 1600))
+        assertEquals(VideoSurfaceSize(2160, 3840), resolveEyesSurfaceSize(2160, 3840))
+
+        // 8K (16:9, DCI, 2.40:1, portrait) -> proportionally capped to 4K bounds & even-aligned
+        assertEquals(VideoSurfaceSize(3840, 2160), resolveEyesSurfaceSize(7680, 4320))
+        assertEquals(VideoSurfaceSize(4096, 2160), resolveEyesSurfaceSize(8192, 4320))
+        val scope8k = resolveEyesSurfaceSize(7680, 3200)!!
+        assertEquals(4096, scope8k.width)
+        assertEquals(1706, scope8k.height)
+        assertEquals(0, scope8k.width % 2)
+        assertEquals(0, scope8k.height % 2)
+        assertEquals(VideoSurfaceSize(2160, 3840), resolveEyesSurfaceSize(4320, 7680))
+
+        // Odd >1080p dimensions -> even-aligned and >= 16
+        val odd4k = resolveEyesSurfaceSize(3841, 1601)!!
+        assertEquals(VideoSurfaceSize(3840, 1600), odd4k)
+        val extremeThin = resolveEyesSurfaceSize(10000, 16)!!
+        assertEquals(4096, extremeThin.width)
+        assertEquals(16, extremeThin.height)
     }
 }
