@@ -4525,13 +4525,6 @@ fun WindowContainerScope.HomePage() {
                             .silentClick("关闭更多媒体库") { l.navOverflowOpen = false }
                     )
                 }
-                if (dualWindowSession && t != null && l.sheet.isEmpty() && l.error.isEmpty()) {
-                    BrowseNowPlayingPill(
-                        title = t.item.name,
-                        onReturnToCinema = { CinemaWindowHub.returnToCinemaFromBrowse(ctx, navigator) },
-                        modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 22.dp),
-                    )
-                }
             }
         } else {
             key(t) { Cinema(l, t) }
@@ -4551,84 +4544,5 @@ fun WindowContainerScope.HomePage() {
 
         if (l.sheet != "" || l.error != "") Dialogs(l, local)
     }
-    }
-}
-
-/**
- * Restrained floating now-playing capsule shown at the bottom of Browse while the independent
- * Cinema window is playing — keeps the 3-island TopNavBar 100% untouched.
- */
-@Composable
-private fun BrowseNowPlayingPill(
-    title: String,
-    onReturnToCinema: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val capsuleShape = CircleShape
-    val group = remember { SpatialHoverEffectGroup.obtain() }
-    Box(
-        modifier
-            .height(44.dp)
-            .spatialHoverEffectGroup(group)
-            .silentClick("正在播放 · 回到影院") { onReturnToCinema() }
-            .spatialHoverEffect {
-                animation(tween(durationMillis = 150, easing = FastOutSlowInEasing)) {
-                    scale(if (it.isActive) 1.035f else 1f)
-                }
-            }
-            .frostedGlassIsland(capsuleShape, PVColors.navIslandGradient),
-        contentAlignment = Alignment.Center,
-    ) {
-        Box(
-            Modifier.matchParentSize()
-                .spatialHoverEffect {
-                    animation(tween(durationMillis = 140, easing = FastOutSlowInEasing)) {
-                        alpha(if (it.isActive) 1f else 0f)
-                    }
-                }
-                .clip(capsuleShape)
-                .background(Color.White.copy(alpha = 0.12f))
-        )
-        Row(
-            Modifier.padding(start = 16.dp, end = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(9.dp),
-        ) {
-            Box(
-                Modifier.size(7.dp)
-                    .clip(CircleShape)
-                    .background(PVColors.accent)
-            )
-            PVText(
-                text = "正在播放 · $title",
-                style =
-                    PicoTheme.typography.labelLarge.copy(
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                    ),
-                color = PVColors.textPrimary,
-                maxLines = 1,
-                modifier = Modifier.widthIn(max = 260.dp),
-            )
-            Box(
-                Modifier.height(26.dp)
-                    .clip(CircleShape)
-                    .background(Color.White.copy(alpha = 0.14f))
-                    .border(0.75.dp, Color.White.copy(alpha = 0.24f), CircleShape)
-                    .padding(horizontal = 11.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                PVText(
-                    text = "回到影院",
-                    style =
-                        PicoTheme.typography.labelMedium.copy(
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        ),
-                    color = Color.White,
-                    maxLines = 1,
-                )
-            }
-        }
     }
 }
