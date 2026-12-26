@@ -30,11 +30,16 @@ import dev.njzy.purevideo.ui.ShortcutKeyInput
 import dev.njzy.purevideo.ui.WINDOW_SCOPE_BROWSE
 import dev.njzy.purevideo.ui.WINDOW_SCOPE_CINEMA
 import dev.njzy.purevideo.ui.WingClearancePlan
+import dev.njzy.purevideo.ui.TargetWindowSize
+import dev.njzy.purevideo.ui.WindowResizeLockMode
 import dev.njzy.purevideo.ui.computeBottomControlBarWidthDp
 import dev.njzy.purevideo.ui.computeFittedVideoRect
 import dev.njzy.purevideo.ui.computePlayerAugmentOffsets
 import dev.njzy.purevideo.ui.computeSideWingHeightDp
 import dev.njzy.purevideo.ui.computeSideWingYawDegrees
+import dev.njzy.purevideo.ui.computeTargetPlayerWindowSize
+import dev.njzy.purevideo.ui.hasWindowResizeConverged
+import dev.njzy.purevideo.ui.resolveWindowResizePlan
 import dev.njzy.purevideo.ui.isSameEntryAsActiveTarget
 import dev.njzy.purevideo.ui.isSamePlaybackTarget
 import dev.njzy.purevideo.ui.resolveBrowseSummonWingClearance
@@ -597,5 +602,39 @@ class CinemaMultiWindowTest {
         assertEquals(640f, computeBottomControlBarWidthDp(0f, hasEpisodeSeries = true), 0.001f)
         assertEquals(704f, computeBottomControlBarWidthDp(Float.POSITIVE_INFINITY, hasEpisodeSeries = false), 0.001f)
         assertEquals(704f, computeBottomControlBarWidthDp(Float.POSITIVE_INFINITY, hasEpisodeSeries = true), 0.001f)
+    }
+
+    @Test
+    fun cinemaWindowConvergesTightlyFor3840x1608WidescreenWithZeroVerticalGap() {
+        val aspect239 = 3840f / 1608f // 2.3880597 (~2.39:1 Cinemascope)
+        val target = computeTargetPlayerWindowSize(preferredWidthDp = 1600, videoAspect = aspect239)
+        assertEquals(TargetWindowSize(1600, 670), target)
+
+        // Transitioning an already-open 1600x900 UniformResizable CinemaWindow to 3840x1608
+        // MUST unlock NonUniformResizable first, resize to 1600x670, then re-lock UniformResizable.
+        val plan =
+            resolveWindowResizePlan(
+                isPlayer = true,
+                shouldApply = true,
+                forcePreset = false,
+                returningToBrowse = false,
+                actualWidthDp = 1600,
+                actualHeightDp = 900,
+                targetWidthDp = target.widthDp,
+                targetHeightDp = target.heightDp,
+                currentLockMode = WindowResizeLockMode.UNIFORM,
+            )
+        assertTrue(plan.shouldResize)
+        assertTrue(plan.unlockBeforeResize)
+        assertEquals(WindowResizeLockMode.UNIFORM, plan.finalLockMode)
+
+        // Once WorldSpace settles at 1600x670, convergence succeeds with zero vertical letterbox gap
+        assertTrue(hasWindowResizeConverged(1600, 670, target.widthDp, target.heightDp))
+        val fitted = computeFittedVideoRect(1600f, 670f, rawRatio = aspect239)
+        assertEquals(1600f, fitted.width, 0.5f)
+        assertEquals(670f, fitted.height, 0.5f)
+        assertEquals(0f, fitted.top, 0.5f)
+        val offsets = computePlayerAugmentOffsets(1600f, 670f, fitted)
+        assertEquals(14f, offsets.bottomBarOffsetY, 0.5f)
     }
 }

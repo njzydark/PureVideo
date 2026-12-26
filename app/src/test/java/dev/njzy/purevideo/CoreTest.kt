@@ -162,6 +162,7 @@ import dev.njzy.purevideo.player.planSpatialAudio
 import dev.njzy.purevideo.player.refreshPlaybackTarget
 import dev.njzy.purevideo.ui.ActiveStageKind
 import dev.njzy.purevideo.ui.GlowRenderAction
+import dev.njzy.purevideo.ui.PhotonGlowBitmapRenderer
 import dev.njzy.purevideo.ui.PhotonGlowRenderGate
 import dev.njzy.purevideo.ui.resolvePlayerKeepAliveKey
 import dev.njzy.purevideo.ui.shouldUpdatePlayerVideoAspect
@@ -207,6 +208,7 @@ import dev.njzy.purevideo.ui.extractAmbientFieldFromRgba
 import dev.njzy.purevideo.ui.computeDanmakuPlacement
 import dev.njzy.purevideo.ui.computeEnvironmentDomeRgba
 import dev.njzy.purevideo.ui.computeFittedVideoRect
+import dev.njzy.purevideo.ui.computeGlowHaloDp
 import dev.njzy.purevideo.ui.computeGlowHaloMeters
 import dev.njzy.purevideo.ui.computeGlowMarginDp
 import dev.njzy.purevideo.ui.computeHeroAtmosphereRgb
@@ -214,10 +216,12 @@ import dev.njzy.purevideo.ui.computeManualVerticalCrop
 import dev.njzy.purevideo.ui.computePgsCueRect
 import dev.njzy.purevideo.ui.computePhotonGlowEmission
 import dev.njzy.purevideo.ui.computePhotonGlowGain
+import dev.njzy.purevideo.ui.computePhotonGlowOuterEnvelope
 import dev.njzy.purevideo.ui.computePhotonGlowRoundedOutDist
 import dev.njzy.purevideo.ui.computeVideoPanelCornerRadiusMeter
 import dev.njzy.purevideo.ui.cornerNormForLevel
 import dev.njzy.purevideo.ui.featherNormForLevel
+import dev.njzy.purevideo.ui.PHOTON_GLOW_DEAD_AIR_SCALE
 import dev.njzy.purevideo.ui.PLAYER_CAPTION_BAR_IDLE_HIDE_DELAY_MS
 import dev.njzy.purevideo.ui.WINDOW_RESIZE_UNLOCK_SETTLE_MS
 import dev.njzy.purevideo.ui.WindowResizeLockMode
@@ -4289,6 +4293,163 @@ class CoreTest {
     }
 
     @Test
+    fun photonGlowDeadAirTrimPreservesLegacyEquivalenceAndZeroBorder() {
+        // 1. Disabled / zero-intensity returns exact 0 dp
+        assertEquals(0f, computeGlowHaloDp(1600f, 900f, glowActive = false, glow = 0.72f), 1e-4f)
+        assertEquals(0f, computeGlowHaloDp(1600f, 900f, glowActive = true, glow = 0.0f), 1e-4f)
+        assertEquals(0.56f, PHOTON_GLOW_DEAD_AIR_SCALE, 1e-6f)
+
+        // 2. Across all 4 aspect ratios & intensities (5% / 72% / 100%), halo equals exact legacy * 0.56f
+        val aspectCases =
+            listOf(
+                1600f to 900f,  // 16:9 standard cinema
+                1600f to 670f,  // 2.39:1 Cinemascope (3840x1608)
+                1000f to 562f,  // compact 16:9
+                506f to 900f,   // 9:16 portrait
+            )
+        val intensities = listOf(0.05f, 0.72f, 1.0f)
+        for ((vw, vh) in aspectCases) {
+            var prevHalo = 0f
+            for (s in intensities) {
+                val expectedLegacy = (minOf(vw, vh).coerceAtLeast(120f) * (0.28f + 0.30f * s)).coerceIn(64f, 400f)
+                val expectedTrimmed = expectedLegacy * PHOTON_GLOW_DEAD_AIR_SCALE
+                val halo = computeGlowHaloDp(vw, vh, glowActive = true, glow = s)
+                assertEquals("Halo for ${vw}x${vh} @ $s must equal legacy * 0.56f", expectedTrimmed, halo, 1e-4f)
+                assertTrue("Halo must stay in [35.84, 224.0] dp, got $halo", halo in 35.84f..224.0f)
+                assertTrue("Halo must be monotonic with intensity ($halo >= $prevHalo)", halo >= prevHalo - 1e-4f)
+                prevHalo = halo
+            }
+        }
+        // Spot-check key physical dimensions & clamps (dead air cut by 44% on all 4 sides)
+        assertEquals(224.0f, computeGlowHaloDp(1600f, 900f, glowActive = true, glow = 0.72f), 0.01f)
+        assertEquals(224.0f, computeGlowHaloDp(1600f, 900f, glowActive = true, glow = 1.0f), 0.01f)
+        assertEquals(186.10f, computeGlowHaloDp(1600f, 670f, glowActive = true, glow = 0.72f), 0.05f)
+        assertEquals(156.10f, computeGlowHaloDp(1000f, 562f, glowActive = true, glow = 0.72f), 0.05f)
+        assertEquals(140.55f, computeGlowHaloDp(506f, 900f, glowActive = true, glow = 0.72f), 0.05f)
+        assertEquals(35.84f, computeGlowHaloDp(320f, 180f, glowActive = true, glow = 0.05f), 0.01f)
+
+        // 3. Outer envelope matches legacy quintic 1:1 for outDist <= 0.80 and hits exact 0.0f at outDist >= 0.95
+        for (d in listOf(0.0f, 0.20f, 0.40f, 0.60f, 0.80f)) {
+            val dLegacy = d * PHOTON_GLOW_DEAD_AIR_SCALE
+            val envT = ((0.86f - dLegacy) / 0.86f).coerceIn(0f, 1f)
+            val legacyEnv = envT * envT * envT * (envT * (envT * 6f - 15f) + 10f) * (0.28f + 0.72f * envT)
+            assertEquals("Envelope at outDist=$d must match legacy at dLegacy=$dLegacy 1:1", legacyEnv, computePhotonGlowOuterEnvelope(d), 1e-5f)
+        }
+        assertTrue("Smooth safety taper at outDist=0.875 must stay strictly between 0 and outDist=0.80", computePhotonGlowOuterEnvelope(0.875f) in 0.05f..computePhotonGlowOuterEnvelope(0.80f))
+        assertEquals(0f, computePhotonGlowOuterEnvelope(0.95f), 1e-6f)
+        assertEquals(0f, computePhotonGlowOuterEnvelope(0.98f), 1e-6f)
+        assertEquals(0f, computePhotonGlowOuterEnvelope(1.00f), 1e-6f)
+
+        // 4. Full 128x72 pixel verification at BOTH 72% (default) and 100% intensity across all 4 aspect ratios
+        val vividField =
+            AmbientField(
+                FloatArray(AmbientField.FLOAT_COUNT) { idx ->
+                    when (idx % 3) {
+                        0 -> 0.95f
+                        1 -> 0.55f
+                        else -> 0.15f
+                    }
+                },
+                Rgb(0.95f, 0.55f, 0.15f),
+            )
+        val renderer = PhotonGlowBitmapRenderer()
+        for (intensity in listOf(0.72f, 1.0f)) {
+            for ((vw, vh) in aspectCases) {
+                val halo = computeGlowHaloDp(vw, vh, glowActive = true, glow = intensity)
+                val padX = (halo / (vw + halo * 2f)).coerceIn(0.04f, 0.40f)
+                val padY = (halo / (vh + halo * 2f)).coerceIn(0.04f, 0.40f)
+                val asp = vw / vh
+                val pixels =
+                    renderer.renderPixels(
+                        field = vividField,
+                        intensity = intensity,
+                        padXFrac = padX,
+                        padYFrac = padY,
+                        aspect = asp,
+                        cornerNorm = cornerNormForLevel(0),
+                        featherNorm = featherNormForLevel(2),
+                    )
+                assertNotNull("Rendered glow pixels must be non-null for ${vw}x${vh} @ $intensity", pixels)
+                val pxArr = pixels!!
+                val w = renderer.bufW
+                val h = renderer.bufH
+
+                // (a) Every pixel on all 4 outermost edges MUST have EXACT alpha == 0 (zero hard border!)
+                for (x in 0 until w) {
+                    assertEquals("Top border x=$x must be transparent (${vw}x${vh}@$intensity)", 0, pxArr[x] ushr 24)
+                    assertEquals("Bottom border x=$x must be transparent (${vw}x${vh}@$intensity)", 0, pxArr[(h - 1) * w + x] ushr 24)
+                }
+                for (y in 0 until h) {
+                    assertEquals("Left border y=$y must be transparent (${vw}x${vh}@$intensity)", 0, pxArr[y * w] ushr 24)
+                    assertEquals("Right border y=$y must be transparent (${vw}x${vh}@$intensity)", 0, pxArr[y * w + (w - 1)] ushr 24)
+                }
+
+                // (b) Every pixel with outDist >= 0.95 MUST also have EXACT alpha == 0, while mid-outer ring
+                //     (outDist in 0.40..0.60, mapping to legacy 0.22..0.34) preserves rich legacy bloom energy
+                val innerW = 1f - 2f * padX
+                val innerH = 1f - 2f * padY
+                var midOuterSum = 0f
+                var midOuterCount = 0
+                var midOuterPeak = 0f
+                for (y in 0 until h) {
+                    val vRaw = ((y + 0.5f) / h - padY) / innerH
+                    for (x in 0 until w) {
+                        val uRaw = ((x + 0.5f) / w - padX) / innerW
+                        val d =
+                            computePhotonGlowRoundedOutDist(
+                                uRaw = uRaw,
+                                vRaw = vRaw,
+                                padXFrac = padX,
+                                padYFrac = padY,
+                                aspect = asp,
+                                cornerNorm = cornerNormForLevel(0),
+                                featherNorm = featherNormForLevel(2),
+                            )
+                        val alphaF = (pxArr[y * w + x] ushr 24) / 255f
+                        if (d >= 0.95f) {
+                            assertEquals("outDist=$d >= 0.95 at ($x,$y) must have alpha == 0", 0, pxArr[y * w + x] ushr 24)
+                        } else if (d in 0.40f..0.60f) {
+                            midOuterSum += alphaF
+                            midOuterCount++
+                            if (alphaF > midOuterPeak) midOuterPeak = alphaF
+                        }
+                    }
+                }
+                assertTrue("Expected mid-outer samples for ${vw}x${vh} @ $intensity", midOuterCount > 0)
+                val midOuterMean = midOuterSum / midOuterCount
+                val minMean = if (intensity >= 0.99f) 0.14f else 0.10f
+                val minPeak = if (intensity >= 0.99f) 0.22f else 0.16f
+                assertTrue(
+                    "Mid-outer ring (outDist 0.40..0.60) mean alpha must stay rich (>=$minMean) for ${vw}x${vh} @ $intensity, got $midOuterMean",
+                    midOuterMean >= minMean,
+                )
+                assertTrue(
+                    "Mid-outer ring (outDist 0.40..0.60) peak alpha must stay rich (>=$minPeak) for ${vw}x${vh} @ $intensity, got $midOuterPeak",
+                    midOuterPeak >= minPeak,
+                )
+
+                // (c) Symmetric 4-edge bloom check at mid-outer band (outDist ~ 0.45, i.e., 55% inward from outer edge)
+                val midX = w / 2
+                val midY = h / 2
+                val yAboveVideo = ((padY * 0.55f) * h).toInt().coerceIn(1, h - 2)
+                val yBelowVideo = ((1f - padY * 0.55f) * h).toInt().coerceIn(1, h - 2)
+                val xLeftVideo = ((padX * 0.55f) * w).toInt().coerceIn(1, w - 2)
+                val xRightVideo = ((1f - padX * 0.55f) * w).toInt().coerceIn(1, w - 2)
+                val topAlpha = (pxArr[yAboveVideo * w + midX] ushr 24) / 255f
+                val botAlpha = (pxArr[yBelowVideo * w + midX] ushr 24) / 255f
+                val leftAlpha = (pxArr[midY * w + xLeftVideo] ushr 24) / 255f
+                val rightAlpha = (pxArr[midY * w + xRightVideo] ushr 24) / 255f
+                assertTrue("Top mid-outer ring must stay luminous (>0.12) for ${vw}x${vh}@$intensity, got $topAlpha", topAlpha > 0.12f)
+                assertTrue("Bottom mid-outer ring must stay luminous (>0.12) for ${vw}x${vh}@$intensity, got $botAlpha", botAlpha > 0.12f)
+                assertTrue("Left mid-outer ring must stay luminous (>0.12) for ${vw}x${vh}@$intensity, got $leftAlpha", leftAlpha > 0.12f)
+                assertTrue("Right mid-outer ring must stay luminous (>0.12) for ${vw}x${vh}@$intensity, got $rightAlpha", rightAlpha > 0.12f)
+                assertEquals("Top & bottom halos must be symmetric", topAlpha, botAlpha, 0.08f)
+                assertEquals("Left & right halos must be symmetric", leftAlpha, rightAlpha, 0.08f)
+            }
+        }
+    }
+
+    @Test
     fun authReaderRandomSeekProbesAvoidPrefetchStorm() {
         val totalSize = 16L * 1024L * 1024L // 16 MiB virtual ISO
         val requestRanges = java.util.Collections.synchronizedList(mutableListOf<Long>())
@@ -5762,7 +5923,8 @@ class CoreTest {
             )
         )
 
-        // 4. Transition delay: active tap hide is immediate (0ms), idle fade waits 2200ms to match gazeHoldControlVisibility
+        // 4. Transition delay: both explicit hide and idle fade return 0ms so AutomaticHide (~3s) runs in parallel
+        assertEquals(0L, PLAYER_CAPTION_BAR_IDLE_HIDE_DELAY_MS)
         assertEquals(
             0L,
             resolvePlayerCaptionBarTransitionDelayMs(
@@ -5773,7 +5935,7 @@ class CoreTest {
             ),
         )
         assertEquals(
-            PLAYER_CAPTION_BAR_IDLE_HIDE_DELAY_MS,
+            0L,
             resolvePlayerCaptionBarTransitionDelayMs(
                 targetVisible = false,
                 controlsVisible = true,

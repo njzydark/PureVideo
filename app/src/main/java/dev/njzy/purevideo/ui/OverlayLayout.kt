@@ -53,9 +53,21 @@ fun computeGlowHaloMeters(
 }
 
 /**
- * Spatial Augment halo extension (dp per side) around the video window for unclipped behind-screen
- * Photon ambient glow on PICO OS 6 (where SpatialView entities inside WindowContainer are clipped
- * to WindowContainer bounds, while an Augment behind the window extends freely into space).
+ * Dead-air trim scale for the symmetric behind-screen PhotonGlow Augment canvas:
+ * Legacy (`ba54b91`) glow reaches `alpha <= 0.01..0.000` for `outDist in [0.56, 1.00]`, so
+ * trimming the outer 44% invisible dead air (`0.56f`) cuts 123–176 dp of empty transparent padding
+ * per side while keeping physical-dp glow luminance, spread, and blur 1:1 identical via exact
+ * coordinate equivalence in [PhotonGlowBitmapRenderer].
+ */
+const val PHOTON_GLOW_DEAD_AIR_SCALE = 0.56f
+
+/**
+ * Dead-air-trimmed symmetric spatial Augment halo extension (dp per side) around the video window
+ * for unclipped behind-screen Photon ambient glow on PICO OS 6.
+ *
+ * Preserves the exact legacy ratio curve (`[64, 400] dp`) scaled by [PHOTON_GLOW_DEAD_AIR_SCALE]
+ * (`[35.84, 224.0] dp`) so visible bloom matches legacy `ba54b91` 1:1 in physical dp while
+ * eliminating 44% outer transparent dead air and keeping all 4 sides strictly symmetric.
  */
 fun computeGlowHaloDp(
     videoWidthDp: Float,
@@ -67,7 +79,8 @@ fun computeGlowHaloDp(
     val s = glow.coerceIn(0f, 1f)
     if (s <= 0.01f) return 0f
     val base = min(videoWidthDp, videoHeightDp).coerceAtLeast(120f)
-    return (base * (0.28f + 0.30f * s)).coerceIn(64f, 400f)
+    val legacyHalo = (base * (0.28f + 0.30f * s)).coerceIn(64f, 400f)
+    return legacyHalo * PHOTON_GLOW_DEAD_AIR_SCALE
 }
 
 /**
@@ -394,7 +407,8 @@ fun evaluateDraggedPlayerWindow(
     )
 }
 
-const val PLAYER_CAPTION_BAR_IDLE_HIDE_DELAY_MS = 2_200L
+// PICO OS 6 CaptionBarType.AutomaticHide 自身已内置约 3 秒隐藏倒计时，将其与我们底栏 2.2 秒眼控淡出缓冲并行运行而非串行叠加，避免系统底栏在播放控条消失后还额外滞留 3 秒。
+const val PLAYER_CAPTION_BAR_IDLE_HIDE_DELAY_MS = 0L
 const val WINDOW_RESIZE_UNLOCK_SETTLE_MS = 35L
 const val WINDOW_RESIZE_CONVERGENCE_TOLERANCE_DP = 16
 const val WINDOW_RESIZE_MATCH_TOLERANCE_DP = 12
@@ -432,8 +446,9 @@ fun resolvePlayerCaptionBarVisible(
 /**
  * Returns the hide delay (ms) before switching CaptionBar to `AutomaticHide`:
  * - Explicit user hide (`!controlsVisible`) or locked hide -> `0L` (immediate).
- * - Idle playback auto-fade (`controlsVisible && barIdle && !locked`) -> `2_200L` to stay in
- *   step with `gazeHoldControlVisibility`'s compositor fade-out buffer.
+ * - Idle playback auto-fade (`controlsVisible && barIdle && !locked`) -> [PLAYER_CAPTION_BAR_IDLE_HIDE_DELAY_MS]
+ *   (`0L`) so PICO OS 6 `CaptionBarType.AutomaticHide`'s built-in ~3 s countdown runs in parallel
+ *   with our 2.2 s gaze fade-out buffer instead of stacking serially.
  * - Showing (`targetVisible == true`) -> `0L` (immediate).
  */
 fun resolvePlayerCaptionBarTransitionDelayMs(

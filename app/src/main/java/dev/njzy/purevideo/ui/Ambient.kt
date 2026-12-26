@@ -54,6 +54,7 @@ import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -970,7 +971,7 @@ fun computePhotonGlowGain(intensity: Float): Float {
  * - Outside the rounded video boundary (including the 90° geometric corners outside the rounded arc!):
  *   returns `sdf / haloNorm` so corners radiate smoothly around the curved screen instead of poking
  *   out as square 90° tabs behind the video corners.
- * - Reaches 1.0f at the outer edge of the Augment padding band on all 4 sides.
+ * - Reaches 1.0f at the outer edge of the symmetric Augment padding band on all 4 sides.
  */
 fun computePhotonGlowRoundedOutDist(
     uRaw: Float,
@@ -981,8 +982,8 @@ fun computePhotonGlowRoundedOutDist(
     cornerNorm: Float,
     featherNorm: Float = 0f,
 ): Float {
-    val px = padXFrac.coerceIn(0.05f, 0.40f)
-    val py = padYFrac.coerceIn(0.05f, 0.40f)
+    val px = padXFrac.coerceIn(0.04f, 0.40f)
+    val py = padYFrac.coerceIn(0.04f, 0.40f)
     val innerW = (1f - 2f * px).coerceAtLeast(0.2f)
     val innerH = (1f - 2f * py).coerceAtLeast(0.2f)
     val asp = aspect.coerceIn(0.5f, 3.5f)
@@ -1140,8 +1141,34 @@ class PhotonGlowRenderGate(
 }
 
 /**
+ * Outer radial falloff envelope for [PhotonGlowBitmapRenderer] with exact coordinate equivalence
+ * to legacy (`ba54b91`) across the entire visible bloom (`outDist <= 0.80f`):
+ * - Evaluates the classic legacy quintic falloff at `dLegacy = outDist * PHOTON_GLOW_DEAD_AIR_SCALE`
+ *   (zero at `dLegacy = 0.86f`) so physical-dp brightness matches `ba54b91` 1:1 with zero discount.
+ * - Multiplies by a smooth cubic Hermite edge safety taper (`1f` for `outDist <= 0.80f`, smoothly
+ *   reaching exact `0f` at `outDist >= 0.95f`) so even 100% intensity against bright passthrough
+ *   white walls has zero rectangular hard border.
+ */
+fun computePhotonGlowOuterEnvelope(outDist: Float): Float {
+    if (outDist >= 0.95f) return 0f
+    val dLegacy = outDist.coerceAtLeast(0f) * PHOTON_GLOW_DEAD_AIR_SCALE
+    val envT = ((0.86f - dLegacy) / 0.86f).coerceIn(0f, 1f)
+    if (envT <= 0f) return 0f
+    val envQuintic = envT * envT * envT * (envT * (envT * 6f - 15f) + 10f)
+    val legacyEnv = envQuintic * (0.28f + 0.72f * envT)
+    val edgeSafety =
+        if (outDist <= 0.80f) {
+            1f
+        } else {
+            val s = ((0.95f - outDist) / (0.95f - 0.80f)).coerceIn(0f, 1f)
+            s * s * (3f - 2f * s)
+        }
+    return (legacyEnv * edgeSafety).coerceIn(0f, 1f)
+}
+
+/**
  * Zero-GC double-buffered CPU/Skia Photon ambient glow renderer producing 128x72 ARGB_8888 Bitmaps
- * for an unclipped behind-screen Compose Augment (offset z = -24dp).
+ * for an unclipped behind-screen Compose Augment (offset z = -36dp).
  *
  * Why Augment + Bitmap instead of a SpatialView child Entity:
  * Empirically verified on B3110 (PICO OS 6.3.3): WindowContainer hard-clips 3D SpatialView entities
@@ -1226,8 +1253,11 @@ class PhotonGlowBitmapRenderer {
         }
     }
 
-    /** Renders a fresh 128x72 ARGB_8888 Bitmap (caller swaps reference on UI state). */
-    fun renderBitmap(
+    /**
+     * Pure-JVM pixel renderer populating [argbPixels] (128x72 ARGB_8888) and returning a defensive
+     * copy when any luminous pixel is non-zero, or `null` when fully transparent.
+     */
+    fun renderPixels(
         field: AmbientField,
         intensity: Float,
         padXFrac: Float,
@@ -1235,12 +1265,34 @@ class PhotonGlowBitmapRenderer {
         aspect: Float = 16f / 9f,
         cornerNorm: Float = 0.046f,
         featherNorm: Float = 0f,
-    ): Bitmap? {
-        val strength = intensity.coerceIn(0f, 1f)
-        if (strength <= 0.01f) return null
+    ): IntArray? {
+        val peak =
+            renderIntoBuffer(
+                field = field,
+                intensity = intensity,
+                padXFrac = padXFrac,
+                padYFrac = padYFrac,
+                aspect = aspect,
+                cornerNorm = cornerNorm,
+                featherNorm = featherNorm,
+            )
+        return if (peak < 0f) null else argbPixels.copyOf()
+    }
 
-        val px = padXFrac.coerceIn(0.05f, 0.40f)
-        val py = padYFrac.coerceIn(0.05f, 0.40f)
+    private fun renderIntoBuffer(
+        field: AmbientField,
+        intensity: Float,
+        padXFrac: Float,
+        padYFrac: Float,
+        aspect: Float,
+        cornerNorm: Float,
+        featherNorm: Float,
+    ): Float {
+        val strength = intensity.coerceIn(0f, 1f)
+        if (strength <= 0.01f) return -1f
+
+        val px = padXFrac.coerceIn(0.04f, 0.40f)
+        val py = padYFrac.coerceIn(0.04f, 0.40f)
         val innerW = (1f - 2f * px).coerceAtLeast(0.2f)
         val innerH = (1f - 2f * py).coerceAtLeast(0.2f)
         val safeAspect = aspect.coerceIn(0.5f, 3.5f)
@@ -1263,20 +1315,21 @@ class PhotonGlowBitmapRenderer {
                         cornerNorm = cornerNorm,
                         featherNorm = featherNorm,
                     )
+                val dLegacy = outDist * PHOTON_GLOW_DEAD_AIR_SCALE
                 val seedWeight =
-                    if (outDist <= 0f) 1f
-                    else if (outDist >= 0.34f) 0f
+                    if (dLegacy <= 0f) 1f
+                    else if (dLegacy >= 0.34f) 0f
                     else {
-                        val t = 1f - outDist / 0.34f
+                        val t = 1f - dLegacy / 0.34f
                         t * t * (3f - 2f * t)
                     }
                 val coronaWeight =
-                    if (outDist <= 0f) 0.94f
-                    else if (outDist >= 0.60f) 0f
+                    if (dLegacy <= 0f) 0.94f
+                    else if (dLegacy >= 0.60f) 0f
                     else {
-                        val tailT = ((0.60f - outDist) / 0.32f).coerceIn(0f, 1f)
+                        val tailT = ((0.60f - dLegacy) / 0.32f).coerceIn(0f, 1f)
                         val tailSmooth = tailT * tailT * (3f - 2f * tailT)
-                        (exp((-3.6 * outDist).toDouble()).toFloat() * tailSmooth).coerceIn(0f, 1f)
+                        (exp((-3.6 * dLegacy).toDouble()).toFloat() * tailSmooth).coerceIn(0f, 1f)
                     }
 
                 if (seedWeight <= 0.001f && coronaWeight <= 0.001f) {
@@ -1305,16 +1358,17 @@ class PhotonGlowBitmapRenderer {
             }
         }
 
-        val radX = (px * bufW * 0.36f).toInt().coerceIn(4, 15)
-        val radY = (py * bufH * 0.36f).toInt().coerceIn(4, 13)
+        val blurFactor = 0.36f / PHOTON_GLOW_DEAD_AIR_SCALE
+        val radX = (px * bufW * blurFactor).roundToInt().coerceIn(4, 18)
+        val radY = (py * bufH * blurFactor).roundToInt().coerceIn(4, 16)
         repeat(3) {
             boxBlurH(chR, tmpR, radX); boxBlurV(tmpR, chR, radY)
             boxBlurH(chG, tmpG, radX); boxBlurV(tmpG, chG, radY)
             boxBlurH(chB, tmpB, radX); boxBlurV(tmpB, chB, radY)
             boxBlurH(chA, tmpA, radX); boxBlurV(tmpA, chA, radY)
         }
-        val corRadX = (radX / 3).coerceIn(2, 5)
-        val corRadY = (radY / 3).coerceIn(2, 4)
+        val corRadX = (radX / 3).coerceIn(2, 6)
+        val corRadY = (radY / 3).coerceIn(2, 5)
         boxBlurH(coronaR, tmpR, corRadX); boxBlurV(tmpR, coronaR, corRadY)
         boxBlurH(coronaG, tmpG, corRadX); boxBlurV(tmpG, coronaG, corRadY)
         boxBlurH(coronaB, tmpB, corRadX); boxBlurV(tmpB, coronaB, corRadY)
@@ -1326,7 +1380,14 @@ class PhotonGlowBitmapRenderer {
         for (y in 0 until bufH) {
             val ny = (y + 0.5f) / bufH
             val vRaw = (ny - py) / innerH
+            val isBorderY = y == 0 || y == bufH - 1
             for (x in 0 until bufW) {
+                val idx = y * bufW + x
+                if (isBorderY || x == 0 || x == bufW - 1) {
+                    // Strict 1-texel transparent safety rim prevents bilinear quad-edge bleed at any aspect/preset
+                    argbPixels[idx] = 0
+                    continue
+                }
                 val nx = (x + 0.5f) / bufW
                 val uRaw = (nx - px) / innerW
                 val outDist =
@@ -1339,12 +1400,7 @@ class PhotonGlowBitmapRenderer {
                         cornerNorm = cornerNorm,
                         featherNorm = featherNorm,
                     )
-                // Guarantee exact 0.000 alpha by outDist=0.86 (leaving a 14% pure-transparent border
-                // so the Augment quad boundary is 100% invisible even at 100% intensity against white walls)
-                val envT = ((0.86f - outDist) / 0.86f).coerceIn(0f, 1f)
-                val envQuintic = envT * envT * envT * (envT * (envT * 6f - 15f) + 10f)
-                val env = envQuintic * (0.28f + 0.72f * envT)
-                val idx = y * bufW + x
+                val env = computePhotonGlowOuterEnvelope(outDist)
                 val wA = chA[idx] * 0.78f
                 val cA = coronaA[idx] * 0.66f
                 val sumPremulA = wA + cA
@@ -1354,7 +1410,7 @@ class PhotonGlowBitmapRenderer {
                     argbPixels[idx] = 0
                 } else {
                     anyNonZero = true
-                    if (outDist in 0.08f..0.42f && outA > peakOuterA) peakOuterA = outA
+                    if (outDist in 0.08f..0.48f && outA > peakOuterA) peakOuterA = outA
                     val invA = 1f / sumPremulA
                     val r = ((chR[idx] * 0.78f + coronaR[idx] * 0.66f) * invA).coerceIn(0f, 1f)
                     val g = ((chG[idx] * 0.78f + coronaG[idx] * 0.66f) * invA).coerceIn(0f, 1f)
@@ -1367,13 +1423,38 @@ class PhotonGlowBitmapRenderer {
                 }
             }
         }
-        if (!anyNonZero) return null
+        return if (anyNonZero) peakOuterA else -1f
+    }
+
+    /** Renders a fresh 128x72 ARGB_8888 Bitmap (caller swaps reference on UI state). */
+    fun renderBitmap(
+        field: AmbientField,
+        intensity: Float,
+        padXFrac: Float,
+        padYFrac: Float,
+        aspect: Float = 16f / 9f,
+        cornerNorm: Float = 0.046f,
+        featherNorm: Float = 0f,
+    ): Bitmap? {
+        val peakOuterA =
+            renderIntoBuffer(
+                field = field,
+                intensity = intensity,
+                padXFrac = padXFrac,
+                padYFrac = padYFrac,
+                aspect = aspect,
+                cornerNorm = cornerNorm,
+                featherNorm = featherNorm,
+            )
+        if (peakOuterA < 0f) return null
         if (!loggedOnce && field.average.let { it.r + it.g + it.b } > 0.06f) {
             loggedOnce = true
+            val px = padXFrac.coerceIn(0.04f, 0.40f)
+            val py = padYFrac.coerceIn(0.04f, 0.40f)
             Log.i(
                 "PureVideoGlow",
                 "Photon Augment glow ${bufW}x${bufH} pad=(%.3f,%.3f) corner=%.3f feather=%.3f strength=%.2f peakOuterA=%.2f avg=(%.2f,%.2f,%.2f)"
-                    .format(px, py, cornerNorm, featherNorm, strength, peakOuterA, field.average.r, field.average.g, field.average.b),
+                    .format(px, py, cornerNorm, featherNorm, intensity.coerceIn(0f, 1f), peakOuterA, field.average.r, field.average.g, field.average.b),
             )
         }
         return Bitmap.createBitmap(argbPixels, bufW, bufH, Bitmap.Config.ARGB_8888)
