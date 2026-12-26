@@ -296,7 +296,7 @@ fun Screen(
         } else {
             val widthMeter = conv.dpToLength(width, LengthUnit.Meters).coerceAtLeast(0.05f)
             val heightMeter = conv.dpToLength(height, LengthUnit.Meters).coerceAtLeast(0.05f)
-            // Unclipped behind-screen Augment halo dimensions (~140-340 dp per side, zero video shrinking!)
+            // Dead-air-trimmed symmetric behind-screen Augment halo (35.84..224 dp per side, 1:1 optical match with zero video shrinking!)
             val haloDp = computeGlowHaloDp(width.value, height.value, glowActive, p.glow).dp
             val glowAugWidth = width + haloDp * 2
             val glowAugHeight = height + haloDp * 2
@@ -318,11 +318,11 @@ fun Screen(
                     cornerNorm = cornerNorm,
                 )
             val glowPadXFrac =
-                if (glowAugWidth.value > 1f) (haloDp.value / glowAugWidth.value).coerceIn(0.05f, 0.40f)
-                else 0.14f
+                if (glowAugWidth.value > 1f) (haloDp.value / glowAugWidth.value).coerceIn(0.04f, 0.40f)
+                else 0.08f
             val glowPadYFrac =
-                if (glowAugHeight.value > 1f) (haloDp.value / glowAugHeight.value).coerceIn(0.05f, 0.40f)
-                else 0.22f
+                if (glowAugHeight.value > 1f) (haloDp.value / glowAugHeight.value).coerceIn(0.04f, 0.40f)
+                else 0.12f
 
             // Smooth 24 Hz Photon ambient glow bitmap + stage wash smoother (persists cleanly across slider drags)
             val curGlow by rememberUpdatedState(p.glow)
@@ -444,8 +444,8 @@ fun Screen(
                     cornerRadius = 0.dp,
                     enableMaterialBackground = false,
                 ) {
-                    // Pure visual halo extending 200-400dp past every edge — MUST be non-touchable so
-                    // eye-gaze rays over the left/right side wings never hit this background Augment!
+                    // Pure visual halo extending past every edge — MUST be non-touchable so
+                    // eye-gaze rays over the left/right side wings and controls never hit it!
                     MakeAugmentNonTouchable("PhotonGlow")
                     Box(Modifier.size(glowAugWidth, glowAugHeight)) {
                         if (activeGlowBmp != null) {

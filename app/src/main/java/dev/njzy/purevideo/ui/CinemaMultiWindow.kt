@@ -963,6 +963,11 @@ fun WindowContainerScope.CinemaWindowRoot() {
             l.lastProgrammaticResizeAtMs = SystemClock.elapsedRealtime()
             l.lastRequestedWindowW = targetSize.widthDp
             l.lastRequestedWindowH = targetSize.heightDp
+            Log.i(
+                "PureVideoWindow",
+                "CinemaWindow Resize request: actual=${curW}x${curH}dp -> target=${targetSize.widthDp}x${targetSize.heightDp}dp " +
+                    "(${widthPx}x${heightPx}px, aspect=${"%.2f".format(l.playerVideoAspect)}, force=$forcePreset)",
+            )
             runCatching {
                 SpatialContainerUtils.resizeCurrentWindowContainer(ctx, widthPx, heightPx)
             }
@@ -976,7 +981,14 @@ fun WindowContainerScope.CinemaWindowRoot() {
                     )
                 }.first { it }
             }
-            if (!hasWindowResizeConverged(actualWindowW, actualWindowH, targetSize.widthDp, targetSize.heightDp)) {
+            var settledW = actualWindowW
+            var settledH = actualWindowH
+            if (!hasWindowResizeConverged(settledW, settledH, targetSize.widthDp, targetSize.heightDp)) {
+                Log.i(
+                    "PureVideoWindow",
+                    "CinemaWindow Resize retry: actual=${settledW}x${settledH}dp vs target=${targetSize.widthDp}x${targetSize.heightDp}dp " +
+                        "(aspect=${"%.2f".format(l.playerVideoAspect)})",
+                )
                 l.lastProgrammaticResizeAtMs = SystemClock.elapsedRealtime()
                 runCatching {
                     SpatialContainerUtils.resizeCurrentWindowContainer(ctx, widthPx, heightPx)
@@ -991,7 +1003,15 @@ fun WindowContainerScope.CinemaWindowRoot() {
                         )
                     }.first { it }
                 }
+                settledW = actualWindowW
+                settledH = actualWindowH
             }
+            Log.i(
+                "PureVideoWindow",
+                "CinemaWindow Resize settled: actual=${settledW}x${settledH}dp vs target=${targetSize.widthDp}x${targetSize.heightDp}dp " +
+                    "(aspect=${"%.2f".format(l.playerVideoAspect)}, " +
+                    "converged=${hasWindowResizeConverged(settledW, settledH, targetSize.widthDp, targetSize.heightDp)})",
+            )
         }
         applyCinemaResizeLock(
             plan.finalLockMode,
