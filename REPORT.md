@@ -1,23 +1,23 @@
-# PureVideo v1.0.47 · 正式版验收报告
+# PureVideo v1.0.48 · 正式版验收报告
 
-2026-12-26 · 目标平台：PICO Space Pro (`B3110` / Android API 35 / `arm64-v8a`)  
+2026-12-27 · 目标平台：PICO Space Pro (`B3110` / Android API 35 / `arm64-v8a`)  
 技术栈：Kotlin `2.1.20` · Jetpack Compose Spatial · PICO Spatial SDK `6.3.4` · Media3 `1.6.1` · `PureMvc.aar`（`SpaceMvcEngine` 多线程 3D MVC + Triple-Buffered GLES 3.0）· 原生 `libpureass.so`（`libass 0.17.3 + harfbuzz + fribidi + freetype`）· 原生 Mono2Stereo 实时 2D→3D（QNN HTP V81 + B3110 系统模型自动提取）· `smbj 0.14.0` + `smbj-rpc 0.12.13`（4 路无锁并行 SMB 3.1.1 + 32 MiB LRU + 共享自动枚举）· FFmpeg JNI
-包名：`dev.njzy.purevideo` · 版本：**`1.0.47` (`versionCode = 147`)** · R8 Release + APK Signature Scheme v3 + 全量 16 KiB 对齐
+包名：`dev.njzy.purevideo` · 版本：**`1.0.48` (`versionCode = 148`)** · R8 Release + APK Signature Scheme v3 + 全量 16 KiB 对齐
 
 > 早期版本的完整功能细节、B3110 硬件探针数据与历史截图矩阵已全部归档至 **[docs/CHANGELOG.md](docs/CHANGELOG.md)**。
 
 ---
 
-## 1. `v1.0.47` 正式版交付与完整性校验
+## 1. `v1.0.48` 正式版交付与完整性校验
 
 | 校验项 | 结果 |
 | --- | --- |
-| **Release APK 大小** | `55,019,195` 字节（`52.47 MiB`，含 8 个 Mono2Stereo/QNN 运行库；模型不随包分发） |
-| **SHA-256** | `197cdde108ea223cea68b05baa4dced0517bcbd48f20d97b757db5a597091098` |
-| **包体元数据（`aapt2`）** | `dev.njzy.purevideo` · `versionName = 1.0.47` · `versionCode = 147` · `minSdk = 35` · `targetSdk = 35` · 5 档多密度图标（`mdpi..xxxhdpi`） |
+| **Release APK 大小** | `55,101,155` 字节（`52.55 MiB`，含 8 个 Mono2Stereo/QNN 运行库；模型不随包分发） |
+| **SHA-256** | `9868c8706e34ac9f16dec2d8bfae0d49ffd46e5a216cc800d584451fb8b00d8d` |
+| **包体元数据（`aapt2`）** | `dev.njzy.purevideo` · `versionName = 1.0.48` · `versionCode = 148` · `minSdk = 35` · `targetSdk = 35` · 5 档多密度图标（`mdpi..xxxhdpi`） |
 | **签名与 16 KiB 对齐** | `apksigner verify` v3 PASS · `zipalign -c -P 16 4` PASS · 全部 15 个 `arm64-v8a` `.so` 均为 `PT_LOAD 0x4000`（含 `libmono2stereo_{jni,module}.so` 与 QNN HTP V81 运行库） |
 | **权限合规门禁** | 官方开源正式签名包声明 `REQUEST_INSTALL_PACKAGES` 以支持应用内更新；无私钥 Vibe Lab 与默认 PR Debug 构建验证 **0 项** `REQUEST_INSTALL_PACKAGES` 与 `update.fileprovider` |
-| **JVM 单元测试** | **191 / 191 PASS**（Debug & Release：`CoreTest` 164 + `SmbServerRootTest` 5 + `UpdatePolicyTest` 22，`0 failures`, `0 errors`, `0 skipped`） |
+| **JVM 单元测试** | **211 / 211 PASS**（Debug & Release：`CoreTest` 168 + `CinemaMultiWindowTest` 16 + `SmbServerRootTest` 5 + `UpdatePolicyTest` 22，`0 failures`, `0 errors`, `0 skipped`） |
 
 ---
 
@@ -48,12 +48,13 @@
 
 ---
 
-## 3. 版本演进里程碑总表（`v1.0.0` → `v1.0.47`）
+## 3. 版本演进里程碑总表（`v1.0.0` → `v1.0.48`）
 
 > 每版详尽技术细节、硬件实证与历史实拍链接请查阅 **[docs/CHANGELOG.md](docs/CHANGELOG.md)**。
 
 | 版本 | `versionCode` | 核心里程碑 |
 | --- | :---: | --- |
+| **v1.0.48** | 148 | 独立影院窗与按需唤出独立片库双窗（持久化「片库唤出位置」下拉 / 左右翼自适应倾角与自动避让 / 底栏首行镜像对称）· `Eyes` 特效表面升至最高 4K 与杜比视界 Profile 5 直通修复 · 1:1 物理等距裁切 44% 柔光死区与 CaptionBar 并行自动收起 · 媒体流只读 HTTPS→HTTP 跳转 / Emby HTTP 直链认证头剥离与 `user:pass@` 当跳 Basic Auth 兼容（211 单测 · 15 `.so` 全 16 KiB） |
 | **v1.0.47** | 147 | 开源版应用内检查更新与安全直装（Pages `latest.json` + GitHub Releases 双源 / 跨版本合并更新日志 / SHA-256 与签名校验 / 顶栏零偏移空间更新微球与红点角标 / Vibe Lab 无私钥零受限权限合规隔离）· 重构「更多（⋯）」居中 `常用 \| 设置` 双页顶栏与内联实时 2D→3D 开关 · 全应用弹窗导航栈与对称 `←` 返回按钮（191 单测 · 15 `.so` 全 16 KiB） |
 | **v1.0.46** | 146 | 修复 B 站番剧短预告 / PV 时长被误放大 1000 倍问题（感谢 [@ALONELUR](https://github.com/ALONELUR) PR [#4](https://github.com/njzydark/PureVideo/pull/4)，169 单测 · 15 `.so` 全 16 KiB） |
 | **v1.0.45** | 145 | 添加 SMB 来源支持省略共享名称自动枚举服务器可见磁盘共享与 Android R8 适配（感谢 [@qijipossible](https://github.com/qijipossible) PR [#3](https://github.com/njzydark/PureVideo/pull/3)，167 单测 · 15 `.so` 全 16 KiB） |

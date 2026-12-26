@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/njzydark/PureVideo/releases"><img src="https://img.shields.io/badge/version-v1.0.47-18181B?style=flat-square" alt="v1.0.47" /></a>
+  <a href="https://github.com/njzydark/PureVideo/releases"><img src="https://img.shields.io/badge/version-v1.0.48-18181B?style=flat-square" alt="v1.0.48" /></a>
   <img src="https://img.shields.io/badge/PICO%20OS-6.3%2B-18181B?style=flat-square" alt="PICO OS 6.3+" />
   <a href="https://github.com/njzydark/PureVideo/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-18181B?style=flat-square" alt="GPL-3.0" /></a>
 </p>
@@ -107,7 +107,7 @@
 - **预构建安装包**：前往 [GitHub Releases](https://github.com/njzydark/PureVideo/releases/latest) 下载最新 `PureVideo-v*-arm64-v8a.apk`，可直接传至头显内通过文件管理安装，或使用 ADB 安装：
 
 ```bash
-adb install -r PureVideo-v1.0.47-arm64-v8a.apk
+adb install -r PureVideo-v1.0.48-arm64-v8a.apk
 ```
 
 ---

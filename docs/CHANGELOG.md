@@ -1,7 +1,34 @@
-# PureVideo 完整版本变更归档（`v1.0.0` → `v1.0.47`）
+# PureVideo 完整版本变更归档（`v1.0.0` → `v1.0.48`）
 
-> 本文件完整归档 PureVideo 自 `v1.0.0` 至 `v1.0.47` 的历次正式版功能清单、B3110 真机硬件实证数据、性能基准对比与空间实拍验收矩阵。  
+> 本文件完整归档 PureVideo 自 `v1.0.0` 至 `v1.0.48` 的历次正式版功能清单、B3110 真机硬件实证数据、性能基准对比与空间实拍验收矩阵。  
 > 最新正式版交付概要请见根目录 [REPORT.md](../REPORT.md)。
+
+---
+
+## `v1.0.48` 空间多窗影院、4K 特效画质与杜比视界直通修复、柔光底栏精修及 302/STRM 播放兼容
+
+<!-- release-notes:start -->
+### 更新亮点
+- **空间多窗影院体验（默认单屏 + 按需唤出独立片库窗）**：默认保持纯粹单屏观影，播放中点击底栏 `⊞` 即可在「上方 / 左侧 / 右侧 / 居中」按需唤出独立片库窗，支持边看边选片并自动避让左右翼板；窄竖屏播放时左右翼板自动放平倾角、约束高度，底栏首行首尾图标对称精修
+- **开启空间特效保持 4K 清晰度 + 杜比视界直通修复**：修复开启外沿柔光、羽化圆角或自动去黑边时视频渲染表面锁死 1080p 的问题，升级至最高 4K 输出；修复杜比视界 Profile 5 在默认直通模式下被误强转 SDR 的问题
+- **屏后柔光与系统底栏体验优化**：1:1 物理等距裁切 44% 柔光纯透明边界，在不打折柔光亮度与扩散范围的前提下让系统底栏显著贴近银幕；移除播放控条隐藏后的冗余等待延时，系统底栏收起更利落
+- **公益 / 302 Emby 与网盘 STRM 播放兼容**：放行媒体流只读 `GET/HEAD` 的 HTTPS → HTTP 跳转及 HTTP 直链并强制剥离敏感认证头；支持 Emby 302、STRM 与「打开网络链接」中含 `user:pass@` 账号密码的直链，自动转为当跳 Basic 认证安全播放
+<!-- release-notes:end -->
+
+> 正式版 `v1.0.48` (`versionCode = 148`) · 字节数 `55,101,155` B（`52.55 MiB`） · SHA-256 `9868c8706e34ac9f16dec2d8bfae0d49ffd46e5a216cc800d584451fb8b00d8d` · JVM 单测 `211 / 211 PASS`（`CoreTest` 168 + `CinemaMultiWindowTest` 16 + `SmbServerRootTest` 5 + `UpdatePolicyTest` 22） · 全部 15 个 `arm64-v8a` `.so` 通过 16 KiB `PT_LOAD` 对齐校验 · 无私钥 Vibe Lab 合规门禁 0 违规权限。
+
+1. **独立影院窗与按需唤出片库双窗体验（`Main.kt` · `ui/Browse.kt` · `ui/Cinema.kt` · `ui/Controls.kt` · `ui/Dialogs.kt` · `ui/OverlayLayout.kt` · `ui/Library.kt` · `CinemaMultiWindowTest.kt` · PR [#5](https://github.com/njzydark/PureVideo/pull/5)）**
+   - **默认单屏 + 按需双窗**：播放时默认以独立 `Cinema` 窗口纯粹观影并自动收起片库窗；点击底栏 `⊞` 按钮可随时按需唤出独立片库窗，支持「片库唤出位置」持久化空间下拉配置（上方 / 左侧 / 右侧 / 居中）与左右翼板自动互斥避让，彻底移除片库内冗余的返回悬浮胶囊，点击系统底栏关闭即可回到单屏影院。
+   - **窄竖屏自适应翼板与底栏对称精修**：左右翼板根据实际拟合银幕宽度自适应放平倾角并夹紧竖屏高度，避免视角折断或溢出；底栏 Row 1 镜像对称排布、Row 3 左侧减负对齐并保障剧集 5 键窄屏保底宽度。
+2. **4K 空间特效表面与杜比视界 Profile 5 直通根修（`player/Eyes.kt` · `player/VideoColorPolicy.kt` · `ui/Screen.kt` · `CoreTest.kt`）**
+   - `Eyes` GLES `SurfaceRenderTexture` 分辨率上限由 1080p 提升至最高 4K（按源分辨率自适应），开启羽化、外沿柔光或自动去黑边时彻底消除 4K 片源被迫降采的问题。
+   - 修正 `VideoColorPolicy` 中杜比视界 Profile 5 在 `PASSTHROUGH` 直通模式下误走 SDR 色调映射的条件判断，恢复原色直通表现。
+3. **屏后柔光 44% 透明死区 1:1 无损裁切与系统底栏并行收起（`ui/Ambient.kt` · `ui/OverlayLayout.kt` · `ui/Cinema.kt` · `CinemaMultiWindowTest.kt`）**
+   - 引入 `PHOTON_GLOW_DEAD_AIR_SCALE = 0.56f` 与物理 dp 等效高斯模糊/扩散映射（`dLegacy`），在保持 10–180 dp 区间 ±0.02 alpha 严格 1:1 视觉等价的前提下裁去 44% 不可见透明边框，大幅缩近系统底部 CaptionBar 与银幕的距离。
+   - 将冗余 `PLAYER_CAPTION_BAR_IDLE_HIDE_DELAY_MS` 归零，使 PICO OS 6 内置 `AutomaticHide` 计时器与播放控条收起并行触发，减少底栏残留时长。
+4. **公益 / 302 Emby HTTPS→HTTP 媒体直链与 `user:pass@` 兼容加固（`core/source/Http.kt` · `core/source/Emby.kt` · `core/offline/OfflineDownloadManager.kt` · `probe/AuthReader.java` · `ui/Library.kt` · `ui/Browse.kt` · `CoreTest.kt`）**
+   - 媒体播放、探测（`AuthReader`）与离线缓存客户端启用只读 `GET/HEAD` 媒体重定向策略（`enableMediaStreamRedirects`），允许 HTTPS→HTTP 降级跳转与 Emby HTTP 直链并强制剥离 `Cookie` / `Authorization` / `X-Emby-Token` / `X-Emby-Authorization`（保留 URL query token 签名），而控制面 REST API 客户端继续严禁降级与内嵌凭据。
+   - 新增 `sanitizeMediaUrl()` 与当跳 `ScopedRedirectBasicAuthTag`：自动剥离直链/302/STRM/网络链接中的 `http(s)://user:pass@host` 凭据并转为当跳 `Authorization: Basic`（UTF-8 百分比解码），跨跳立即清除，防凭据透传或泄露至下游 CDN；新增 4 项回归单测，总单测提升至 `211 / 211 PASS`。
 
 ---
 
