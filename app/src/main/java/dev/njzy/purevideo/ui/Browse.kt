@@ -4066,12 +4066,13 @@ fun WindowContainerScope.HomePage() {
     val isPlayer = isCinemaActive && !dualWindowSession
 
     // Dual-window mode: open/reuse independent Cinema window whenever a new target becomes ready
+    val browseActivityToken = remember(ctx) { System.identityHashCode(ctx) }
     val openCinemaSeq = CinemaWindowHub.pendingOpenCinemaSeq
     var lastHandledOpenCinemaSeq by remember { mutableIntStateOf(openCinemaSeq) }
     LaunchedEffect(openCinemaSeq, dualWindowSession, t?.key) {
         if (openCinemaSeq != lastHandledOpenCinemaSeq) {
             lastHandledOpenCinemaSeq = openCinemaSeq
-            if (dualWindowSession && t != null) {
+            if (dualWindowSession && t != null && CinemaWindowHub.isActiveBrowseToken(browseActivityToken)) {
                 CinemaWindowHub.openOrFocusCinemaWindow(ctx, navigator, reason = "browse-target-ready")
             }
         }
@@ -4083,7 +4084,7 @@ fun WindowContainerScope.HomePage() {
     LaunchedEffect(hideBrowseSeq, dualWindowSession, t?.key) {
         if (hideBrowseSeq != lastHandledHideBrowseSeq) {
             lastHandledHideBrowseSeq = hideBrowseSeq
-            if (dualWindowSession && t != null) {
+            if (dualWindowSession && t != null && CinemaWindowHub.isActiveBrowseToken(browseActivityToken)) {
                 CinemaWindowHub.returnToCinemaFromBrowse(ctx, navigator)
             }
         }

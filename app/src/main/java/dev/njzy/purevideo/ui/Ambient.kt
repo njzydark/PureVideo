@@ -1886,6 +1886,13 @@ suspend fun closeCinemaStageAndVerifySharedSpace(
     navigator: SpatialNavigator? = null,
 ) =
     withContext(NonCancellable) {
+        val initialSpace = runCatching { context.getSelfSpaceState() }.getOrNull()
+        if (
+            CinemaEnvironmentState.activeStageKind == ActiveStageKind.NONE &&
+                initialSpace == SpaceState.SHARED_SPACE
+        ) {
+            return@withContext
+        }
         suspend fun invokeClose() {
             if (navigator != null) {
                 runCatching { navigator.closeStage() }

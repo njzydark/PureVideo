@@ -41,6 +41,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 const val BROWSE_WINDOW_ID = "PureVideo"
+const val BROWSE_WINDOW_TAG = "primary"
 const val CINEMA_WINDOW_ID = "PureVideoCinema"
 const val CINEMA_WINDOW_TAG = "primary"
 
@@ -128,18 +129,19 @@ enum class PlaybackSelectionAction {
 
 /**
  * Pure JVM policy for hiding the Browse window so playback opens into a pure single-screen cinema:
- * - In `FULL_SPACE` (Dimmed / Pure Black Stage active): minimize Browse (`minimizeWindowContainer`)
- *   so `restoreWindowContainer` can recall it in place inside the darkened cinema.
- * - In `SHARED_SPACE` (Passthrough): close Browse (`closeWindowContainer`), keeping zero extra window
- *   clutter while all library state remains hot in [PureVideoAppStore].
+ * - In BOTH `SHARED_SPACE` (Passthrough) AND `FULL_SPACE` (Dimmed / Pure Black Stage active):
+ *   always close Browse (`closeWindowContainer`), keeping zero extra windows or minimized zombies
+ *   while 100% of library state remains hot in [PureVideoAppStore].
+ *   (Minimizing Browse in `FULL_SPACE` is unsafe on PICO OS 6 because `restoreWindowContainer`
+ *   throws `IllegalStateException("There is no stage open")` once Stage closes back to
+ *   `SHARED_SPACE`, leaving orphaned invisible `LaunchActivity` containers in the system Dock.)
  */
 fun resolveHideBrowseAction(
-    inFullSpace: Boolean,
+    @Suppress("UNUSED_PARAMETER") inFullSpace: Boolean,
     browseState: BrowseWindowState,
 ): CinemaHideBrowseAction {
     if (browseState != BrowseWindowState.VISIBLE) return CinemaHideBrowseAction.NONE
-    return if (inFullSpace) CinemaHideBrowseAction.MINIMIZE_BROWSE
-    else CinemaHideBrowseAction.CLOSE_BROWSE
+    return CinemaHideBrowseAction.CLOSE_BROWSE
 }
 
 enum class CinemaExitBrowseAction {
@@ -152,12 +154,13 @@ enum class CinemaExitBrowseAction {
 /**
  * Pure JVM policy for bringing the Browse window back smoothly when exiting Cinema:
  * - If Browse was closed: open it centered (`Placement.none()`).
- * - If Browse was previously summoned off to the side of Cinema (`browseOpenedBesideCinema`) and
- *   Cinema itself initiated the exit (so Cinema is still alive during the handoff): close & reopen
- *   Browse centered so the user returns face-to-face with the media library instead of staring at
- *   empty space with Browse off at +45° peripheral vision.
- * - If Cinema was closed externally by system `×`: restore minimized Browse directly without
- *   risking closing the last active window.
+ * - If Browse was minimized (defensive fallback) or summoned off to the side of Cinema
+ *   (`browseOpenedBesideCinema`) and Cinema itself initiated the exit (so Cinema is still alive
+ *   during the handoff): close any stale Browse container & reopen centered so the user returns
+ *   face-to-face with the media library with zero orphaned windows.
+ * - If Cinema was closed externally by system `×` while Browse was minimized: reopen centered
+ *   after cleaning up the minimized container (never call `restoreWindowContainer` after Stage
+ *   teardown).
  */
 fun resolveCinemaExitBrowseAction(
     browseState: BrowseWindowState,
@@ -166,8 +169,8 @@ fun resolveCinemaExitBrowseAction(
 ): CinemaExitBrowseAction =
     when {
         browseState == BrowseWindowState.CLOSED -> CinemaExitBrowseAction.OPEN_BROWSE_CENTERED
+        browseState == BrowseWindowState.MINIMIZED -> CinemaExitBrowseAction.REOPEN_BROWSE_CENTERED
         browseOpenedBesideCinema && !initiatedBySystemClose -> CinemaExitBrowseAction.REOPEN_BROWSE_CENTERED
-        browseState == BrowseWindowState.MINIMIZED -> CinemaExitBrowseAction.RESTORE_BROWSE
         else -> CinemaExitBrowseAction.NONE
     }
 
@@ -447,12 +450,32 @@ object CinemaWindowHub {
     @Volatile private var lastCinemaOpenedAtMs = 0L
     @Volatile private var lastExplicitCloseAtMs = 0L
     @Volatile private var activeBrowseActivityToken = 0
+    @Volatile private var activeBrowseActivityRef: java.lang.ref.WeakReference<android.app.Activity>? = null
 
     fun isCurrentlyFullSpace(context: Context): Boolean {
         val sysFull = runCatching { context.getSelfSpaceState() == SpaceState.FULL_SPACE }.getOrDefault(false)
         return sysFull ||
             CinemaEnvironmentState.activeStageKind != ActiveStageKind.NONE ||
             CinemaEnvironmentState.target.mode != CinemaEnvMode.PASSTHROUGH
+    }
+
+    fun isActiveBrowseToken(activityToken: Int): Boolean =
+        activeBrowseActivityToken == 0 || activeBrowseActivityToken == activityToken
+
+    fun onBrowseActivityCreated(activity: android.app.Activity) {
+        val token = System.identityHashCode(activity)
+        val previous = activeBrowseActivityRef?.get()
+        if (previous != null && previous !== activity && !previous.isFinishing && !previous.isDestroyed) {
+            Log.w(
+                MULTI_WIN_TAG,
+                "Finishing stale duplicate LaunchActivity token=${System.identityHashCode(previous)} in favor of token=$token",
+            )
+            runCatching { previous.finishAndRemoveTask() }
+        }
+        activeBrowseActivityToken = token
+        activeBrowseActivityRef = java.lang.ref.WeakReference(activity)
+        browseWindowState = BrowseWindowState.VISIBLE
+        Log.i(MULTI_WIN_TAG, "Browse activity created token=$token -> state=$browseWindowState")
     }
 
     fun onBrowseActivityCreated(activityToken: Int) {
@@ -475,6 +498,7 @@ object CinemaWindowHub {
             return
         }
         activeBrowseActivityToken = 0
+        activeBrowseActivityRef = null
         browseWindowState = BrowseWindowState.CLOSED
         browseOpenedBesideCinema = false
         Log.i(
@@ -614,6 +638,8 @@ object CinemaWindowHub {
                 }
             }
             CinemaHideBrowseAction.CLOSE_BROWSE -> {
+                // Close ALL Browse containers regardless of tag (covers both initial launcher tag=null
+                // and reopened tag="primary") so zero hidden/duplicate PureVideo windows can accumulate.
                 runCatching {
                     if (navigator != null) {
                         navigator.closeWindowContainer(BROWSE_WINDOW_ID)
@@ -624,6 +650,7 @@ object CinemaWindowHub {
                     Log.w(MULTI_WIN_TAG, "closeWindowContainer($BROWSE_WINDOW_ID) failed", err)
                 }
                 browseWindowState = BrowseWindowState.CLOSED
+                browseOpenedBesideCinema = false
             }
         }
     }
@@ -645,19 +672,29 @@ object CinemaWindowHub {
             CinemaShowBrowseAction.NONE -> Unit
             CinemaShowBrowseAction.RESTORE_BROWSE -> {
                 val ok =
-                    runCatching {
-                        if (navigator != null) {
-                            navigator.restoreWindowContainer(BROWSE_WINDOW_ID)
-                        } else {
-                            context.applicationContext.restoreSpatialWindowContainer(BROWSE_WINDOW_ID)
-                        }
-                    }.getOrDefault(false)
-                Log.i(MULTI_WIN_TAG, "restoreWindowContainer($BROWSE_WINDOW_ID) -> $ok")
+                    if (fullSpace) {
+                        runCatching {
+                            if (navigator != null) {
+                                navigator.restoreWindowContainer(BROWSE_WINDOW_ID)
+                            } else {
+                                context.applicationContext.restoreSpatialWindowContainer(BROWSE_WINDOW_ID)
+                            }
+                        }.getOrDefault(false)
+                    } else {
+                        false
+                    }
+                Log.i(MULTI_WIN_TAG, "restoreWindowContainer($BROWSE_WINDOW_ID) -> $ok (fullSpace=$fullSpace)")
                 if (ok) {
                     browseWindowState = BrowseWindowState.VISIBLE
                     if (!centered) browseOpenedBesideCinema = true
                 } else {
-                    Log.i(MULTI_WIN_TAG, "restore returned false -> openWindowContainer($BROWSE_WINDOW_ID)")
+                    // Close any stale minimized container BEFORE opening a replacement so zero zombies remain.
+                    runCatching {
+                        if (navigator != null) navigator.closeWindowContainer(BROWSE_WINDOW_ID)
+                        else context.applicationContext.closeSpatialWindowContainer(BROWSE_WINDOW_ID)
+                    }
+                    browseWindowState = BrowseWindowState.CLOSED
+                    Log.i(MULTI_WIN_TAG, "restore unavailable -> closed stale & opening($BROWSE_WINDOW_ID, tag=$BROWSE_WINDOW_TAG)")
                     openBrowseWindowDirect(context, navigator, centered = centered)
                 }
             }
@@ -674,15 +711,17 @@ object CinemaWindowHub {
     ) {
         preferCenteredBrowse = centered
         runCatching {
+            // Always pass BROWSE_WINDOW_TAG ("primary") so PICO OS 6 operates in REUSE mode
+            // and never spawns duplicate PureVideo windows on concurrent or rapid reopen calls.
             if (navigator != null) {
-                navigator.openWindowContainer(BROWSE_WINDOW_ID)
+                navigator.openWindowContainer(BROWSE_WINDOW_ID, BROWSE_WINDOW_TAG)
             } else {
-                context.applicationContext.openSpatialWindowContainer(BROWSE_WINDOW_ID)
+                context.applicationContext.openSpatialWindowContainer(BROWSE_WINDOW_ID, BROWSE_WINDOW_TAG)
             }
             browseWindowState = BrowseWindowState.VISIBLE
             browseOpenedBesideCinema = !centered
         }.onFailure { err ->
-            Log.w(MULTI_WIN_TAG, "openWindowContainer($BROWSE_WINDOW_ID) failed", err)
+            Log.w(MULTI_WIN_TAG, "openWindowContainer($BROWSE_WINDOW_ID, tag=$BROWSE_WINDOW_TAG) failed", err)
         }
     }
 
@@ -751,22 +790,38 @@ object CinemaWindowHub {
                         CinemaExitBrowseAction.OPEN_BROWSE_CENTERED -> {
                             openBrowseWindowDirect(appCtx, navigator, centered = true)
                         }
-                        CinemaExitBrowseAction.REOPEN_BROWSE_CENTERED -> {
+                        CinemaExitBrowseAction.REOPEN_BROWSE_CENTERED,
+                        CinemaExitBrowseAction.RESTORE_BROWSE -> {
+                            val closingToken = activeBrowseActivityToken
                             runCatching {
                                 if (navigator != null) navigator.closeWindowContainer(BROWSE_WINDOW_ID)
                                 else appCtx.closeSpatialWindowContainer(BROWSE_WINDOW_ID)
                             }
                             browseWindowState = BrowseWindowState.CLOSED
                             browseOpenedBesideCinema = false
-                            delay(70L)
+                            // Wait for PICO OS 6's ~320ms async close animation to finish destroying the
+                            // old off-center PureVideo:primary container before reopening tag="primary",
+                            // otherwise reuse-mode open would attach to the closing container!
+                            if (closingToken != 0) {
+                                var waited = 0L
+                                while (waited < 700L && activeBrowseActivityToken == closingToken) {
+                                    delay(35L)
+                                    waited += 35L
+                                }
+                            }
+                            delay(60L)
                             openBrowseWindowDirect(appCtx, navigator, centered = true)
-                        }
-                        CinemaExitBrowseAction.RESTORE_BROWSE -> {
-                            showBrowseWindow(appCtx, navigator, reason = "cinema-exit-restore-browse", centered = true)
                         }
                         CinemaExitBrowseAction.NONE -> Unit
                     }
-                    delay(100L)
+                    // Wait until the new centered Browse LaunchActivity is actually created before
+                    // closing Cinema so the app never transiently hits 0 windows.
+                    var openWaited = 0L
+                    while (openWaited < 500L && activeBrowseActivityToken == 0) {
+                        delay(30L)
+                        openWaited += 30L
+                    }
+                    delay(80L)
 
                     // Step 3: Clear target (triggers Cinema onDispose -> save progress + release player)
                     l.target = null
@@ -825,8 +880,15 @@ object CinemaWindowHub {
                                 lib.target = null
                             }
                         }
-                        // Step 1: Restore or reopen Browse window centered so user smoothly returns to library
+                        // Step 1: Reopen Browse window centered so user smoothly returns to library
+                        // (Wait for any in-flight Browse close animation if activeBrowseActivityToken is
+                        // still tearing down, then open single reuse-tagged Browse window.)
                         showBrowseWindow(appCtx, navigator = null, reason = "cinema-system-close-restore", centered = true)
+                        var openWaited = 0L
+                        while (openWaited < 450L && activeBrowseActivityToken == 0) {
+                            delay(30L)
+                            openWaited += 30L
+                        }
                         delay(80L)
                         // Step 2: Release single Stage & guarantee SpaceState.SHARED_SPACE
                         CinemaEnvironmentState.clear()

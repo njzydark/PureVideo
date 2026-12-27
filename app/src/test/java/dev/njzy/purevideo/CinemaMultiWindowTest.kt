@@ -56,13 +56,13 @@ import org.junit.Test
 
 class CinemaMultiWindowTest {
     @Test
-    fun hideAndShowBrowsePoliciesDifferentiateSharedSpaceAndFullSpace() {
+    fun hideAndShowBrowsePoliciesAlwaysCloseBrowseToPreventFullSpaceZombies() {
         assertEquals(
             CinemaHideBrowseAction.CLOSE_BROWSE,
             resolveHideBrowseAction(inFullSpace = false, browseState = BrowseWindowState.VISIBLE),
         )
         assertEquals(
-            CinemaHideBrowseAction.MINIMIZE_BROWSE,
+            CinemaHideBrowseAction.CLOSE_BROWSE,
             resolveHideBrowseAction(inFullSpace = true, browseState = BrowseWindowState.VISIBLE),
         )
         assertEquals(
@@ -133,31 +133,34 @@ class CinemaMultiWindowTest {
     }
 
     @Test
-    fun fullSpaceFlowUsesMinimizeRestoreAndReopensBrowseCenteredOnCinemaExit() {
+    fun fullSpaceFlowClosesBrowseCleanlyAndNeverLeavesMinimizedZombiesAcrossCycles() {
         val sm = CinemaMultiWindowStateMachine(separateCinemaWindow = true)
-        sm.inFullSpace = true
 
-        sm.onPlaybackSelected(candidateKey = "movie-4k-dv", isSameAsCurrent = false)
-        assertEquals(CinemaHideBrowseAction.MINIMIZE_BROWSE, sm.onCinemaReady())
-        assertEquals(BrowseWindowState.MINIMIZED, sm.browseState)
+        for (cycle in 1..6) {
+            sm.inFullSpace = true
+            sm.onPlaybackSelected(candidateKey = "movie-4k-dv-$cycle", isSameAsCurrent = false)
+            assertEquals(CinemaHideBrowseAction.CLOSE_BROWSE, sm.onCinemaReady())
+            assertEquals(BrowseWindowState.CLOSED, sm.browseState)
 
-        // Restore Browse inside Pure Black FULL_SPACE
-        val (showInFull, _) = sm.toggleBrowseFromCinema()
-        assertEquals(CinemaShowBrowseAction.RESTORE_BROWSE, showInFull)
-        assertEquals(BrowseWindowState.VISIBLE, sm.browseState)
+            // Summon Browse on demand inside Pure Black FULL_SPACE -> opens cleanly beside Cinema
+            val (showInFull, _) = sm.toggleBrowseFromCinema()
+            assertEquals(CinemaShowBrowseAction.OPEN_BROWSE, showInFull)
+            assertEquals(BrowseWindowState.VISIBLE, sm.browseState)
 
-        // Collapse Browse back to minimized inside Pure Black FULL_SPACE
-        val (_, hideInFull) = sm.toggleBrowseFromCinema()
-        assertEquals(CinemaHideBrowseAction.MINIMIZE_BROWSE, hideInFull)
-        assertEquals(BrowseWindowState.MINIMIZED, sm.browseState)
+            // Collapse Browse inside Pure Black FULL_SPACE -> closes cleanly (never minimized!)
+            val (_, hideInFull) = sm.toggleBrowseFromCinema()
+            assertEquals(CinemaHideBrowseAction.CLOSE_BROWSE, hideInFull)
+            assertEquals(BrowseWindowState.CLOSED, sm.browseState)
 
-        // Exit Cinema from FULL_SPACE -> releases Stage to SHARED_SPACE & reopens Browse centered
-        val closePlan = sm.onCinemaExitRequested(initiatedBySystemClose = false)
-        assertTrue(closePlan.shouldReleaseStageToSharedSpace)
-        assertEquals(CinemaExitBrowseAction.REOPEN_BROWSE_CENTERED, closePlan.exitBrowseAction)
-        assertTrue(closePlan.shouldCloseCinemaWindow)
-        assertFalse(sm.inFullSpace)
-        assertEquals(BrowseWindowState.VISIBLE, sm.browseState)
+            // Exit Cinema from FULL_SPACE -> releases Stage to SHARED_SPACE & opens single centered Browse
+            val closePlan = sm.onCinemaExitRequested(initiatedBySystemClose = false)
+            assertTrue(closePlan.shouldReleaseStageToSharedSpace)
+            assertEquals(CinemaExitBrowseAction.OPEN_BROWSE_CENTERED, closePlan.exitBrowseAction)
+            assertTrue(closePlan.shouldCloseCinemaWindow)
+            assertFalse(sm.inFullSpace)
+            assertEquals(BrowseWindowState.VISIBLE, sm.browseState)
+            assertEquals(CinemaWindowLifecycle.CLOSED, sm.cinemaState)
+        }
     }
 
     @Test
@@ -178,14 +181,24 @@ class CinemaMultiWindowTest {
         assertEquals(CinemaShowBrowseAction.OPEN_BROWSE, showAgain)
         assertEquals(BrowseWindowState.VISIBLE, sm.browseState)
 
-        // External system close (×) on Cinema window while Browse minimized restores directly
+        // External system close (×) on Cinema window while Browse closed opens Browse centered cleanly
         sm.inFullSpace = true
         sm.toggleBrowseFromCinema()
-        assertEquals(BrowseWindowState.MINIMIZED, sm.browseState)
+        assertEquals(BrowseWindowState.CLOSED, sm.browseState)
         val sysClose = sm.onCinemaExitRequested(initiatedBySystemClose = true)
-        assertEquals(CinemaExitBrowseAction.RESTORE_BROWSE, sysClose.exitBrowseAction)
+        assertEquals(CinemaExitBrowseAction.OPEN_BROWSE_CENTERED, sysClose.exitBrowseAction)
         assertTrue(sysClose.shouldReleaseStageToSharedSpace)
         assertFalse(sysClose.shouldCloseCinemaWindow)
+
+        // Defensive check: if Browse were ever externally minimized, exit ALWAYS reopens centered instead of restoring
+        assertEquals(
+            CinemaExitBrowseAction.REOPEN_BROWSE_CENTERED,
+            resolveCinemaExitBrowseAction(
+                browseState = BrowseWindowState.MINIMIZED,
+                browseOpenedBesideCinema = false,
+                initiatedBySystemClose = true,
+            ),
+        )
     }
 
     @Test

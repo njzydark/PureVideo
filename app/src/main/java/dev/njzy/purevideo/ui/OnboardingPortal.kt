@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -73,9 +74,11 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.foundation.hover.SpatialHoverEffectContext
+import com.pico.spatial.ui.foundation.hover.SpatialHoverEffectGroup
 import com.pico.spatial.ui.foundation.hover.SpatialHoverEffectRootScope
 import com.pico.spatial.ui.foundation.hover.disableSpatialHoverEffect
 import com.pico.spatial.ui.foundation.hover.spatialHoverEffect
+import com.pico.spatial.ui.foundation.hover.spatialHoverEffectGroup
 import com.pico.spatial.ui.foundation.hover.tween
 import com.pico.spatial.ui.foundation.layout.zOffset
 import dev.njzy.purevideo.core.model.Kind
@@ -364,11 +367,12 @@ data class PortalSleevePose(
 )
 
 // Clean upright spatial depth shelf: zero Y-skew distortion, golden-perspective tapering gaps
-// (0<->1: ~16.5dp, 1<->2: ~14.2dp, 2<->3: ~12.2dp), stereoscopic +Z lift, and DstIn edge feathering.
+// (0<->1: ~16.5dp, 1<->2: ~14.2dp), stereoscopic +Z lift, crisp un-feathered 5-card panorama
+// (-2..+2), and smooth dissolve + outer-edge feathering only for cards sliding past ±2 toward ±3.
 private val SHELF_STEP_X_DP = floatArrayOf(0f, 236f, 439f, 614f, 764f)
 private val SHELF_STEP_Z_DP = floatArrayOf(46f, 22f, 8f, 0f, 0f)
 private val SHELF_STEP_SCALE = floatArrayOf(1.00f, 0.86f, 0.74f, 0.64f, 0.56f)
-private val SHELF_STEP_ALPHA = floatArrayOf(1.00f, 0.96f, 0.88f, 0.76f, 0.00f)
+private val SHELF_STEP_ALPHA = floatArrayOf(1.00f, 0.95f, 0.86f, 0.00f, 0.00f)
 private val SHELF_STEP_LUMINANCE = floatArrayOf(1.00f, 0.76f, 0.58f, 0.44f, 0.30f)
 
 private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
@@ -382,15 +386,16 @@ private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
  * DstIn gradient feathering) for a card centered at [cardCenterXDp] with visual width [cardVisualWidthDp]
  * inside a stage of half-width [stageHalfWidthDp].
  *
- * Returns `null` when the entire card lies comfortably inside the unfeathered center zone so focused
- * and inner cards avoid unnecessary offscreen compositing.
+ * Keeps `fadeZoneFraction = 0.145f` (`innerFullX ≈ 535dp` on a 1280dp window) so ALL 5 resting
+ * sleeves (`-2, -1, 0, +1, +2`, outer edge `526.3dp`) remain 100% crisp with zero offscreen blur,
+ * while any sleeve sliding past `±2` toward the window edge dissolves smoothly without hard clipping.
  */
 fun computePortalEdgeFadeStops(
     cardCenterXDp: Float,
     cardVisualWidthDp: Float,
     stageHalfWidthDp: Float,
     outerSafeMarginDp: Float = 14f,
-    fadeZoneFraction: Float = 0.32f,
+    fadeZoneFraction: Float = 0.145f,
 ): List<Pair<Float, Float>>? {
     if (cardVisualWidthDp <= 1f || stageHalfWidthDp <= outerSafeMarginDp + 10f) return null
     val outerZeroX = (stageHalfWidthDp - outerSafeMarginDp).coerceAtLeast(1f)
@@ -491,7 +496,7 @@ fun computePortalSleevePose(
         ctaVisibility = ctaVisibility.coerceIn(0f, 1f),
         focusWeight = focusWeight,
         zIndex = 20f - absOff * 2f,
-        visible = absOff <= 3.75f && finalAlpha > 0.005f,
+        visible = absOff <= 2.95f && finalAlpha > 0.005f,
     )
 }
 
@@ -1101,6 +1106,7 @@ private fun PortalCollectorSleeve(
     val density = LocalDensity.current
     val sleeveRadius = (24f * scaleFactor).dp
     val sleeveShape = remember(sleeveRadius) { RoundedCornerShape(sleeveRadius) }
+    val cardHoverGroup = remember(item.id) { SpatialHoverEffectGroup.obtain() }
 
     val focus = pose.focusWeight
     val lum = pose.contentLuminance
@@ -1116,13 +1122,30 @@ private fun PortalCollectorSleeve(
     val hoverRimBrush =
         remember(accentColor) {
             Brush.verticalGradient(
-                0.0f to Color.White.copy(alpha = 0.86f),
-                0.45f to accentColor.copy(alpha = 0.56f),
+                0.0f to Color.White.copy(alpha = 0.88f),
+                0.45f to accentColor.copy(alpha = 0.58f),
                 1.0f to Color.White.copy(alpha = 0.30f),
             )
         }
-    // Memoized hover block so BlockSpatialHoverEffectElement.equals() stays TRUE across every frame
-    // of carousel motion — HWUI NEVER resets or re-triggers animations during slide or center landing!
+    // Memoized CustomHover blocks so BlockSpatialHoverEffectElement.equals() stays TRUE across
+    // every frame of carousel motion — HWUI NEVER resets or re-triggers animations during slide!
+    // 1. `hitLayerCustomHoverBlock` attaches a real non-empty CustomHover directly onto the
+    //    interactable click RenderNode (`has3DCustomHoverEffect == true`, `alpha(1f)` always so
+    //    hit-testing is never suppressed, `clipShape(sleeveShape)` strictly 24dp rounded, ZERO
+    //    `scale` so zero center-arrival jitter). Because `has3DCustomHoverEffect == true`, BOTH
+    //    PICO OS 6.3 AND PICO OS 6.4 (B3110) skip the built-in 90° milky system highlight shader!
+    val hitLayerCustomHoverBlock =
+        remember(sleeveShape) {
+            val block: SpatialHoverEffectRootScope.(SpatialHoverEffectContext) -> Unit = { ctx ->
+                animation(tween(durationMillis = 135, easing = FastOutSlowInEasing)) {
+                    clipShape(sleeveShape, ctx.size, IntOffset.Zero)
+                    alpha(1f)
+                }
+            }
+            block
+        }
+    // 2. `hoverRimBlock` sits in the SAME `cardHoverGroup` as Layer 2 so gazing Layer 2 ALWAYS
+    //    wakes the crisp 24dp luminous rim on BOTH PICO OS 6.3 and OS 6.4 (zero milky wash fill).
     val hoverRimBlock =
         remember(sleeveShape) {
             val block: SpatialHoverEffectRootScope.(SpatialHoverEffectContext) -> Unit = { ctx ->
@@ -1141,11 +1164,19 @@ private fun PortalCollectorSleeve(
     Box(
         modifier =
             Modifier.zIndex(pose.zIndex)
-                .graphicsLayer {
-                    translationX = with(density) { pose.translationXDp.dp.toPx() }
+                .offset {
+                    IntOffset(
+                        x = with(density) { pose.translationXDp.dp.toPx().roundToInt() },
+                        y = 0,
+                    )
                 }
                 .zOffset { pose.zOffsetDp.dp.toPx() }
-                .padding(horizontal = zPadH, vertical = zPadV),
+                .padding(horizontal = zPadH, vertical = zPadV)
+                .graphicsLayer {
+                    scaleX = pose.scale
+                    scaleY = pose.scale
+                    alpha = pose.alpha
+                },
         contentAlignment = Alignment.Center,
     ) {
         // Architectural single-surface smoked obsidian monolith (zero nested frames, zero milky fog)
@@ -1169,26 +1200,20 @@ private fun PortalCollectorSleeve(
                 1.0f to Color.Transparent,
             )
 
-        // CRITICAL PICO OS 6 Zero-Corner-Artifact & Zero-Jitter Architecture:
-        // 1. Structurally stable edge-fade layer (never conditionally added/removed mid-slide so
-        //    child RenderNodes are NEVER torn down when crossing the fade zone).
-        // 2. ZERO HWUI spatialHoverEffect { scale } or Responder/Trigger split on sliding cards:
-        //    cards already scale & lift smoothly via spring pose, so eliminating HWUI scale stops
-        //    all center-arrival scale bounce/jitter on B3110.
-        // 3. Dedicated sibling click layer calls `.disableSpatialHoverEffect(true)` right before
-        //    `.silentClick(...)` -> calls SpaceRenderNode.setSpatialHoverDisabled(rn, true) on the
-        //    interactable RenderNode, 100% killing PICO OS 6's built-in 90° milky-white system
-        //    hover rectangle & 4 sharp white corners!
-        // 4. Dedicated top sibling rim layer uses ONLY custom `.spatialHoverEffect(hoverRimBlock)`
-        //    (with explicit `clipShape(sleeveShape)` and NO `silentClick`), painting a razor-crisp
-        //    24dp rounded luminous rim on eye-gaze while letting all pinches pass through to click.
+        // CRITICAL PICO OS 6.3 + OS 6.4 (B3110) Zero-Corner-Artifact, Zero-Blur & Zero-Jitter Architecture:
+        // 1. `.offset` sits BEFORE `.zOffset` and `scale/alpha` sit OUTSIDE any Offscreen layer so
+        //    all 5 resting sleeves (`-2..+2`) render 100% crisp with zero half-card fade or blur.
+        // 2. Parent card Box binds `cardHoverGroup` (matching `ObsidianNavTab` / `BiliVideoCard` /
+        //    `VersionSelectorCard`, all proven zero-white-corners on real B3110 OS 6.4).
+        // 3. Layer 2 (`silentClick`) places `.clip(sleeveShape)` AND `.spatialHoverEffect(hitLayerCustomHoverBlock)`
+        //    immediately before `.silentClick(...)` so the interactable RenderNode has BOTH a 24dp
+        //    rounded ClipEffect AND `has3DCustomHoverEffect == true` — 100% replacing PICO OS 6's
+        //    built-in 90° milky-white system highlight shader with zero jitter!
+        // 4. Layer 3 shares `cardHoverGroup` and paints ONLY a razor-crisp 24dp rounded luminous rim.
         Box(
             modifier =
                 Modifier.size(cardWidth, cardHeight)
                     .graphicsLayer {
-                        scaleX = pose.scale
-                        scaleY = pose.scale
-                        alpha = pose.alpha
                         compositingStrategy =
                             if (edgeFadeBrush != null) CompositingStrategy.Offscreen
                             else CompositingStrategy.Auto
@@ -1198,6 +1223,10 @@ private fun PortalCollectorSleeve(
                         if (edgeFadeBrush != null) {
                             drawRect(brush = edgeFadeBrush, blendMode = BlendMode.DstIn)
                         }
+                    }
+                    .let { base ->
+                        if (interactive) base.spatialHoverEffectGroup(cardHoverGroup)
+                        else base
                     },
         ) {
             // Layer 1: Pure RoundRect Smoked Obsidian Monolith Surface
@@ -1341,24 +1370,25 @@ private fun PortalCollectorSleeve(
                 }
             }
 
-            // Layer 2: Dedicated Click Hit Target — disables PICO OS 6's built-in 90° milky-white
-            // system hover shader directly on the interactable RenderNode!
+            // Layer 2: Dedicated Click Hit Target — binds custom 24dp-clipped hover directly on
+            // the interactable RenderNode inside `cardHoverGroup`, 100% suppressing PICO OS 6.3/6.4's
+            // built-in 90° milky system highlight shader while triggering Layer 3's luminous rim!
             if (interactive) {
                 Box(
                     Modifier.matchParentSize()
                         .clip(sleeveShape)
-                        .disableSpatialHoverEffect(true)
+                        .spatialHoverEffect(hitLayerCustomHoverBlock)
                         .silentClick(label = item.title, on = onCardClick)
                 )
             }
 
-            // Layer 3: Sibling Custom Rounded Eye-Gaze Wake Rim (NO silentClick, explicit
-            // clipShape(sleeveShape), memoized block -> zero white corners & zero jitter!)
+            // Layer 3: Group-Linked Crisp Rounded Luminous Hover Rim (rim-only, zero milky fill,
+            // explicit clipShape(sleeveShape), memoized block -> zero white corners & zero jitter!)
             if (interactive) {
                 Box(
                     Modifier.matchParentSize()
+                        .clip(sleeveShape)
                         .spatialHoverEffect(hoverRimBlock)
-                        .background(Color.White.copy(alpha = 0.05f), sleeveShape)
                         .border(BorderStroke(1.8.dp, hoverRimBrush), sleeveShape)
                 )
             }
@@ -1456,7 +1486,18 @@ private fun PortalGhostFooterLink(
     enabled: Boolean,
     onClick: () -> Unit,
 ) {
+    val footerGroup = remember(label) { SpatialHoverEffectGroup.obtain() }
     val textShadow = remember { Shadow(Color.Black.copy(alpha = 0.80f), Offset(0f, 2f), 14f) }
+    val footerHitBlock =
+        remember {
+            val block: SpatialHoverEffectRootScope.(SpatialHoverEffectContext) -> Unit = { ctx ->
+                animation(tween(durationMillis = 140, easing = FastOutSlowInEasing)) {
+                    clipShape(CircleShape, ctx.size, IntOffset.Zero)
+                    alpha(1f)
+                }
+            }
+            block
+        }
     val footerHoverBlock =
         remember {
             val block: SpatialHoverEffectRootScope.(SpatialHoverEffectContext) -> Unit = { ctx ->
@@ -1468,18 +1509,21 @@ private fun PortalGhostFooterLink(
             block
         }
     Box(
-        modifier = Modifier.height((38f * scaleFactor).dp),
+        modifier =
+            Modifier.height((38f * scaleFactor).dp)
+                .let { base -> if (enabled) base.spatialHoverEffectGroup(footerGroup) else base },
         contentAlignment = Alignment.Center,
     ) {
         if (enabled) {
             Box(
                 Modifier.matchParentSize()
                     .clip(CircleShape)
-                    .disableSpatialHoverEffect(true)
+                    .spatialHoverEffect(footerHitBlock)
                     .silentClick(label = label, on = onClick)
             )
             Box(
                 Modifier.matchParentSize()
+                    .clip(CircleShape)
                     .spatialHoverEffect(footerHoverBlock)
                     .background(Color.White.copy(alpha = 0.14f), CircleShape)
                     .border(BorderStroke(0.6.dp, Color.White.copy(alpha = 0.26f)), CircleShape)

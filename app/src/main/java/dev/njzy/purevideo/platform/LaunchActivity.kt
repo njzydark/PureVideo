@@ -18,7 +18,7 @@ import dev.njzy.purevideo.ui.WINDOW_SCOPE_BROWSE
 class LaunchActivity : SpatialLaunchActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        CinemaWindowHub.onBrowseActivityCreated(System.identityHashCode(this))
+        CinemaWindowHub.onBrowseActivityCreated(this)
         // Enable wide color gamut + HDR window color mode on B3110 Micro-OLED (PXR-HWUI enableWideColorSpace[1])
         runCatching {
             window.colorMode = ActivityInfo.COLOR_MODE_HDR
