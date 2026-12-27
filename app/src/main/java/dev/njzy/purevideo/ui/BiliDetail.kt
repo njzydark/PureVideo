@@ -795,12 +795,14 @@ fun BiliUgcDetailView(
             }
         }
 
-        // Full-Screen Spatial Comments Overlay with Nested Sub-Replies (`楼中楼热评缩进回复`)
+        // Spatial Comments Sheet (`ObsidianSheet` / PICO `BasicSheet`) with Nested Sub-Replies (`楼中楼`)
         if (commentsOverlayOpen) {
-            BiliDetailCommentsOverlay(
+            BiliDetailCommentsSheet(
                 l = l,
                 aid = meta.aid.ifBlank { hero.aid },
                 bvid = meta.bvid.ifBlank { hero.id },
+                winW = winW,
+                winH = winH,
                 initialTotal = meta.totalReplies,
                 initialReplies = meta.hotReplies,
                 onDismiss = { commentsOverlayOpen = false },
@@ -1139,14 +1141,22 @@ private fun BiliCommentPreviewCard(
 }
 
 // ---------------------------------------------------------------------------
-// Full-Screen Spatial Comments Overlay (with nested sub-replies / 楼中楼)
+// Spatial Comments Modal Sheet (`ObsidianSheet` / PICO `BasicSheet` + 楼中楼)
 // ---------------------------------------------------------------------------
 
+internal fun resolveBiliCommentsSheetWidthDp(windowWidthDp: Float): Float =
+    (windowWidthDp - 88f).coerceIn(460f, 640f)
+
+internal fun resolveBiliCommentsSheetContentHeightDp(windowHeightDp: Float): Float =
+    (windowHeightDp * 0.72f).coerceIn(360f, 520f)
+
 @Composable
-private fun BiliDetailCommentsOverlay(
+private fun BiliDetailCommentsSheet(
     l: Library,
     aid: String,
     bvid: String,
+    winW: Dp,
+    winH: Dp,
     initialTotal: Int,
     initialReplies: List<BiliReply>,
     onDismiss: () -> Unit,
@@ -1264,93 +1274,117 @@ private fun BiliDetailCommentsOverlay(
         fetchPage(reset = true)
     }
 
-    Box(
-        Modifier.fillMaxSize()
-            .background(Color(0xC8040508))
-            .silentClick("关闭评论浮层", onDismiss),
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(
-            Modifier.widthIn(min = 580.dp, max = 760.dp)
-                .fillMaxHeight(0.88f)
-                .silentClick(null) {}
-                .obsidianGlass(RoundedCornerShape(26.dp), PVColors.obsidianSheetGradient)
-                .padding(horizontal = 24.dp, vertical = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    PVText(
-                        "评论",
-                        style = PicoTheme.typography.headlineMedium.copy(fontSize = 20.sp, fontWeight = FontWeight.SemiBold),
-                    )
-                    if (total > 0) {
-                        PVText(
-                            formatBiliCompactCount(total.toLong()),
-                            style = PicoTheme.typography.labelLarge.copy(fontSize = 13.sp, fontFeatureSettings = "tnum"),
-                            color = PVColors.textTertiary,
-                        )
-                    }
-                    if (overlayToast.isNotBlank()) {
-                        PVText(
-                            overlayToast,
-                            style = PicoTheme.typography.labelSmall.copy(fontSize = 11.5.sp),
-                            color = PVColors.accent,
-                        )
-                    }
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    ObsidianSegmentedControl(
-                        options = listOf("按热度", "按时间"),
-                        selectedIndex = if (mode == 3) 0 else 1,
-                        onSelect = { idx -> mode = if (idx == 0) 3 else 2 },
-                        modifier = Modifier.width(164.dp),
-                    )
-                    GlassIconButton(
-                        icon = icons.Close,
-                        label = "关闭评论",
-                        size = 36.dp,
-                        iconSize = 17.dp,
-                    ) {
-                        onDismiss()
-                    }
+    LaunchedEffect(listState, isEnd, loading, replies.size) {
+        snapshotFlow {
+                val info = listState.layoutInfo
+                val lastVis = info.visibleItemsInfo.lastOrNull()?.index ?: 0
+                val count = info.totalItemsCount
+                count > 0 && lastVis >= count - 3
+            }
+            .collect { nearEnd ->
+                if (nearEnd && !isEnd && !loading) {
+                    fetchPage(reset = false)
                 }
             }
+    }
 
-            HairlineHorizontalDivider()
+    val sheetWidth = resolveBiliCommentsSheetWidthDp(winW.value).dp
+    val contentHeight = resolveBiliCommentsSheetContentHeightDp(winH.value).dp
 
+    ObsidianSheet(
+        title = "评论",
+        onDismissRequest = onDismiss,
+        width = sheetWidth,
+        headerContent = {
+            Row(
+                Modifier.align(Alignment.CenterStart).padding(end = 224.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                PVText(
+                    "评论",
+                    style =
+                        PicoTheme.typography.headlineMedium.copy(
+                            fontSize = 19.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = (-0.2).sp,
+                        ),
+                )
+                if (total > 0) {
+                    PVText(
+                        formatBiliCompactCount(total.toLong()),
+                        style =
+                            PicoTheme.typography.labelLarge.copy(
+                                fontSize = 13.sp,
+                                fontFeatureSettings = "tnum",
+                            ),
+                        color = PVColors.textTertiary,
+                    )
+                }
+                if (overlayToast.isNotBlank()) {
+                    PVText(
+                        overlayToast,
+                        style = PicoTheme.typography.labelSmall.copy(fontSize = 11.5.sp),
+                        color = PVColors.accent,
+                        maxLines = 1,
+                    )
+                }
+            }
+            ObsidianSegmentedControl(
+                options = listOf("按热度", "按时间"),
+                selectedIndex = if (mode == 3) 0 else 1,
+                onSelect = { idx -> mode = if (idx == 0) 3 else 2 },
+                modifier = Modifier.align(Alignment.CenterEnd).padding(end = 46.dp).width(164.dp),
+            )
+        },
+    ) {
+        Box(Modifier.fillMaxWidth().height(contentHeight)) {
             when {
                 loading && replies.isEmpty() -> {
-                    Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                        ObsidianBufferingCapsule()
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            CometSpinner(size = 18.dp)
+                            PVText(
+                                "正在加载评论…",
+                                style = PicoTheme.typography.bodySmall.copy(fontSize = 13.5.sp),
+                                color = PVColors.textSecondary,
+                            )
+                        }
                     }
                 }
                 errorMsg.isNotBlank() && replies.isEmpty() -> {
-                    Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
                             PVText(errorMsg, color = PVColors.textSecondary)
                             Pill("重试", icons.Refresh, compact = true) { fetchPage(reset = true) }
                         }
                     }
                 }
+                replies.isEmpty() -> {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        PVText(
+                            "暂无评论",
+                            style = PicoTheme.typography.bodySmall.copy(fontSize = 13.5.sp),
+                            color = PVColors.textTertiary,
+                        )
+                    }
+                }
                 else -> {
                     LazyColumn(
-                        Modifier.weight(1f).fillMaxWidth(),
+                        Modifier.fillMaxSize(),
                         state = listState,
-                        verticalArrangement = Arrangement.spacedBy(16.dp),
-                        contentPadding = PaddingValues(vertical = 4.dp),
+                        contentPadding = PaddingValues(vertical = 2.dp),
                     ) {
-                        items(replies, key = { "full_c_${it.rpid}" }) { reply ->
+                        itemsIndexed(replies, key = { _, it -> "full_c_${it.rpid}" }) { idx, reply ->
+                            if (idx > 0) {
+                                HairlineHorizontalDivider(Modifier.padding(vertical = 14.dp))
+                            }
                             BiliDetailCommentRow(
                                 s = l.s,
                                 reply = reply,
@@ -1367,18 +1401,26 @@ private fun BiliDetailCommentsOverlay(
                                     subPage.remove(reply.rpid)
                                 },
                             )
-                            Spacer(Modifier.height(12.dp))
-                            HairlineHorizontalDivider()
                         }
 
                         if (!isEnd) {
                             item {
                                 Box(
-                                    Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                                    Modifier.fillMaxWidth().padding(vertical = 14.dp),
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     if (loading) {
-                                        CometSpinner(size = 18.dp)
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            CometSpinner(size = 16.dp)
+                                            PVText(
+                                                "正在加载更多评论…",
+                                                style = PicoTheme.typography.labelSmall.copy(fontSize = 12.sp),
+                                                color = PVColors.textTertiary,
+                                            )
+                                        }
                                     } else {
                                         Pill("加载更多评论", icons.Refresh, compact = true) {
                                             fetchPage(reset = false)
@@ -1432,20 +1474,13 @@ private fun BiliDetailCommentRow(
                     PVText(
                         reply.uname,
                         style = PicoTheme.typography.titleSmall.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
+                        modifier = Modifier.weight(1f, fill = false),
                     )
                     if (reply.pinned) {
-                        PVText(
-                            "置顶",
-                            style = PicoTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.SemiBold),
-                            color = PVColors.accent,
-                        )
+                        CommentMicroTag("置顶", PVColors.accent)
                     }
                     if (reply.upLiked) {
-                        PVText(
-                            "UP主赞过",
-                            style = PicoTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.SemiBold),
-                            color = PVColors.gold,
-                        )
+                        CommentMicroTag("UP赞过", PVColors.gold)
                     }
                 }
                 val meta = listOf(reply.timeDesc, reply.location).filter { it.isNotBlank() }.joinToString(" · ")
@@ -1507,20 +1542,17 @@ private fun BiliDetailCommentRow(
                             )
                         }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                         if (subHasMore) {
-                            PVText(
-                                if (subLoading) "加载中…" else "加载更多回复",
-                                modifier = Modifier.silentClick("加载更多回复", onLoadMoreSubs).padding(vertical = 2.dp),
-                                style = PicoTheme.typography.labelMedium.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
-                                color = PVColors.accent,
+                            CommentLinkButton(
+                                label = if (subLoading) "加载中…" else "加载更多回复",
+                                onClick = onLoadMoreSubs,
                             )
                         }
-                        PVText(
-                            "收起回复",
-                            modifier = Modifier.silentClick("收起回复", onCollapseSubs).padding(vertical = 2.dp),
-                            style = PicoTheme.typography.labelMedium.copy(fontSize = 12.sp),
+                        CommentLinkButton(
+                            label = "收起回复",
                             color = PVColors.textTertiary,
+                            onClick = onCollapseSubs,
                         )
                     }
                 }
@@ -1545,11 +1577,9 @@ private fun BiliDetailCommentRow(
                     )
                 }
                 if (reply.replyCount > 0) {
-                    PVText(
-                        if (subLoading) "正在展开回复…" else "查看全部 ${reply.replyCount} 条回复 ›",
-                        modifier = Modifier.silentClick("展开回复", onExpandSubs).padding(top = 2.dp),
-                        style = PicoTheme.typography.labelMedium.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
-                        color = PVColors.accent,
+                    CommentLinkButton(
+                        label = if (subLoading) "正在展开回复…" else "查看全部 ${reply.replyCount} 条回复 ›",
+                        onClick = onExpandSubs,
                     )
                 }
             }

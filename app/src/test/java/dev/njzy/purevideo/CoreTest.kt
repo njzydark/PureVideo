@@ -10232,4 +10232,18 @@ class CoreTest {
         val sameHostHttpHeaders = httpsEmby.headersForUrl(safe("http://emby.example.com:8920/video.mkv"), "1.0.48")
         assertEquals(mapOf("User-Agent" to "Infuse-Direct/8.1"), sameHostHttpHeaders)
     }
+
+    @Test
+    fun `bili detail comments sheet sizing adapts cleanly to window bounds`() {
+        // Default 1280x720 browse window floats comfortably inside viewport bounds
+        assertEquals(640f, dev.njzy.purevideo.ui.resolveBiliCommentsSheetWidthDp(1280f), 0.01f)
+        assertEquals(518.4f, dev.njzy.purevideo.ui.resolveBiliCommentsSheetContentHeightDp(720f), 0.01f)
+        // Larger window clamps width & content height so spatial sheet never sprawls
+        assertEquals(640f, dev.njzy.purevideo.ui.resolveBiliCommentsSheetWidthDp(1600f), 0.01f)
+        assertEquals(520f, dev.njzy.purevideo.ui.resolveBiliCommentsSheetContentHeightDp(900f), 0.01f)
+        // Compact/narrow window respects comfortable minimum floor without overflow
+        assertEquals(512f, dev.njzy.purevideo.ui.resolveBiliCommentsSheetWidthDp(600f), 0.01f)
+        assertEquals(460f, dev.njzy.purevideo.ui.resolveBiliCommentsSheetWidthDp(480f), 0.01f)
+        assertEquals(360f, dev.njzy.purevideo.ui.resolveBiliCommentsSheetContentHeightDp(480f), 0.01f)
+    }
 }

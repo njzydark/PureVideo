@@ -1270,7 +1270,7 @@ private fun CommentEditorialItem(a: Session, reply: BiliReply) {
 }
 
 @Composable
-private fun CommentMicroTag(label: String, color: Color) {
+internal fun CommentMicroTag(label: String, color: Color) {
     Box(
         Modifier.clip(RoundedCornerShape(4.dp))
             .background(color.copy(alpha = 0.16f))
@@ -1290,7 +1290,7 @@ private fun CommentMicroTag(label: String, color: Color) {
 }
 
 @Composable
-private fun CommentLinkButton(
+internal fun CommentLinkButton(
     label: String,
     color: Color = PVColors.accent,
     onClick: () -> Unit,
