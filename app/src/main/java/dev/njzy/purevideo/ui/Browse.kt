@@ -4622,6 +4622,7 @@ fun WindowContainerScope.HomePage() {
                     exiting = l.portalPhase == PortalTransitionPhase.EXITING_TO_LIB,
                     onFocusIndexChange = { idx -> l.portalFocusedIndex = idx },
                     onActivateItem = { item ->
+                        if (l.portalPhase != PortalTransitionPhase.PORTAL_ACTIVE) return@SpatialOnboardingPortal
                         when (val route = resolvePortalCtaAction(item)) {
                             is PortalRouteOutcome.OpenSheet -> l.modal(route.sheetName)
                             PortalRouteOutcome.PickLocalDir -> local()
@@ -4629,6 +4630,7 @@ fun WindowContainerScope.HomePage() {
                         }
                     },
                     onFooterAction = {
+                        if (l.portalPhase != PortalTransitionPhase.PORTAL_ACTIVE) return@SpatialOnboardingPortal
                         when (portalMode) {
                             OnboardingPortalMode.FIRST_LAUNCH -> l.dismissFirstLaunchOnboarding()
                             OnboardingPortalMode.ADD_SOURCE -> l.exitAddSourcePortal()

@@ -270,6 +270,12 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
     }
 
     fun openAddSourcePortal() {
+        if (
+            portalPhase == PortalTransitionPhase.PORTAL_ACTIVE ||
+                portalPhase == PortalTransitionPhase.ENTERING_FROM_LIB
+        ) {
+            return
+        }
         cancel()
         portalTransitionJob?.cancel()
         onboardingPortalMode = OnboardingPortalMode.ADD_SOURCE
@@ -283,6 +289,12 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
     }
 
     fun dismissFirstLaunchOnboarding() {
+        if (
+            portalPhase != PortalTransitionPhase.PORTAL_ACTIVE &&
+                portalPhase != PortalTransitionPhase.ENTERING_FROM_LIB
+        ) {
+            return
+        }
         vault.setOnboardingDismissed(true)
         PureVideoAppStore.consumeInitialLoad()
         if (s.kind != Kind.OFFLINE && frame.page.sections.isEmpty() && !busy) {
@@ -292,11 +304,22 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
     }
 
     fun exitAddSourcePortal() {
+        if (
+            portalPhase != PortalTransitionPhase.PORTAL_ACTIVE &&
+                portalPhase != PortalTransitionPhase.ENTERING_FROM_LIB
+        ) {
+            return
+        }
         beginPortalExitToLibrary()
     }
 
     private fun beginPortalExitToLibrary() {
-        if (portalPhase == PortalTransitionPhase.INACTIVE) return
+        if (
+            portalPhase == PortalTransitionPhase.INACTIVE ||
+                portalPhase == PortalTransitionPhase.EXITING_TO_LIB
+        ) {
+            return
+        }
         portalTransitionJob?.cancel()
         portalPhase = PortalTransitionPhase.EXITING_TO_LIB
         portalTransitionJob =

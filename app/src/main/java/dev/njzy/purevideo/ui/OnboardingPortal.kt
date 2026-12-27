@@ -355,11 +355,11 @@ data class PortalSleevePose(
 )
 
 // Clean upright spatial depth shelf: zero awkward Y-skew/distortion, symmetric left-right spacing,
-// genuine stereoscopic +Z elevation on the focused center sleeve, and gentle outer card peek.
-private val SHELF_STEP_X_DP = floatArrayOf(0f, 238f, 444f, 618f, 770f)
+// genuine stereoscopic +Z elevation on the focused center sleeve, and zero window-edge clipping at ±3.
+private val SHELF_STEP_X_DP = floatArrayOf(0f, 224f, 404f, 542f, 650f)
 private val SHELF_STEP_Z_DP = floatArrayOf(46f, 22f, 8f, 0f, 0f)
-private val SHELF_STEP_SCALE = floatArrayOf(1.00f, 0.87f, 0.76f, 0.67f, 0.60f)
-private val SHELF_STEP_ALPHA = floatArrayOf(1.00f, 0.96f, 0.88f, 0.68f, 0.00f)
+private val SHELF_STEP_SCALE = floatArrayOf(1.00f, 0.86f, 0.74f, 0.63f, 0.56f)
+private val SHELF_STEP_ALPHA = floatArrayOf(1.00f, 0.96f, 0.86f, 0.60f, 0.00f)
 private val SHELF_STEP_LUMINANCE = floatArrayOf(1.00f, 0.80f, 0.62f, 0.46f, 0.30f)
 
 private fun samplePiecewiseCurve(table: FloatArray, absOffset: Float): Float {
@@ -418,10 +418,10 @@ fun computePortalSleevePose(
     val baseLuminance = samplePiecewiseCurve(SHELF_STEP_LUMINANCE, absOff)
 
     val enterScaleMul = lerpFloat(0.90f, 1f, enter)
-    val recedeScaleMul = lerpFloat(1f, 0.94f, recede)
+    val recedeScaleMul = lerpFloat(1f, 0.93f, recede)
     val exitScaleMul = lerpFloat(1f, 0.92f, exit)
 
-    val recedeAlphaMul = lerpFloat(1f, 0.35f, recede)
+    val recedeAlphaMul = lerpFloat(1f, 0.15f, recede)
     val exitAlphaMul = 1f - exit
 
     val recedeZMul = lerpFloat(1f, 0.15f, recede)
@@ -576,6 +576,7 @@ fun SpatialOnboardingPortal(
 
     val latestItems by rememberUpdatedState(safeItems)
     val latestOnFocus by rememberUpdatedState(onFocusIndexChange)
+    val latestFocusedIndex by rememberUpdatedState(clampedFocus)
     val latestReceded by rememberUpdatedState(receded)
     val latestExiting by rememberUpdatedState(exiting)
 
@@ -583,9 +584,9 @@ fun SpatialOnboardingPortal(
         val scaleFactor = computePortalScaleFactor(maxWidth.value, maxHeight.value)
         val cardWidth = (234f * scaleFactor).dp
         val cardHeight = (351f * scaleFactor).dp // Strict 2:3 collector sleeve ratio
-        val cardStepPx = with(density) { (238f * scaleFactor).dp.toPx().coerceAtLeast(120f) }
+        val cardStepPx = with(density) { (224f * scaleFactor).dp.toPx().coerceAtLeast(120f) }
 
-        val chromeAlpha = (1f - recedeProgress * 0.65f) * (1f - exitProgress)
+        val chromeAlpha = (1f - recedeProgress).coerceIn(0f, 1f) * (1f - exitProgress)
 
         Column(
             modifier =
@@ -653,7 +654,7 @@ fun SpatialOnboardingPortal(
                                             velocityPxPerSec = vx,
                                             itemCount = latestItems.size,
                                         )
-                                    val changed = targetIdx != clampedFocus
+                                    val changed = targetIdx != latestFocusedIndex
                                     latestOnFocus(targetIdx)
                                     if (changed) {
                                         SpatialSoundEngine.play(ctx, SpatialSoundKind.PORTAL_FOCUS_TICK)
@@ -770,8 +771,8 @@ private fun PortalFloatingHeader(
     scaleFactor: Float,
     modifier: Modifier = Modifier,
 ) {
-    val titleShadow = remember { Shadow(Color.Black.copy(alpha = 0.62f), Offset(0f, 2f), 12f) }
-    val subShadow = remember { Shadow(Color.Black.copy(alpha = 0.58f), Offset(0f, 1.5f), 10f) }
+    val titleShadow = remember { Shadow(Color.Black.copy(alpha = 0.78f), Offset(0f, 2f), 14f) }
+    val subShadow = remember { Shadow(Color.Black.copy(alpha = 0.78f), Offset(0f, 2f), 14f) }
     Column(
         modifier = modifier,
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -815,7 +816,7 @@ private fun PortalFloatingHeader(
                     letterSpacing = 0.25.sp,
                     shadow = subShadow,
                 ),
-            color = Color.White.copy(alpha = 0.86f),
+            color = Color.White.copy(alpha = 0.94f),
         )
     }
 }
@@ -1147,14 +1148,14 @@ private fun DrawScope.drawPortalCoverArtwork(
             )
     )
 
-    // 2. Sculptural optical key-light bloom (controlled, tasteful luxury glow)
+    // 2. Sculptural optical key-light bloom (controlled, tasteful dark-luxury glow)
     drawRect(
         brush =
             Brush.radialGradient(
                 colors =
                     listOf(
-                        accent.copy(alpha = 0.34f * mood),
-                        accent.copy(alpha = 0.12f * mood),
+                        accent.copy(alpha = 0.24f * mood),
+                        accent.copy(alpha = 0.08f * mood),
                         Color.Transparent,
                     ),
                 center = Offset(w * 0.5f, h * 0.42f),
@@ -1178,7 +1179,7 @@ private fun DrawScope.drawPortalCoverArtwork(
             Brush.radialGradient(
                 colors =
                     listOf(
-                        secondaryAccent.copy(alpha = 0.16f * mood),
+                        secondaryAccent.copy(alpha = 0.11f * mood),
                         Color.Transparent,
                     ),
                 center = Offset(w * 0.86f, h * 0.88f),
@@ -1186,9 +1187,9 @@ private fun DrawScope.drawPortalCoverArtwork(
             )
     )
 
-    // 4. Bespoke architectural line-art motif per source
-    val lineAlpha = 0.14f * mood
-    val hiLineAlpha = 0.24f * mood
+    // 4. Bespoke architectural line-art motif per source (quiet obsidian restraint so brand icon stays hero)
+    val lineAlpha = 0.095f * mood
+    val hiLineAlpha = 0.165f * mood
     when (item.kind) {
         Kind.EMBY -> {
             // Subtle architectural cinema poster-wall mosaic tiles in background
@@ -1205,7 +1206,7 @@ private fun DrawScope.drawPortalCoverArtwork(
                     val y = padY + r * (tileH + gap) + (if (c == 1) -h * 0.03f else h * 0.02f)
                     val isAccentTile = (r == 0 && c == 2) || (r == 1 && c == 0)
                     drawRoundRect(
-                        color = if (isAccentTile) accent.copy(alpha = 0.10f * mood) else Color.White.copy(alpha = 0.045f * mood),
+                        color = if (isAccentTile) accent.copy(alpha = 0.065f * mood) else Color.White.copy(alpha = 0.032f * mood),
                         topLeft = Offset(x, y),
                         size = Size(tileW, tileH),
                         cornerRadius = CornerRadius(w * 0.035f, w * 0.035f),
@@ -1227,7 +1228,7 @@ private fun DrawScope.drawPortalCoverArtwork(
             listOf(0.28f, 0.42f, 0.56f).forEachIndexed { idx, frac ->
                 val radius = minOf(w, h) * frac
                 drawCircle(
-                    color = (if (idx == 1) secondaryAccent else accent).copy(alpha = (0.20f - idx * 0.045f) * mood),
+                    color = (if (idx == 1) secondaryAccent else accent).copy(alpha = (0.14f - idx * 0.03f) * mood),
                     radius = radius,
                     center = center,
                     style = Stroke(width = (1.1f - idx * 0.15f).dp.toPx()),
@@ -1240,8 +1241,8 @@ private fun DrawScope.drawPortalCoverArtwork(
                 }
             drawPath(
                 path = wave,
-                brush = Brush.horizontalGradient(listOf(accent.copy(alpha = 0.05f), secondaryAccent.copy(alpha = 0.28f * mood), accent.copy(alpha = 0.05f))),
-                style = Stroke(width = 1.5.dp.toPx(), cap = StrokeCap.Round),
+                brush = Brush.horizontalGradient(listOf(accent.copy(alpha = 0.04f), secondaryAccent.copy(alpha = 0.19f * mood), accent.copy(alpha = 0.04f))),
+                style = Stroke(width = 1.4.dp.toPx(), cap = StrokeCap.Round),
             )
         }
 
@@ -1260,13 +1261,13 @@ private fun DrawScope.drawPortalCoverArtwork(
                 val barW = w * wFrac
                 val tint = if (idx % 2 == 0) accent else secondaryAccent
                 drawRoundRect(
-                    color = tint.copy(alpha = 0.14f * mood),
+                    color = tint.copy(alpha = 0.095f * mood),
                     topLeft = Offset(w * xFrac, h * yFrac),
                     size = Size(barW, barH),
                     cornerRadius = CornerRadius(barH / 2f, barH / 2f),
                 )
                 drawRoundRect(
-                    color = tint.copy(alpha = 0.26f * mood),
+                    color = tint.copy(alpha = 0.18f * mood),
                     topLeft = Offset(w * xFrac, h * yFrac),
                     size = Size(barW, barH),
                     cornerRadius = CornerRadius(barH / 2f, barH / 2f),
@@ -1281,11 +1282,11 @@ private fun DrawScope.drawPortalCoverArtwork(
             drawCircle(
                 brush =
                     Brush.sweepGradient(
-                        0.0f to Color.White.copy(alpha = 0.04f * mood),
-                        0.22f to accent.copy(alpha = 0.26f * mood),
-                        0.45f to Color.White.copy(alpha = 0.05f * mood),
-                        0.72f to secondaryAccent.copy(alpha = 0.22f * mood),
-                        1.0f to Color.White.copy(alpha = 0.04f * mood),
+                        0.0f to Color.White.copy(alpha = 0.03f * mood),
+                        0.22f to accent.copy(alpha = 0.18f * mood),
+                        0.45f to Color.White.copy(alpha = 0.04f * mood),
+                        0.72f to secondaryAccent.copy(alpha = 0.15f * mood),
+                        1.0f to Color.White.copy(alpha = 0.03f * mood),
                         center = discCenter,
                     ),
                 radius = minOf(w, h) * 0.42f,
@@ -1309,7 +1310,7 @@ private fun DrawScope.drawPortalCoverArtwork(
             // Remote cloud constellation orbital arcs & subtle horizon grid
             val center = Offset(w * 0.5f, h * 0.56f)
             drawArc(
-                color = accent.copy(alpha = 0.22f * mood),
+                color = accent.copy(alpha = 0.16f * mood),
                 startAngle = 195f,
                 sweepAngle = 150f,
                 useCenter = false,
@@ -1318,7 +1319,7 @@ private fun DrawScope.drawPortalCoverArtwork(
                 style = Stroke(width = 1.1.dp.toPx(), cap = StrokeCap.Round),
             )
             drawArc(
-                color = secondaryAccent.copy(alpha = 0.16f * mood),
+                color = secondaryAccent.copy(alpha = 0.12f * mood),
                 startAngle = 205f,
                 sweepAngle = 130f,
                 useCenter = false,
@@ -1328,7 +1329,7 @@ private fun DrawScope.drawPortalCoverArtwork(
             )
             listOf(Offset(w * 0.18f, h * 0.34f), Offset(w * 0.82f, h * 0.32f), Offset(w * 0.24f, h * 0.76f), Offset(w * 0.78f, h * 0.74f))
                 .forEach { pt ->
-                    drawCircle(color = accent.copy(alpha = 0.42f * mood), radius = 2.2.dp.toPx(), center = pt)
+                    drawCircle(color = accent.copy(alpha = 0.30f * mood), radius = 2.1.dp.toPx(), center = pt)
                 }
         }
 
@@ -1337,7 +1338,7 @@ private fun DrawScope.drawPortalCoverArtwork(
             val backRectW = w * 0.68f
             val backRectH = h * 0.54f
             drawRoundRect(
-                color = accent.copy(alpha = 0.08f * mood),
+                color = accent.copy(alpha = 0.06f * mood),
                 topLeft = Offset((w - backRectW) * 0.5f, h * 0.17f),
                 size = Size(backRectW, backRectH),
                 cornerRadius = CornerRadius(w * 0.055f, w * 0.055f),
@@ -1356,13 +1357,13 @@ private fun DrawScope.drawPortalCoverArtwork(
             for (i in 0 until 4) {
                 val y = h * (0.20f + i * 0.18f)
                 drawRoundRect(
-                    color = accent.copy(alpha = 0.20f * mood),
+                    color = accent.copy(alpha = 0.14f * mood),
                     topLeft = Offset(w * 0.055f, y),
                     size = Size(notchW, notchH),
                     cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx()),
                 )
                 drawRoundRect(
-                    color = accent.copy(alpha = 0.20f * mood),
+                    color = accent.copy(alpha = 0.14f * mood),
                     topLeft = Offset(w * 0.945f - notchW, y),
                     size = Size(notchW, notchH),
                     cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx()),
@@ -1498,7 +1499,7 @@ private fun PortalGhostFooterLink(
     onClick: () -> Unit,
 ) {
     val group = remember(label) { SpatialHoverEffectGroup.obtain() }
-    val textShadow = remember { Shadow(Color.Black.copy(alpha = 0.62f), Offset(0f, 1.5f), 10f) }
+    val textShadow = remember { Shadow(Color.Black.copy(alpha = 0.80f), Offset(0f, 2f), 14f) }
     Box(
         modifier =
             Modifier.height((38f * scaleFactor).dp)
@@ -1539,7 +1540,7 @@ private fun PortalGhostFooterLink(
                     fontWeight = FontWeight.Medium,
                     shadow = textShadow,
                 ),
-            color = Color.White.copy(alpha = 0.88f),
+            color = Color.White.copy(alpha = 0.95f),
         )
     }
 }

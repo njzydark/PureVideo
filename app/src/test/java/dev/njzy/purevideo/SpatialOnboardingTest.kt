@@ -152,7 +152,7 @@ class SpatialOnboardingTest {
         assertEquals(-right1.translationXDp, left1.translationXDp, 1e-3f)
         assertEquals(0f, left1.rotationYDeg, 1e-3f)
         assertEquals(0f, right1.rotationYDeg, 1e-3f)
-        assertEquals(0.87f, left1.scale, 1e-3f)
+        assertEquals(0.86f, left1.scale, 1e-3f)
         assertEquals(0.96f, left1.alpha, 1e-3f)
         assertEquals(0.80f, left1.contentLuminance, 1e-3f)
         assertEquals(22f, left1.zOffsetDp, 1e-3f)
@@ -161,18 +161,20 @@ class SpatialOnboardingTest {
 
         val right2 = computePortalSleevePose(+2f)
         assertEquals(0f, right2.rotationYDeg, 1e-3f)
-        assertEquals(0.76f, right2.scale, 1e-3f)
-        assertEquals(0.88f, right2.alpha, 1e-3f)
+        assertEquals(0.74f, right2.scale, 1e-3f)
+        assertEquals(0.86f, right2.alpha, 1e-3f)
         assertEquals(0.62f, right2.contentLuminance, 1e-3f)
         assertEquals(8f, right2.zOffsetDp, 1e-3f)
         assertTrue(left1.zIndex > right2.zIndex)
 
         val right3 = computePortalSleevePose(+3f)
         assertEquals(0f, right3.rotationYDeg, 1e-3f)
-        assertEquals(0.67f, right3.scale, 1e-3f)
-        assertEquals(0.68f, right3.alpha, 1e-3f)
+        assertEquals(0.63f, right3.scale, 1e-3f)
+        assertEquals(0.60f, right3.alpha, 1e-3f)
         assertEquals(0f, right3.zOffsetDp, 1e-3f)
         assertTrue("Outer +3 card must stay visible to signal scrollability", right3.visible)
+        val outerEdgeDp = right3.translationXDp + 234f * right3.scale * 0.5f
+        assertTrue("Outer ±3 card must fit strictly inside 1280dp window half-width ($outerEdgeDp)", outerEdgeDp < 630f)
 
         // Continuous interpolation at mid-step 0.5f
         val mid = computePortalSleevePose(0.5f)
@@ -187,10 +189,10 @@ class SpatialOnboardingTest {
             assertTrue("zOffsetDp must never be negative (${pose.zOffsetDp})", pose.zOffsetDp >= 0f)
         }
 
-        // Recede over ObsidianSheet: scale 0.94, alpha 0.35, Z stepped back
+        // Recede over ObsidianSheet: scale 0.93, alpha 0.15, Z stepped back
         val receded = computePortalSleevePose(0f, recedeProgress = 1f)
-        assertEquals(0.94f, receded.scale, 1e-3f)
-        assertEquals(0.35f, receded.alpha, 1e-3f)
+        assertEquals(0.93f, receded.scale, 1e-3f)
+        assertEquals(0.15f, receded.alpha, 1e-3f)
         assertTrue(receded.zOffsetDp < 10f)
 
         // Exit contraction: alpha -> 0, scale -> 0.92
