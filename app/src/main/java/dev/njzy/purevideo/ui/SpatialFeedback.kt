@@ -5,6 +5,7 @@ import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween as composeTween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
@@ -12,6 +13,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -20,10 +22,14 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
 import com.pico.spatial.ui.foundation.geometry.DpOffset3D
 import com.pico.spatial.ui.foundation.geometry.NormalizedPoint3D
 import com.pico.spatial.ui.foundation.layout.zOffset
@@ -316,6 +322,72 @@ fun SpatialActionIcon(
  * the `280 × 240 dp` burst breaks completely past the window borders with ZERO clipping!
  * When inside an existing `Augment` (e.g. player right wing), renders in-place (`useAugment = false`).
  */
+/**
+ * Sheet/wing-level overlay host for comment reply like bursts:
+ * renders the micro burst ABOVE any scrolling `LazyColumn` and clamps the burst anchor safely
+ * inside host bounds so top/bottom/right-edge comment likes are NEVER clipped by `LazyColumn`!
+ */
+internal val LocalReplyLikeBurstHost = compositionLocalOf<((Offset) -> Unit)?> { null }
+
+@Composable
+internal fun ReplyLikeBurstHostBox(
+    modifier: Modifier = Modifier,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    val density = LocalDensity.current
+    var hostBounds by remember { mutableStateOf(Rect.Zero) }
+    var burstLocalPx by remember { mutableStateOf<Offset?>(null) }
+    var burstSeq by remember { mutableIntStateOf(0) }
+
+    val triggerBurst: (Offset) -> Unit =
+        remember {
+            { buttonCenterInRoot ->
+                if (hostBounds.width > 1f && hostBounds.height > 1f) {
+                    val halfW = with(density) { 58.dp.toPx() }
+                    val halfH = with(density) { 50.dp.toPx() }
+                    val rawX = buttonCenterInRoot.x - hostBounds.left
+                    val rawY = buttonCenterInRoot.y - hostBounds.top
+                    val maxX = (hostBounds.width - halfW).coerceAtLeast(halfW)
+                    val maxY = (hostBounds.height - halfH).coerceAtLeast(halfH)
+                    burstLocalPx =
+                        Offset(
+                            x = rawX.coerceIn(halfW.coerceAtMost(hostBounds.width * 0.5f), maxX),
+                            y = rawY.coerceIn(halfH.coerceAtMost(hostBounds.height * 0.5f), maxY),
+                        )
+                    burstSeq++
+                }
+            }
+        }
+
+    CompositionLocalProvider(LocalReplyLikeBurstHost provides triggerBurst) {
+        Box(
+            modifier.onGloballyPositioned { coords ->
+                hostBounds = coords.boundsInRoot()
+            }
+        ) {
+            content()
+            val anchor = burstLocalPx
+            if (anchor != null && burstSeq > 0) {
+                Box(
+                    Modifier.align(Alignment.TopStart)
+                        .offset {
+                            IntOffset(anchor.x.roundToInt(), anchor.y.roundToInt())
+                        }
+                ) {
+                    SpatialActionBurstLayer(
+                        kind = SpatialActionKind.LIKE_THUMB,
+                        triggerSeq = burstSeq,
+                        heroIcon = PVIcons.ThumbUpSmall,
+                        compact = true,
+                        micro = true,
+                        anchorWindowCenterPx = null,
+                    )
+                }
+            }
+        }
+    }
+}
+
 @Composable
 fun SpatialActionBurstLayer(
     kind: SpatialActionKind,
@@ -324,6 +396,7 @@ fun SpatialActionBurstLayer(
     coinCount: Int = 1,
     delayMs: Long = 0L,
     compact: Boolean = false,
+    micro: Boolean = false,
     playSound: Boolean = true,
     anchorWindowCenterPx: Offset? = null,
 ) {
@@ -351,8 +424,16 @@ fun SpatialActionBurstLayer(
 
     if (!active) return
     val p = anim.value
-    val canvasW = if (compact) 220.dp else 340.dp
-    val canvasH = if (compact) 190.dp else 340.dp
+    val canvasW = when {
+        micro -> 112.dp
+        compact -> 220.dp
+        else -> 340.dp
+    }
+    val canvasH = when {
+        micro -> 96.dp
+        compact -> 190.dp
+        else -> 340.dp
+    }
 
     if (anchorWindowCenterPx != null && anchorWindowCenterPx.x > 0f && anchorWindowCenterPx.y > 0f) {
         val cxDp = with(density) { anchorWindowCenterPx.x.toDp() }
@@ -374,6 +455,7 @@ fun SpatialActionBurstLayer(
                 heroIcon = heroIcon,
                 coinCount = coinCount,
                 compact = compact,
+                micro = micro,
                 insideFloatingAugment = true,
             )
         }
@@ -390,6 +472,7 @@ fun SpatialActionBurstLayer(
                 heroIcon = heroIcon,
                 coinCount = coinCount,
                 compact = compact,
+                micro = micro,
                 insideFloatingAugment = false,
             )
         }
@@ -421,15 +504,17 @@ private fun SpatialBurstVisualStage(
     heroIcon: ImageVector?,
     coinCount: Int,
     compact: Boolean,
+    micro: Boolean = false,
     insideFloatingAugment: Boolean,
 ) {
     val p = progress
-    val zBaseOffset = if (insideFloatingAugment) 0f else 18f
+    val zBaseOffset = if (insideFloatingAugment) 0f else (if (micro) 10f else 18f)
     val particleCount =
-        when (kind) {
-            SpatialActionKind.TRIPLE_COMBO -> 22
-            SpatialActionKind.FAVORITE_HEART,
-            SpatialActionKind.STAR_COLLECT -> 16
+        when {
+            micro -> 10
+            kind == SpatialActionKind.TRIPLE_COMBO -> 22
+            kind == SpatialActionKind.FAVORITE_HEART ||
+                kind == SpatialActionKind.STAR_COLLECT -> 16
             else -> 14
         }
 
@@ -558,8 +643,8 @@ private fun SpatialBurstVisualStage(
         // clips zOffset layers to their own layout size!)
         if (heroIcon != null && kind != SpatialActionKind.COIN_GOLD) {
             val heroEase = sin(p.coerceIn(0f, 1f) * PI).toFloat()
-            val heroLiftY = -(if (compact) 30f else 54f) * (1f - (1f - p) * (1f - p))
-            val heroZ = (if (compact) 22f else 32f) * heroEase
+            val heroLiftY = -(if (micro) 15f else if (compact) 30f else 54f) * (1f - (1f - p) * (1f - p))
+            val heroZ = (if (micro) 10f else if (compact) 22f else 32f) * heroEase
             val heroScale =
                 when {
                     p < 0.22f -> 0.55f + 1.05f * (p / 0.22f)
@@ -583,7 +668,11 @@ private fun SpatialBurstVisualStage(
                     SpatialActionKind.FAVORITE_HEART -> 10f * sin(p * PI * 2.0).toFloat() * (1f - p)
                     else -> 0f
                 }
-            val iconSize = if (compact) 28.dp else 38.dp
+            val iconSize = when {
+                micro -> 18.dp
+                compact -> 28.dp
+                else -> 38.dp
+            }
             Box(
                 Modifier.requiredSize(canvasW, canvasH)
                     .zOffset { (zBaseOffset + 22f + heroZ).dp.toPx() },

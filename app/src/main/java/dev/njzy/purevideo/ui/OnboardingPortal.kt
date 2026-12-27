@@ -1158,15 +1158,16 @@ private fun PortalCollectorSleeve(
                 1.0f to Color.Transparent,
             )
 
-        // CRITICAL PICO OS 6 Spatial Hover + Clip + Transparent Window Rule:
-        // 1. On B3110 HWUI, activating `spatialHoverEffect` inside a `zOffset` subtree can bypass
-        //    parent `RenderNode.clipToOutline` (`.clip(sleeveShape)`), exposing any unshaped
-        //    `.background(brush)` or `Canvas.drawRect()` as sharp 90° corners!
-        // 2. Therefore EVERY background fill, scrim, hover sheen, and Canvas wash MUST draw an
-        //    explicit Skia RoundRect (`sleeveShape` / `drawRoundRect(CornerRadius)`) directly —
-        //    zero pixels outside the 24dp radius are ever emitted to the GPU.
-        // 3. Keep the outer scale Box NON-CLICKABLE (`Responder` only) so it smoothly scales the
-        //    entire rounded sleeve OUTSIDE `Offscreen DstIn` without clipping scaled corners.
+        // CRITICAL PICO OS 6 NodeCoordinator.invalidateLayerInteractable Rule (verified in ui.aar):
+        // 1. `.silentClick(...)` walks UP `wrappedBy` and calls `setInteractable(true)` on the FIRST
+        //    enclosing `OwnedLayer`. If `.spatialHoverEffectGroup(...)` sits AFTER `.clip(sleeveShape)`,
+        //    `setInteractable(true)` binds to `spatialHoverEffectGroup`'s UNCLIPPED 90° rectangular
+        //    RenderNode, causing PICO OS 6 eye-gaze to paint 4 white square corners!
+        // 2. Therefore `.clip(sleeveShape)` MUST sit AFTER `.spatialHoverEffectGroup(...)` and
+        //    IMMEDIATELY BEFORE `.silentClick(...)` (matching PICO SDK's own `ButtonKt`) so the
+        //    interactable RenderNode's Outline is strictly 24dp rounded corners!
+        // 3. Keep `spatialHoverEffect { scale(1.032f) }` & `silentClick` label 100% CONSTANT across
+        //    focus transitions so arriving at center NEVER resets HWUI hover state or jitters!
         Box(
             modifier =
                 Modifier.graphicsLayer {
@@ -1181,7 +1182,7 @@ private fun PortalCollectorSleeve(
                                 )
                                 .spatialHoverEffect { ctx ->
                                     animation(tween(durationMillis = 150, easing = FastOutSlowInEasing)) {
-                                        scale(if (ctx.isActive) (if (isCenterFocused) 1.024f else 1.045f) else 1f)
+                                        scale(if (ctx.isActive) 1.032f else 1f)
                                     }
                                 }
                         } else {
@@ -1205,18 +1206,13 @@ private fun PortalCollectorSleeve(
                                 base
                             }
                         }
-                        .clip(sleeveShape)
                         .let { base ->
                             if (interactive) {
                                 base.spatialHoverEffectGroup(cardHoverGroup)
-                                    .silentClick(
-                                        label =
-                                            if (isCenterFocused) "${item.title} · ${item.ctaLabel}"
-                                            else item.title,
-                                        on = onCardClick,
-                                    )
+                                    .clip(sleeveShape)
+                                    .silentClick(label = item.title, on = onCardClick)
                             } else {
-                                base
+                                base.clip(sleeveShape)
                             }
                         }
                         .background(sleeveFillBrush, sleeveShape)
@@ -1290,14 +1286,12 @@ private fun PortalCollectorSleeve(
                         )
                     }
 
-                    // Lower Clean Editorial Typography & Center-Only Pill CTA
+                    // Lower Clean Editorial Typography & Fixed-Height Center CTA Slot (zero jump on arrival!)
                     Column(
                         modifier =
                             Modifier.fillMaxWidth()
                                 .weight(0.44f)
-                                .padding(
-                                    top = (lerpFloat(14f, 4f, pose.ctaVisibility) * scaleFactor).dp,
-                                ),
+                                .padding(top = (6f * scaleFactor).dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.SpaceBetween,
                     ) {
@@ -1330,17 +1324,20 @@ private fun PortalCollectorSleeve(
                             )
                         }
 
-                        // Center-only Frosted White Pill CTA (strictly rendered only for the focused card)
-                        if (isCenterFocused && pose.ctaVisibility > 0.05f) {
-                            PortalPrimaryCtaPill(
-                                label = item.ctaLabel,
-                                scaleFactor = scaleFactor,
-                                visibility = pose.ctaVisibility,
-                                enabled = interactive && pose.ctaVisibility > 0.5f,
-                                onClick = onCtaClick,
-                            )
-                        } else {
-                            Spacer(Modifier.height((8f * scaleFactor).dp))
+                        // Fixed 40dp footer slot so title/subtitle NEVER shift vertically when CTA fades in
+                        Box(
+                            modifier = Modifier.fillMaxWidth().height((40f * scaleFactor).dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (pose.ctaVisibility > 0.02f) {
+                                PortalPrimaryCtaPill(
+                                    label = item.ctaLabel,
+                                    scaleFactor = scaleFactor,
+                                    visibility = pose.ctaVisibility,
+                                    enabled = interactive && isCenterFocused && pose.ctaVisibility > 0.5f,
+                                    onClick = onCtaClick,
+                                )
+                            }
                         }
                     }
                 }
@@ -1354,22 +1351,15 @@ private fun PortalCollectorSleeve(
                     )
                 }
 
-                // Sleek eye-gaze hover wake — drawn strictly with sleeveShape (zero milky wash, zero 90° corners)
+                // Crisp rim-only eye-gaze wake (constant per accentColor so center arrival NEVER jitters;
+                // zero milky fill wash since PICO's clipped rounded interactable highlight already provides subtle sheen)
                 if (interactive) {
                     val hoverRimBrush =
-                        remember(accentColor, isCenterFocused) {
+                        remember(accentColor) {
                             Brush.verticalGradient(
-                                0.0f to Color.White.copy(alpha = if (isCenterFocused) 0.72f else 0.78f),
-                                0.45f to accentColor.copy(alpha = if (isCenterFocused) 0.44f else 0.54f),
+                                0.0f to Color.White.copy(alpha = 0.76f),
+                                0.45f to accentColor.copy(alpha = 0.50f),
                                 1.0f to Color.White.copy(alpha = 0.26f),
-                            )
-                        }
-                    val hoverFillBrush =
-                        remember(accentColor, isCenterFocused) {
-                            Brush.verticalGradient(
-                                0.0f to Color.White.copy(alpha = if (isCenterFocused) 0.05f else 0.065f),
-                                0.45f to accentColor.copy(alpha = if (isCenterFocused) 0.03f else 0.055f),
-                                1.0f to Color.Transparent,
                             )
                         }
                     Box(
@@ -1379,11 +1369,7 @@ private fun PortalCollectorSleeve(
                                     alpha(if (ctx.isActive) 1f else 0f)
                                 }
                             }
-                            .background(hoverFillBrush, sleeveShape)
-                            .border(
-                                BorderStroke(if (isCenterFocused) 1.5.dp else 1.65.dp, hoverRimBrush),
-                                sleeveShape,
-                            )
+                            .border(BorderStroke(1.6.dp, hoverRimBrush), sleeveShape)
                     )
                 }
             }
@@ -1436,13 +1422,13 @@ private fun PortalPrimaryCtaPill(
         Box(
             modifier =
                 Modifier.fillMaxSize()
-                    .clip(CircleShape)
                     .let { base ->
                         if (enabled) {
                             base.spatialHoverEffectGroup(group)
+                                .clip(CircleShape)
                                 .silentClick(label = label, on = onClick)
                         } else {
-                            base
+                            base.clip(CircleShape)
                         }
                     }
                     .background(pillBrush, CircleShape)
@@ -1486,8 +1472,8 @@ private fun PortalPaginationDots(
             Box(
                 modifier =
                     Modifier.height(22.dp)
-                        .clip(CircleShape)
                         .spatialHoverEffectGroup(dotGroup)
+                        .clip(CircleShape)
                         .silentClick(label = "第 ${i + 1} 项") { onSelect(i) }
                         .padding(horizontal = 3.dp),
                 contentAlignment = Alignment.Center,
@@ -1496,9 +1482,9 @@ private fun PortalPaginationDots(
                     modifier =
                         Modifier.width(dotWidth)
                             .height(6.dp)
-                            .clip(CircleShape)
                             .background(
-                                Color.White.copy(alpha = if (active) 0.96f else 0.42f)
+                                Color.White.copy(alpha = if (active) 0.96f else 0.42f),
+                                CircleShape,
                             )
                 )
             }
@@ -1537,13 +1523,13 @@ private fun PortalGhostFooterLink(
         Box(
             modifier =
                 Modifier.height((38f * scaleFactor).dp)
-                    .clip(CircleShape)
                     .let { base ->
                         if (enabled) {
                             base.spatialHoverEffectGroup(group)
+                                .clip(CircleShape)
                                 .silentClick(label = label, on = onClick)
                         } else {
-                            base
+                            base.clip(CircleShape)
                         }
                     },
             contentAlignment = Alignment.Center,

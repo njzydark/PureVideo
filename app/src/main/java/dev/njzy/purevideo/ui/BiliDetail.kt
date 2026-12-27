@@ -1368,7 +1368,7 @@ private fun BiliDetailCommentsSheet(
             )
         },
     ) {
-        Box(Modifier.fillMaxWidth().height(contentHeight)) {
+        ReplyLikeBurstHostBox(Modifier.fillMaxWidth().height(contentHeight)) {
             when {
                 loading && replies.isEmpty() -> {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {

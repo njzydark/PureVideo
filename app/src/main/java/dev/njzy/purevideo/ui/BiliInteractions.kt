@@ -17,6 +17,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalContext
@@ -1034,25 +1035,37 @@ fun BiliReplyLikeButton(
 ) {
     val group = remember { SpatialHoverEffectGroup.obtain() }
     val shape = CircleShape
+    val burstHost = LocalReplyLikeBurstHost.current
+    var buttonCenterInRoot by remember { mutableStateOf<Offset?>(null) }
     var prevLiked by remember { mutableStateOf(liked) }
     var burstSeq by remember { mutableIntStateOf(0) }
     LaunchedEffect(liked) {
-        if (!prevLiked && liked) burstSeq++
+        if (!prevLiked && liked) {
+            burstSeq++
+            val center = buttonCenterInRoot
+            if (burstHost != null && center != null) {
+                burstHost(center)
+            }
+        }
         prevLiked = liked
     }
     val likeTint = Color(0xFFFF5C8A)
     Box(
         Modifier.heightIn(min = if (compact) 28.dp else 32.dp)
+            .onGloballyPositioned { coords ->
+                buttonCenterInRoot = coords.boundsInRoot().center
+            }
             .spatialHoverEffectGroup(group)
+            .clip(shape)
             .silentClick(if (liked) "取消点赞评论" else "点赞评论", onClick),
         contentAlignment = Alignment.Center,
     ) {
         Box(
             Modifier.matchParentSize()
-                .clip(shape)
                 .background(
                     if (liked) Color.White.copy(alpha = 0.13f)
-                    else Color.White.copy(alpha = 0.04f)
+                    else Color.White.copy(alpha = 0.04f),
+                    shape,
                 )
                 .border(
                     if (liked) 0.75.dp else 0.5.dp,
@@ -1067,8 +1080,7 @@ fun BiliReplyLikeButton(
                         alpha(if (it.isActive) 1f else 0f)
                     }
                 }
-                .clip(shape)
-                .background(Color.White.copy(alpha = 0.11f))
+                .background(Color.White.copy(alpha = 0.11f), shape)
                 .border(0.75.dp, Color.White.copy(alpha = 0.28f), shape)
         )
         Row(
@@ -1096,12 +1108,15 @@ fun BiliReplyLikeButton(
                 )
             }
         }
-        SpatialActionBurstLayer(
-            kind = SpatialActionKind.LIKE_THUMB,
-            triggerSeq = burstSeq,
-            heroIcon = PVIcons.ThumbUpSmall,
-            compact = true,
-            anchorWindowCenterPx = null,
-        )
+        if (burstHost == null) {
+            SpatialActionBurstLayer(
+                kind = SpatialActionKind.LIKE_THUMB,
+                triggerSeq = burstSeq,
+                heroIcon = PVIcons.ThumbUpSmall,
+                compact = true,
+                micro = true,
+                anchorWindowCenterPx = null,
+            )
+        }
     }
 }

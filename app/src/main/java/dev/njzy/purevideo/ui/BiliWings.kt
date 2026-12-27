@@ -971,7 +971,8 @@ fun BiliCommentsContent(a: Session, modifier: Modifier = Modifier) {
             }
     }
 
-    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    ReplyLikeBurstHostBox(modifier.fillMaxWidth()) {
+        Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (isBiliUgc) {
             BiliWingInteractionBar(a = a)
             HairlineHorizontalDivider()
@@ -1081,6 +1082,7 @@ fun BiliCommentsContent(a: Session, modifier: Modifier = Modifier) {
                     }
                 }
             }
+        }
         }
     }
 }
