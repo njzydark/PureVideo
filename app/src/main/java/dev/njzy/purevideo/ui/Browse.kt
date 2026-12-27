@@ -562,7 +562,11 @@ private fun sourceIcon(kind: Kind): ImageVector =
  * - Strictly equal 48.dp height across all three segments, zero capsule-in-capsule nesting.
  */
 @Composable
-fun TopNavBar(l: Library, local: () -> Unit) {
+fun TopNavBar(
+    l: Library,
+    local: () -> Unit,
+    revealProgress: Float = 1f,
+) {
     val s = l.s
     val activeId = l.frame.node.id
     val libraryPartition =
@@ -632,7 +636,12 @@ fun TopNavBar(l: Library, local: () -> Unit) {
     ) {
         AttachKeyboardShortcutWindowBridge()
         Column(
-            Modifier.padding(start = 8.dp, end = 8.dp, bottom = 6.dp),
+            Modifier.padding(start = 8.dp, end = 8.dp, bottom = 6.dp)
+                .graphicsLayer {
+                    val p = revealProgress.coerceIn(0f, 1f)
+                    alpha = p
+                    translationY = (1f - p) * (-12.dp.toPx())
+                },
             horizontalAlignment = Alignment.End,
         ) {
             if (BuildConfig.IN_APP_UPDATE_ENABLED && showUpdateOrb && updateTooltipText.isNotBlank()) {
@@ -4040,9 +4049,13 @@ fun WindowContainerScope.HomePage() {
         }
     }
 
-    // Load only once per process so reopening Browse after closing in SHARED_SPACE preserves 100% state with zero network reload
+    // Load only once per process so reopening Browse after closing in SHARED_SPACE preserves 100% state with zero network reload.
+    // Skip redundant guest Bilibili fetch while First-Launch Spatial Onboarding Portal is active.
     LaunchedEffect(Unit) {
-        if (PureVideoAppStore.consumeInitialLoad()) {
+        if (
+            !shouldDeferInitialLibraryLoad(l.onboardingPortalMode, l.portalPhase) &&
+                PureVideoAppStore.consumeInitialLoad()
+        ) {
             l.load()
         }
     }
@@ -4086,8 +4099,8 @@ fun WindowContainerScope.HomePage() {
         val updateSoundEnabled by l.updateManager.soundEnabled.collectAsState()
 
         // Schedule silent update check 3s after first entering Browse (only when official open-source release is eligible & enabled)
-        LaunchedEffect(isCinemaActive, updateEligible, updateAutoCheckEnabled) {
-            if (shouldScheduleSilentUpdateCheck(updateEligible, isCinemaActive, updateAutoCheckEnabled)) {
+        LaunchedEffect(isCinemaActive, l.isPortalActive, updateEligible, updateAutoCheckEnabled) {
+            if (shouldScheduleSilentUpdateCheck(updateEligible, isCinemaActive || l.isPortalActive, updateAutoCheckEnabled)) {
                 l.updateManager.scheduleSilentCheckOnBrowseEntry()
             }
         }
@@ -4096,6 +4109,7 @@ fun WindowContainerScope.HomePage() {
         LaunchedEffect(
             updateState,
             isCinemaActive,
+            l.isPortalActive,
             updateEligible,
             updateSkippedVersion,
             updateNotifiedVersion,
@@ -4106,7 +4120,7 @@ fun WindowContainerScope.HomePage() {
             if (
                 shouldPlayUpdateDiscoveryChime(
                     isEligible = updateEligible,
-                    isPlayer = isCinemaActive,
+                    isPlayer = isCinemaActive || l.isPortalActive,
                     releaseVersion = ver,
                     notifiedVersion = updateNotifiedVersion,
                     skippedVersion = updateSkippedVersion,
@@ -4312,7 +4326,9 @@ fun WindowContainerScope.HomePage() {
         CinemaEnvironmentStageController()
     }
 
-    LaunchedEffect(isPlayer, dualWindowSession) {
+    val portalTransparent = !isPlayer && l.isPortalStageTransparent
+
+    LaunchedEffect(isPlayer, dualWindowSession, portalTransparent) {
         if (!isPlayer) {
             if (!dualWindowSession) {
                 l.playerControlsVisible = true
@@ -4320,7 +4336,7 @@ fun WindowContainerScope.HomePage() {
                 CinemaEnvironmentState.publishTarget(CinemaEnvTarget.Off)
             }
         }
-        runCatching { paramsUpdater.toggleMaterialBackground(!isPlayer) }
+        runCatching { paramsUpdater.toggleMaterialBackground(!isPlayer && !portalTransparent) }
     }
 
     LaunchedEffect(isPlayer, l.playerControlsVisible) {
@@ -4345,7 +4361,14 @@ fun WindowContainerScope.HomePage() {
     }
 
     BackHandler(enabled = !isPlayer) {
-        if (l.seasonDownloadSheetOpen) l.seasonDownloadSheetOpen = false
+        if (l.isPortalActive) {
+            val mode = l.onboardingPortalMode ?: OnboardingPortalMode.ADD_SOURCE
+            when (resolvePortalBackOrEscOutcome(mode, l.sheet.isNotEmpty() || l.error.isNotEmpty())) {
+                PortalDismissOutcome.CLOSE_MODAL -> l.dismissOrPopModal()
+                PortalDismissOutcome.DISMISS_FIRST_LAUNCH_TO_GUEST -> l.dismissFirstLaunchOnboarding()
+                PortalDismissOutcome.EXIT_ADD_SOURCE_TO_LIBRARY -> l.exitAddSourcePortal()
+            }
+        } else if (l.seasonDownloadSheetOpen) l.seasonDownloadSheetOpen = false
         else if (l.navOverflowOpen) l.navOverflowOpen = false
         else if (l.sheet != "" || l.error != "") l.dismissOrPopModal()
         else if (l.shelf.frames.size > 1) l.back() else l.modal("切换来源")
@@ -4363,6 +4386,53 @@ fun WindowContainerScope.HomePage() {
             "Browse",
             scopeId = WINDOW_SCOPE_BROWSE,
         ) { input, textFocused ->
+            if (l.isPortalActive) {
+                val portalAction =
+                    mapPortalShortcut(
+                        input = input,
+                        isTextInputFocused = textFocused,
+                        hasOpenSheetOrError = l.sheet.isNotEmpty() || l.error.isNotEmpty(),
+                    )
+                if (portalAction == null) {
+                    return@register if (input.repeatCount > 0) ShortcutDispatchOutcome.IGNORED_REPEAT
+                    else ShortcutDispatchOutcome.PASS_THROUGH
+                }
+                when (portalAction) {
+                    PortalShortcutAction.FocusPrev -> {
+                        val next = stepPortalFocusIndex(l.portalFocusedIndex, -1, l.portalItems.size)
+                        if (next != l.portalFocusedIndex) {
+                            l.portalFocusedIndex = next
+                            SpatialSoundEngine.play(ctx, SpatialSoundKind.PORTAL_FOCUS_TICK)
+                        }
+                    }
+                    PortalShortcutAction.FocusNext -> {
+                        val next = stepPortalFocusIndex(l.portalFocusedIndex, +1, l.portalItems.size)
+                        if (next != l.portalFocusedIndex) {
+                            l.portalFocusedIndex = next
+                            SpatialSoundEngine.play(ctx, SpatialSoundKind.PORTAL_FOCUS_TICK)
+                        }
+                    }
+                    PortalShortcutAction.ActivateFocused -> {
+                        val item = l.portalItems.getOrNull(l.portalFocusedIndex)
+                        if (item != null) {
+                            when (val route = resolvePortalCtaAction(item)) {
+                                is PortalRouteOutcome.OpenSheet -> l.modal(route.sheetName)
+                                PortalRouteOutcome.PickLocalDir -> local()
+                                else -> Unit
+                            }
+                        }
+                    }
+                    PortalShortcutAction.Escape -> {
+                        val mode = l.onboardingPortalMode ?: OnboardingPortalMode.ADD_SOURCE
+                        when (resolvePortalBackOrEscOutcome(mode, l.sheet.isNotEmpty() || l.error.isNotEmpty())) {
+                            PortalDismissOutcome.CLOSE_MODAL -> l.dismissOrPopModal()
+                            PortalDismissOutcome.DISMISS_FIRST_LAUNCH_TO_GUEST -> l.dismissFirstLaunchOnboarding()
+                            PortalDismissOutcome.EXIT_ADD_SOURCE_TO_LIBRARY -> l.exitAddSourcePortal()
+                        }
+                    }
+                }
+                return@register ShortcutDispatchOutcome.CONSUMED
+            }
             val f = l.frame
             val p = f.page
             val detail = f.detail != null
@@ -4502,7 +4572,7 @@ fun WindowContainerScope.HomePage() {
                 maxHeight = 1800.dp,
             )
             .fillMaxSize()
-            .let { if (!isPlayer) it.obsidianWindow(32.dp) else it }
+            .let { if (!isPlayer && !portalTransparent) it.obsidianWindow(32.dp) else it }
     ) {
         actualWindowW = maxWidth.value.roundToInt()
         actualWindowH = maxHeight.value.roundToInt()
@@ -4515,15 +4585,23 @@ fun WindowContainerScope.HomePage() {
                 l.noteUserDraggedBrowseWindow(bw.value.roundToInt(), bh.value.roundToInt())
             }
         }
+        val libraryFadingOutToPortal = l.portalPhase == PortalTransitionPhase.ENTERING_FROM_LIB
+        val showLibraryContent = !isPlayer && !waitingBrowseWindowSettle && !portalTransparent
         val browseRevealAlpha by
             androidx.compose.animation.core.animateFloatAsState(
-                targetValue = if (!isPlayer && !waitingBrowseWindowSettle) 1f else 0f,
-                animationSpec = composeTween(durationMillis = 150, easing = FastOutSlowInEasing),
+                targetValue = if (showLibraryContent && !libraryFadingOutToPortal) 1f else 0f,
+                animationSpec =
+                    composeTween(
+                        durationMillis =
+                            if (libraryFadingOutToPortal) PORTAL_LIBRARY_FADE_OUT_MS.toInt()
+                            else PORTAL_LIBRARY_REVEAL_MS.toInt(),
+                        easing = FastOutSlowInEasing,
+                    ),
                 label = "browseRevealAlpha",
             )
         if (!isPlayer) {
-            if (!waitingBrowseWindowSettle) {
-                TopNavBar(l, local)
+            if (showLibraryContent) {
+                TopNavBar(l, local, revealProgress = browseRevealAlpha)
                 Box(Modifier.fillMaxSize().graphicsLayer { alpha = browseRevealAlpha }) {
                     key(l.frame) { Browse(l) }
                 }
@@ -4534,16 +4612,41 @@ fun WindowContainerScope.HomePage() {
                     )
                 }
             }
+            val portalMode = l.onboardingPortalMode
+            if (isPortalVisibleInTree(l.portalPhase) && portalMode != null) {
+                SpatialOnboardingPortal(
+                    mode = portalMode,
+                    items = l.portalItems,
+                    focusedIndex = l.portalFocusedIndex,
+                    receded = l.sheet.isNotEmpty() || l.error.isNotEmpty(),
+                    exiting = l.portalPhase == PortalTransitionPhase.EXITING_TO_LIB,
+                    onFocusIndexChange = { idx -> l.portalFocusedIndex = idx },
+                    onActivateItem = { item ->
+                        when (val route = resolvePortalCtaAction(item)) {
+                            is PortalRouteOutcome.OpenSheet -> l.modal(route.sheetName)
+                            PortalRouteOutcome.PickLocalDir -> local()
+                            else -> Unit
+                        }
+                    },
+                    onFooterAction = {
+                        when (portalMode) {
+                            OnboardingPortalMode.FIRST_LAUNCH -> l.dismissFirstLaunchOnboarding()
+                            OnboardingPortalMode.ADD_SOURCE -> l.exitAddSourcePortal()
+                        }
+                    },
+                )
+            }
         } else {
             key(t) { Cinema(l, t) }
         }
 
         val showingBrowseSkeleton =
             !isPlayer &&
+                !portalTransparent &&
                 l.sheet.isEmpty() &&
                 l.frame.page.hero == null &&
                 l.frame.page.sections.all { it.entries.isEmpty() }
-        if (l.busy && !showingBrowseSkeleton) {
+        if (l.busy && !showingBrowseSkeleton && !portalTransparent) {
             ObsidianBufferingCapsule(
                 frosted = false,
                 modifier = Modifier.align(Alignment.Center),

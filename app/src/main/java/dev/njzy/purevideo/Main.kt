@@ -62,7 +62,7 @@ fun mainApp(scope: SpatialAppScope) =
                 }
                 resizeType = ContainerResizeType.ContentSize
                 defaultResizeRestriction = ContainerResizeRestriction.NonUniformResizable
-                enableMaterialBackground = true
+                enableMaterialBackground = !(lib?.isPortalStageTransparent ?: false)
                 defaultCaptionBarType = CaptionBarType.Default
                 worldScale = WorldScale.Dynamic
                 placement = {

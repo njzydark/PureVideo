@@ -69,6 +69,12 @@ class Vault(ctx: Context) {
 
     fun set(k: String, v: String) = prefs.edit().putString(k, v).apply()
 
+    fun isOnboardingDismissed(): Boolean = get("onboarding.dismissed") == "1"
+
+    fun setOnboardingDismissed(dismissed: Boolean) {
+        set("onboarding.dismissed", if (dismissed) "1" else "0")
+    }
+
     fun readGlobalCinemaPrefs(): GlobalCinemaPrefs? {
         val raw = get("global.cinema.prefs")
         if (raw.isBlank()) return null

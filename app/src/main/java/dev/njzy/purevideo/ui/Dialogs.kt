@@ -564,7 +564,7 @@ fun Dialogs(l: Library, local: () -> Unit) {
                             horizontalArrangement = Arrangement.End,
                         ) {
                             Pill("添加新来源", icons.Add, compact = true) {
-                                l.pushModal("添加来源")
+                                l.openAddSourcePortal()
                             }
                         }
                     }
@@ -677,7 +677,7 @@ fun Dialogs(l: Library, local: () -> Unit) {
                                     "连接 Emby、Jellyfin、SMB、WebDAV 或本机目录",
                                     icons.Add,
                                 ) {
-                                    l.pushModal("添加来源")
+                                    l.openAddSourcePortal()
                                 }
                                 if (l.s.isMediaServer) {
                                     SheetRowItem(

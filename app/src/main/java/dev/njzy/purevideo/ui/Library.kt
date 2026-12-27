@@ -245,8 +245,73 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
     var activePlaybackUsesSeparateWindow by mutableStateOf(separateCinemaWindow)
         private set
 
+    // Spatial Cinema Sleeves Onboarding & Source Portal state
+    val portalItems: List<SourcePortalItem> = buildSourcePortalItems()
+    var onboardingPortalMode by mutableStateOf<OnboardingPortalMode?>(null)
+        private set
+    var portalPhase by mutableStateOf(PortalTransitionPhase.INACTIVE)
+        private set
+    var portalFocusedIndex by mutableIntStateOf(resolveDefaultPortalFocusIndex(portalItems))
+    private var portalTransitionJob: Job? = null
+
+    val isPortalActive: Boolean
+        get() = portalPhase != PortalTransitionPhase.INACTIVE
+
+    val isPortalStageTransparent: Boolean
+        get() = isPortalStageTransparent(portalPhase)
+
     init {
         CinemaWindowHub.syncBrowsePlacement(browseWindowPlacement)
+        if (shouldAutoOpenOnboardingPortal(vault.sources(), vault.isOnboardingDismissed())) {
+            onboardingPortalMode = OnboardingPortalMode.FIRST_LAUNCH
+            portalPhase = PortalTransitionPhase.PORTAL_ACTIVE
+            portalFocusedIndex = resolveDefaultPortalFocusIndex(portalItems)
+        }
+    }
+
+    fun openAddSourcePortal() {
+        cancel()
+        portalTransitionJob?.cancel()
+        onboardingPortalMode = OnboardingPortalMode.ADD_SOURCE
+        portalFocusedIndex = resolveDefaultPortalFocusIndex(portalItems)
+        portalPhase = PortalTransitionPhase.ENTERING_FROM_LIB
+        portalTransitionJob =
+            scope.launch {
+                delay(PORTAL_LIBRARY_FADE_OUT_MS)
+                portalPhase = PortalTransitionPhase.PORTAL_ACTIVE
+            }
+    }
+
+    fun dismissFirstLaunchOnboarding() {
+        vault.setOnboardingDismissed(true)
+        PureVideoAppStore.consumeInitialLoad()
+        if (s.kind != Kind.OFFLINE && frame.page.sections.isEmpty() && !busy) {
+            load()
+        }
+        beginPortalExitToLibrary()
+    }
+
+    fun exitAddSourcePortal() {
+        beginPortalExitToLibrary()
+    }
+
+    private fun beginPortalExitToLibrary() {
+        if (portalPhase == PortalTransitionPhase.INACTIVE) return
+        portalTransitionJob?.cancel()
+        portalPhase = PortalTransitionPhase.EXITING_TO_LIB
+        portalTransitionJob =
+            scope.launch {
+                delay(PORTAL_EXIT_CONTRACT_MS)
+                portalPhase = PortalTransitionPhase.INACTIVE
+                onboardingPortalMode = null
+            }
+    }
+
+    private fun clearPortalImmediately() {
+        portalTransitionJob?.cancel()
+        portalTransitionJob = null
+        portalPhase = PortalTransitionPhase.INACTIVE
+        onboardingPortalMode = null
     }
 
     /**
@@ -514,6 +579,7 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
     }
 
     fun openOfflineDownloads(taskId: String = "") {
+        clearPortalImmediately()
         cancel()
         if (target != null) {
             target = null
@@ -676,6 +742,9 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
     }
 
     fun add(source: SourceInstance) {
+        vault.setOnboardingDismissed(true)
+        PureVideoAppStore.consumeInitialLoad()
+        val shouldExitPortal = isPortalActive
         // In-place credential refresh when re-scanning an existing logged-in account (prevents duplicate sources)
         val existingIdx =
             if (
@@ -710,12 +779,14 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
             shelf = freshShelf
             vault.set("last", updated.id)
             load()
+            if (shouldExitPortal) beginPortalExitToLibrary()
             return
         }
 
         vault.save(source)
         sources.add(source)
         choose(source)
+        if (shouldExitPortal) beginPortalExitToLibrary()
     }
 
     /** Updates an existing source in-place while preserving its `id` (`DeviceId`) and local history. */

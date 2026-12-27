@@ -20,6 +20,8 @@ enum class SpatialSoundKind {
     TRIPLE_COMBO,
     UNDO_SOFT,
     UPDATE_DISCOVERY,
+    PORTAL_ENTER,
+    PORTAL_FOCUS_TICK,
 }
 
 private const val SPATIAL_SFX_SAMPLE_RATE = 48_000
@@ -33,6 +35,8 @@ fun generateSpatialSoundPcm(kind: SpatialSoundKind): ShortArray {
         when (kind) {
             SpatialSoundKind.UNDO_SOFT -> 0.13f
             SpatialSoundKind.UPDATE_DISCOVERY -> 0.18f
+            SpatialSoundKind.PORTAL_ENTER -> 0.24f
+            SpatialSoundKind.PORTAL_FOCUS_TICK -> 0.095f
             SpatialSoundKind.LIKE_THUMB -> 0.24f
             SpatialSoundKind.FAVORITE_HEART -> 0.36f
             SpatialSoundKind.COIN_SINGLE -> 0.34f
@@ -128,6 +132,15 @@ fun generateSpatialSoundPcm(kind: SpatialSoundKind): ShortArray {
             addTone(0.000f, 0.175f, 1318.51f, 0.14f, 16.5f, attackSec = 0.005f, overtoneRatio = 2.0f, overtoneAmp = 0.18f)
             addTone(0.006f, 0.150f, 2637.02f, 0.055f, 22.0f, attackSec = 0.004f, overtoneRatio = 1.5f, overtoneAmp = 0.08f)
         }
+        SpatialSoundKind.PORTAL_ENTER -> {
+            // Airy architectural obsidian-glass arrival harmonic (G5 -> D6, soft & unhurried)
+            addTone(0.000f, 0.19f, 783.99f, 0.16f, 13.5f, attackSec = 0.008f, overtoneRatio = 2.0f, overtoneAmp = 0.16f)
+            addTone(0.042f, 0.195f, 1174.66f, 0.18f, 12.0f, attackSec = 0.007f, overtoneRatio = 2.0f, overtoneAmp = 0.18f)
+        }
+        SpatialSoundKind.PORTAL_FOCUS_TICK -> {
+            // Crisp restrained spatial detent tick when stepping between sleeves
+            addTone(0.000f, 0.09f, 932.33f, 0.18f, 28.0f, attackSec = 0.002f, overtoneRatio = 2.0f, overtoneAmp = 0.14f)
+        }
     }
 
     val out = ShortArray(totalSamples)
@@ -181,7 +194,14 @@ object SpatialSoundEngine {
                             .setTransferMode(AudioTrack.MODE_STATIC)
                             .build()
                     try {
-                        track.setVolume(if (kind == SpatialSoundKind.UPDATE_DISCOVERY) 0.42f else 0.72f)
+                        track.setVolume(
+                            when (kind) {
+                                SpatialSoundKind.UPDATE_DISCOVERY -> 0.42f
+                                SpatialSoundKind.PORTAL_ENTER -> 0.36f
+                                SpatialSoundKind.PORTAL_FOCUS_TICK -> 0.26f
+                                else -> 0.72f
+                            }
+                        )
                         track.write(pcm, 0, pcm.size)
                         track.play()
                         val sleepMs = (pcm.size * 1000L / SPATIAL_SFX_SAMPLE_RATE) + 40L
