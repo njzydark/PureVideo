@@ -112,21 +112,33 @@ data class SourcePortalItem(
 )
 
 const val DEFAULT_PORTAL_CENTER_ID = "builtin:emby"
-const val DEFAULT_PORTAL_CENTER_INDEX = 2
+const val DEFAULT_PORTAL_CENTER_INDEX = 3
 
 val BUILT_IN_SOURCE_PORTAL_ITEMS: List<SourcePortalItem> =
     listOf(
         SourcePortalItem(
-            id = "builtin:jellyfin",
-            kind = Kind.JELLYFIN,
-            title = "Jellyfin",
-            subtitle = "开源直连 · 原画播放",
-            accentTint = 0xFF7B61FFL,
+            id = "builtin:local",
+            kind = Kind.LOCAL,
+            title = "本机目录",
+            subtitle = "头显本地影片与 ISO",
+            accentTint = 0xFFE5A952L,
+            ctaLabel = "选择目录",
+            isPlugin = false,
+            action = PortalEntryAction.PICK_LOCAL_DIR,
+            sheetName = "",
+            coverBadge = "LOCAL",
+        ),
+        SourcePortalItem(
+            id = "builtin:smb",
+            kind = Kind.SMB,
+            title = "SMB 共享",
+            subtitle = "NAS · 3D 蓝光原盘",
+            accentTint = 0xFF4C9AFFL,
             ctaLabel = "连接片库",
             isPlugin = false,
             action = PortalEntryAction.OPEN_SHEET,
-            sheetName = "Jellyfin",
-            coverBadge = "DIRECT",
+            sheetName = "SMB",
+            coverBadge = "3D ISO",
         ),
         SourcePortalItem(
             id = "builtin:bili",
@@ -153,16 +165,16 @@ val BUILT_IN_SOURCE_PORTAL_ITEMS: List<SourcePortalItem> =
             coverBadge = "4K HDR",
         ),
         SourcePortalItem(
-            id = "builtin:smb",
-            kind = Kind.SMB,
-            title = "SMB 共享",
-            subtitle = "NAS · 3D 蓝光原盘",
-            accentTint = 0xFF4C9AFFL,
+            id = "builtin:jellyfin",
+            kind = Kind.JELLYFIN,
+            title = "Jellyfin",
+            subtitle = "开源直连 · 原画播放",
+            accentTint = 0xFF7B61FFL,
             ctaLabel = "连接片库",
             isPlugin = false,
             action = PortalEntryAction.OPEN_SHEET,
-            sheetName = "SMB",
-            coverBadge = "3D ISO",
+            sheetName = "Jellyfin",
+            coverBadge = "DIRECT",
         ),
         SourcePortalItem(
             id = "builtin:dav",
@@ -175,18 +187,6 @@ val BUILT_IN_SOURCE_PORTAL_ITEMS: List<SourcePortalItem> =
             action = PortalEntryAction.OPEN_SHEET,
             sheetName = "WebDAV",
             coverBadge = "CLOUD",
-        ),
-        SourcePortalItem(
-            id = "builtin:local",
-            kind = Kind.LOCAL,
-            title = "本机目录",
-            subtitle = "头显本地影片与 ISO",
-            accentTint = 0xFFE5A952L,
-            ctaLabel = "选择目录",
-            isPlugin = false,
-            action = PortalEntryAction.PICK_LOCAL_DIR,
-            sheetName = "",
-            coverBadge = "LOCAL",
         ),
     )
 
@@ -362,9 +362,9 @@ data class PortalSleevePose(
     val visible: Boolean,
 )
 
-// Clean upright spatial depth shelf: zero Y-skew distortion, symmetric spacing,
-// genuine stereoscopic +Z elevation on focused card, and continuous horizontal edge-feathering.
-private val SHELF_STEP_X_DP = floatArrayOf(0f, 234f, 424f, 578f, 700f)
+// Clean upright spatial depth shelf: zero Y-skew distortion, golden-perspective tapering gaps
+// (0<->1: ~16.5dp, 1<->2: ~14.2dp, 2<->3: ~12.2dp), stereoscopic +Z lift, and DstIn edge feathering.
+private val SHELF_STEP_X_DP = floatArrayOf(0f, 236f, 439f, 614f, 764f)
 private val SHELF_STEP_Z_DP = floatArrayOf(46f, 22f, 8f, 0f, 0f)
 private val SHELF_STEP_SCALE = floatArrayOf(1.00f, 0.86f, 0.74f, 0.64f, 0.56f)
 private val SHELF_STEP_ALPHA = floatArrayOf(1.00f, 0.96f, 0.88f, 0.76f, 0.00f)
@@ -631,7 +631,7 @@ fun SpatialOnboardingPortal(
         val scaleFactor = computePortalScaleFactor(maxWidth.value, maxHeight.value)
         val cardWidth = (236f * scaleFactor).dp
         val cardHeight = (354f * scaleFactor).dp // Strict 2:3 collector monolith ratio
-        val cardStepPx = with(density) { (234f * scaleFactor).dp.toPx().coerceAtLeast(120f) }
+        val cardStepPx = with(density) { (236f * scaleFactor).dp.toPx().coerceAtLeast(120f) }
 
         val chromeAlpha = (1f - recedeProgress).coerceIn(0f, 1f) * (1f - exitProgress)
 
@@ -1060,8 +1060,8 @@ private fun PortalCollectorSleeve(
         }
 
     // Generous inner padding inside zOffset so hover-scaled sleeve corners NEVER clip on PICO OS 6.
-    val zPadH = (16f * scaleFactor).dp
-    val zPadV = (16f * scaleFactor).dp
+    val zPadH = (20f * scaleFactor).dp
+    val zPadV = (20f * scaleFactor).dp
 
     Box(
         modifier =
@@ -1097,30 +1097,18 @@ private fun PortalCollectorSleeve(
                 1.0f to Color.Transparent,
             )
 
-        // IMPORTANT: spatialHoverEffect precedes clip/background/border per AGENTS.md spatial rules.
-        // Smooth DstIn horizontal edge feathering applied via CompositingStrategy.Offscreen on outer cards
-        // so cards dissolve seamlessly into passthrough air with zero harsh vertical cutoff.
+        // CRITICAL PICO OS 6 Spatial Hover + Offscreen Layer Rule (matching Design.kt):
+        // Keep pose scale/alpha AND spatialHoverEffect { scale(...) } on an outer wrapper Box
+        // OUTSIDE the inner card's Offscreen DstIn layer & .clip(sleeveShape). Otherwise scaling
+        // 1.056x inside a fixed-size Offscreen rect or on the same Box as .clip() chops all 4
+        // rounded corners into sharp 90° right angles on B3110!
         Box(
             modifier =
-                Modifier.size(cardWidth, cardHeight)
-                    .graphicsLayer {
-                        scaleX = pose.scale
-                        scaleY = pose.scale
-                        alpha = pose.alpha
-                        if (edgeFadeBrush != null) {
-                            compositingStrategy = CompositingStrategy.Offscreen
-                        }
-                    }
-                    .let { base ->
-                        if (edgeFadeBrush != null) {
-                            base.drawWithContent {
-                                drawContent()
-                                drawRect(brush = edgeFadeBrush, blendMode = BlendMode.DstIn)
-                            }
-                        } else {
-                            base
-                        }
-                    }
+                Modifier.graphicsLayer {
+                    scaleX = pose.scale
+                    scaleY = pose.scale
+                    alpha = pose.alpha
+                }
                     .let { base ->
                         if (interactive) {
                             base.spatialHoverEffectGroup(cardHoverGroup)
@@ -1138,167 +1126,185 @@ private fun PortalCollectorSleeve(
                         } else {
                             base
                         }
-                    }
-                    .clip(sleeveShape)
-                    .background(sleeveFillBrush)
-                    .background(topSpecularBrush)
-                    .border(BorderStroke(1.dp, rimBrush), sleeveShape),
+                    },
+            contentAlignment = Alignment.Center,
         ) {
-            // Sculptural studio key-light wash — wakes ONLY on the focused center monolith (flanking cards stay pure monochrome obsidian)
-            Canvas(Modifier.matchParentSize()) {
-                val w = size.width
-                val h = size.height
-                if (focus > 0.02f) {
+            Box(
+                modifier =
+                    Modifier.size(cardWidth, cardHeight)
+                        .let { base ->
+                            if (edgeFadeBrush != null) {
+                                base.graphicsLayer {
+                                    compositingStrategy = CompositingStrategy.Offscreen
+                                }.drawWithContent {
+                                    drawContent()
+                                    drawRect(brush = edgeFadeBrush, blendMode = BlendMode.DstIn)
+                                }
+                            } else {
+                                base
+                            }
+                        }
+                        .clip(sleeveShape)
+                        .background(sleeveFillBrush)
+                        .background(topSpecularBrush)
+                        .border(BorderStroke(1.dp, rimBrush), sleeveShape),
+            ) {
+                // Sculptural studio key-light wash — wakes ONLY on the focused center monolith (flanking cards stay pure monochrome obsidian)
+                Canvas(Modifier.matchParentSize()) {
+                    val w = size.width
+                    val h = size.height
+                    if (focus > 0.02f) {
+                        drawRect(
+                            brush =
+                                Brush.radialGradient(
+                                    colors =
+                                        listOf(
+                                            accentColor.copy(alpha = 0.25f * focus),
+                                            accentColor.copy(alpha = 0.08f * focus),
+                                            Color.Transparent,
+                                        ),
+                                    center = Offset(w * 0.5f, h * 0.28f),
+                                    radius = maxOf(w, h) * 0.68f,
+                                )
+                        )
+                    }
+                    // Whisper-soft neutral optical halo right behind the floating emblem
                     drawRect(
                         brush =
                             Brush.radialGradient(
                                 colors =
                                     listOf(
-                                        accentColor.copy(alpha = 0.25f * focus),
-                                        accentColor.copy(alpha = 0.08f * focus),
+                                        Color.White.copy(alpha = lerpFloat(0.045f, 0.11f, focus)),
                                         Color.Transparent,
                                     ),
-                                center = Offset(w * 0.5f, h * 0.28f),
-                                radius = maxOf(w, h) * 0.68f,
+                                center = Offset(w * 0.5f, h * 0.34f),
+                                radius = w * 0.44f,
                             )
                     )
                 }
-                // Whisper-soft neutral optical halo right behind the floating emblem
-                drawRect(
-                    brush =
-                        Brush.radialGradient(
-                            colors =
-                                listOf(
-                                    Color.White.copy(alpha = lerpFloat(0.045f, 0.11f, focus)),
-                                    Color.Transparent,
-                                ),
-                            center = Offset(w * 0.5f, h * 0.34f),
-                            radius = w * 0.44f,
-                        )
-                )
-            }
 
-            Column(
-                modifier =
-                    Modifier.fillMaxSize()
-                        .padding(
-                            start = (18f * scaleFactor).dp,
-                            end = (18f * scaleFactor).dp,
-                            top = (22f * scaleFactor).dp,
-                            bottom = (18f * scaleFactor).dp,
-                        ),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                // Upper Pure Floating Monochrome Brand Emblem (no nested rectangle, no square medallion box)
-                Box(
-                    modifier = Modifier.fillMaxWidth().weight(0.56f),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    val iconSize = (lerpFloat(54f, 70f, focus) * scaleFactor).dp
-                    Image(
-                        imageVector = portalBrandIcon(item.kind),
-                        contentDescription = null,
-                        modifier = Modifier.size(iconSize),
-                        colorFilter =
-                            ColorFilter.tint(
-                                Color(0xFFF5F7FB).copy(alpha = lerpFloat(0.72f, 0.99f, focus))
-                            ),
-                    )
-                }
-
-                // Lower Clean Editorial Typography & Center-Only Pill CTA
                 Column(
                     modifier =
-                        Modifier.fillMaxWidth()
-                            .weight(0.44f)
+                        Modifier.fillMaxSize()
                             .padding(
-                                top = (lerpFloat(14f, 4f, pose.ctaVisibility) * scaleFactor).dp,
+                                start = (18f * scaleFactor).dp,
+                                end = (18f * scaleFactor).dp,
+                                top = (22f * scaleFactor).dp,
+                                bottom = (18f * scaleFactor).dp,
                             ),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy((5f * scaleFactor).dp),
+                    // Upper Pure Floating Monochrome Brand Emblem (no nested rectangle, no square medallion box)
+                    Box(
+                        modifier = Modifier.fillMaxWidth().weight(0.56f),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        PVText(
-                            text = item.title,
-                            style =
-                                PicoTheme.typography.titleLarge.copy(
-                                    fontSize = (lerpFloat(18f, 21f, focus) * scaleFactor).sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    letterSpacing = (-0.3).sp,
+                        val iconSize = (lerpFloat(54f, 70f, focus) * scaleFactor).dp
+                        Image(
+                            imageVector = portalBrandIcon(item.kind),
+                            contentDescription = null,
+                            modifier = Modifier.size(iconSize),
+                            colorFilter =
+                                ColorFilter.tint(
+                                    Color(0xFFF5F7FB).copy(alpha = lerpFloat(0.72f, 0.99f, focus))
                                 ),
-                            color = Color.White.copy(alpha = lerpFloat(0.76f, 0.99f, focus)),
-                            textAlign = TextAlign.Center,
-                            maxLines = 1,
-                        )
-                        PVText(
-                            text = item.subtitle,
-                            style =
-                                PicoTheme.typography.bodySmall.copy(
-                                    fontSize = (12f * scaleFactor).sp,
-                                    fontWeight = FontWeight.Normal,
-                                ),
-                            color = Color.White.copy(alpha = lerpFloat(0.46f, 0.70f, focus)),
-                            textAlign = TextAlign.Center,
-                            maxLines = 1,
                         )
                     }
 
-                    // Center-only Frosted White Pill CTA (strictly rendered only for the focused card)
-                    if (isCenterFocused && pose.ctaVisibility > 0.05f) {
-                        PortalPrimaryCtaPill(
-                            label = item.ctaLabel,
-                            scaleFactor = scaleFactor,
-                            visibility = pose.ctaVisibility,
-                            enabled = interactive && pose.ctaVisibility > 0.5f,
-                            onClick = onCtaClick,
-                        )
-                    } else {
-                        Spacer(Modifier.height((8f * scaleFactor).dp))
+                    // Lower Clean Editorial Typography & Center-Only Pill CTA
+                    Column(
+                        modifier =
+                            Modifier.fillMaxWidth()
+                                .weight(0.44f)
+                                .padding(
+                                    top = (lerpFloat(14f, 4f, pose.ctaVisibility) * scaleFactor).dp,
+                                ),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy((5f * scaleFactor).dp),
+                        ) {
+                            PVText(
+                                text = item.title,
+                                style =
+                                    PicoTheme.typography.titleLarge.copy(
+                                        fontSize = (lerpFloat(18f, 21f, focus) * scaleFactor).sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        letterSpacing = (-0.3).sp,
+                                    ),
+                                color = Color.White.copy(alpha = lerpFloat(0.76f, 0.99f, focus)),
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                            )
+                            PVText(
+                                text = item.subtitle,
+                                style =
+                                    PicoTheme.typography.bodySmall.copy(
+                                        fontSize = (12f * scaleFactor).sp,
+                                        fontWeight = FontWeight.Normal,
+                                    ),
+                                color = Color.White.copy(alpha = lerpFloat(0.46f, 0.70f, focus)),
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                            )
+                        }
+
+                        // Center-only Frosted White Pill CTA (strictly rendered only for the focused card)
+                        if (isCenterFocused && pose.ctaVisibility > 0.05f) {
+                            PortalPrimaryCtaPill(
+                                label = item.ctaLabel,
+                                scaleFactor = scaleFactor,
+                                visibility = pose.ctaVisibility,
+                                enabled = interactive && pose.ctaVisibility > 0.5f,
+                                onClick = onCtaClick,
+                            )
+                        } else {
+                            Spacer(Modifier.height((8f * scaleFactor).dp))
+                        }
                     }
                 }
-            }
 
-            // Depth dimming scrim placed BEFORE hover wake overlay so eye-gaze cleanly wakes flanking cards!
-            val dimScrim = (1f - lum) * 0.28f
-            if (dimScrim > 0.01f) {
-                Box(
-                    Modifier.matchParentSize()
-                        .clip(sleeveShape)
-                        .background(Color(0xFF030407).copy(alpha = dimScrim))
-                )
-            }
+                // Depth dimming scrim placed BEFORE hover wake overlay so eye-gaze cleanly wakes flanking cards!
+                val dimScrim = (1f - lum) * 0.28f
+                if (dimScrim > 0.01f) {
+                    Box(
+                        Modifier.matchParentSize()
+                            .clip(sleeveShape)
+                            .background(Color(0xFF030407).copy(alpha = dimScrim))
+                    )
+                }
 
-            // Unmistakable, crisp eye-gaze hover wake (placed ABOVE dimScrim so flanking cards clearly light up on gaze)
-            if (interactive) {
-                val hoverRimBrush =
-                    Brush.verticalGradient(
-                        0.0f to Color.White.copy(alpha = if (isCenterFocused) 0.74f else 0.80f),
-                        0.45f to accentColor.copy(alpha = if (isCenterFocused) 0.42f else 0.52f),
-                        1.0f to Color.White.copy(alpha = 0.28f),
-                    )
-                val hoverFillBrush =
-                    Brush.verticalGradient(
-                        0.0f to Color.White.copy(alpha = if (isCenterFocused) 0.08f else 0.14f),
-                        0.45f to accentColor.copy(alpha = if (isCenterFocused) 0.04f else 0.09f),
-                        1.0f to Color.White.copy(alpha = 0.02f),
-                    )
-                Box(
-                    Modifier.matchParentSize()
-                        .spatialHoverEffect { ctx ->
-                            animation(tween(durationMillis = 135, easing = FastOutSlowInEasing)) {
-                                alpha(if (ctx.isActive) 1f else 0f)
-                            }
-                        }
-                        .clip(sleeveShape)
-                        .background(hoverFillBrush)
-                        .border(
-                            BorderStroke(if (isCenterFocused) 1.5.dp else 1.75.dp, hoverRimBrush),
-                            sleeveShape,
+                // Unmistakable, crisp eye-gaze hover wake (placed ABOVE dimScrim so flanking cards clearly light up on gaze)
+                if (interactive) {
+                    val hoverRimBrush =
+                        Brush.verticalGradient(
+                            0.0f to Color.White.copy(alpha = if (isCenterFocused) 0.74f else 0.80f),
+                            0.45f to accentColor.copy(alpha = if (isCenterFocused) 0.42f else 0.52f),
+                            1.0f to Color.White.copy(alpha = 0.28f),
                         )
-                )
+                    val hoverFillBrush =
+                        Brush.verticalGradient(
+                            0.0f to Color.White.copy(alpha = if (isCenterFocused) 0.08f else 0.14f),
+                            0.45f to accentColor.copy(alpha = if (isCenterFocused) 0.04f else 0.09f),
+                            1.0f to Color.White.copy(alpha = 0.02f),
+                        )
+                    Box(
+                        Modifier.matchParentSize()
+                            .spatialHoverEffect { ctx ->
+                                animation(tween(durationMillis = 135, easing = FastOutSlowInEasing)) {
+                                    alpha(if (ctx.isActive) 1f else 0f)
+                                }
+                            }
+                            .clip(sleeveShape)
+                            .background(hoverFillBrush)
+                            .border(
+                                BorderStroke(if (isCenterFocused) 1.5.dp else 1.75.dp, hoverRimBrush),
+                                sleeveShape,
+                            )
+                    )
+                }
             }
         }
     }

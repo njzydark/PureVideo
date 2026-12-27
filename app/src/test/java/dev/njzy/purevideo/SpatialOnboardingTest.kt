@@ -47,22 +47,22 @@ class SpatialOnboardingTest {
         val items = buildSourcePortalItems()
         assertEquals(6, items.size)
         assertEquals(
-            listOf("Jellyfin", "哔哩哔哩", "Emby", "SMB 共享", "WebDAV", "本机目录"),
+            listOf("本机目录", "SMB 共享", "哔哩哔哩", "Emby", "Jellyfin", "WebDAV"),
             items.map { it.title },
         )
         assertEquals(
             listOf(
-                "开源直连 · 原画播放",
+                "头显本地影片与 ISO",
+                "NAS · 3D 蓝光原盘",
                 "4K 番剧 · 空间弹幕",
                 "海报墙 · 多版本 · 4K HDR",
-                "NAS · 3D 蓝光原盘",
+                "开源直连 · 原画播放",
                 "网盘挂载 · 远程影音",
-                "头显本地影片与 ISO",
             ),
             items.map { it.subtitle },
         )
         assertEquals(
-            listOf("连接片库", "扫码登录", "连接片库", "连接片库", "连接片库", "选择目录"),
+            listOf("选择目录", "连接片库", "扫码登录", "连接片库", "连接片库", "连接片库"),
             items.map { it.ctaLabel },
         )
         assertEquals(DEFAULT_PORTAL_CENTER_INDEX, resolveDefaultPortalFocusIndex(items))
@@ -85,10 +85,11 @@ class SpatialOnboardingTest {
         assertEquals(7, extended.size)
         assertTrue(extended.last().isPlugin)
         assertEquals(PortalRouteOutcome.PluginAction("plugin:plex"), resolvePortalCtaAction(extended.last()))
-        assertEquals(2, resolveDefaultPortalFocusIndex(extended))
-        assertEquals(1, resolveDefaultPortalFocusIndex(extended, lastFocusedId = "builtin:bili"))
+        assertEquals(3, resolveDefaultPortalFocusIndex(extended))
+        assertEquals(2, resolveDefaultPortalFocusIndex(extended, lastFocusedId = "builtin:bili"))
+        assertEquals(4, resolveDefaultPortalFocusIndex(extended, lastFocusedId = "builtin:jellyfin"))
         assertEquals(6, resolveDefaultPortalFocusIndex(extended, lastFocusedId = "plugin:plex"))
-        assertEquals(2, resolveDefaultPortalFocusIndex(extended, lastFocusedId = "plugin:removed"))
+        assertEquals(3, resolveDefaultPortalFocusIndex(extended, lastFocusedId = "plugin:removed"))
     }
 
     @Test
@@ -178,17 +179,26 @@ class SpatialOnboardingTest {
         assertEquals(0f, right3.zOffsetDp, 1e-3f)
         assertTrue("Outer +3 card must stay visible to signal scrollability", right3.visible)
 
+        // Strictly positive, smoothly tapering perspective gaps between ALL consecutive sleeves
+        val cardW = 236f
+        val gap01 = (right1.translationXDp - cardW * right1.scale * 0.5f) - (center.translationXDp + cardW * center.scale * 0.5f)
+        val gap12 = (right2.translationXDp - cardW * right2.scale * 0.5f) - (right1.translationXDp + cardW * right1.scale * 0.5f)
+        val gap23 = (right3.translationXDp - cardW * right3.scale * 0.5f) - (right2.translationXDp + cardW * right2.scale * 0.5f)
+        assertTrue("0<->1 gap must be clean ($gap01 dp)", gap01 >= 14f)
+        assertTrue("1<->2 gap must match perspective rhythm, never squashed ($gap12 dp)", gap12 >= 12f && gap12 < gap01)
+        assertTrue("2<->3 gap must stay cleanly separated ($gap23 dp)", gap23 >= 10f && gap23 < gap12)
+
         // Smooth horizontal edge feathering: center & ±1 stay unfeathered (null); outer ±3 melts smoothly to 0
         assertNull(computePortalEdgeFadeStops(center.translationXDp, 236f * center.scale, 640f))
         assertNull(computePortalEdgeFadeStops(right1.translationXDp, 236f * right1.scale, 640f))
         val right3Stops = computePortalEdgeFadeStops(right3.translationXDp, 236f * right3.scale, 640f)
         assertTrue("Outer +3 card must apply horizontal edge feathering", right3Stops != null && right3Stops.size == 9)
-        assertTrue("Right +3 card fades from higher inner alpha to 0 at outer edge", right3Stops!!.first().second > 0.3f)
+        assertTrue("Right +3 card fades from higher inner alpha to 0 at outer edge", right3Stops!!.first().second > 0.15f)
         assertEquals(0f, right3Stops.last().second, 1e-3f)
         val left3Stops = computePortalEdgeFadeStops(-right3.translationXDp, 236f * right3.scale, 640f)
         assertTrue("Left -3 card must apply mirrored horizontal edge feathering", left3Stops != null && left3Stops.size == 9)
         assertEquals(0f, left3Stops!!.first().second, 1e-3f)
-        assertTrue(left3Stops.last().second > 0.3f)
+        assertTrue(left3Stops.last().second > 0.15f)
 
         // Continuous interpolation at mid-step 0.5f
         val mid = computePortalSleevePose(0.5f)
@@ -247,14 +257,14 @@ class SpatialOnboardingTest {
         assertEquals(5, resolvePortalSnapIndex(5.3f, +0.3f, -900f, items.size))
 
         // Card tap routing: flanking centers, centered activates reused ObsidianSheet / SAF picker
-        assertEquals(PortalRouteOutcome.FocusIndex(3), resolvePortalCardTapAction(3, 2, items))
-        assertEquals(PortalRouteOutcome.OpenSheet("Emby"), resolvePortalCardTapAction(2, 2, items))
-        assertEquals(PortalRouteOutcome.OpenSheet("Jellyfin"), resolvePortalCardTapAction(0, 0, items))
-        assertEquals(PortalRouteOutcome.OpenSheet("扫码登录"), resolvePortalCardTapAction(1, 1, items))
-        assertEquals(PortalRouteOutcome.OpenSheet("SMB"), resolvePortalCardTapAction(3, 3, items))
-        assertEquals(PortalRouteOutcome.OpenSheet("WebDAV"), resolvePortalCardTapAction(4, 4, items))
-        assertEquals(PortalRouteOutcome.PickLocalDir, resolvePortalCardTapAction(5, 5, items))
-        assertEquals(PortalRouteOutcome.None, resolvePortalCardTapAction(99, 2, items))
+        assertEquals(PortalRouteOutcome.FocusIndex(4), resolvePortalCardTapAction(4, 3, items))
+        assertEquals(PortalRouteOutcome.PickLocalDir, resolvePortalCardTapAction(0, 0, items))
+        assertEquals(PortalRouteOutcome.OpenSheet("SMB"), resolvePortalCardTapAction(1, 1, items))
+        assertEquals(PortalRouteOutcome.OpenSheet("扫码登录"), resolvePortalCardTapAction(2, 2, items))
+        assertEquals(PortalRouteOutcome.OpenSheet("Emby"), resolvePortalCardTapAction(3, 3, items))
+        assertEquals(PortalRouteOutcome.OpenSheet("Jellyfin"), resolvePortalCardTapAction(4, 4, items))
+        assertEquals(PortalRouteOutcome.OpenSheet("WebDAV"), resolvePortalCardTapAction(5, 5, items))
+        assertEquals(PortalRouteOutcome.None, resolvePortalCardTapAction(99, 3, items))
 
         // Back / Esc routing: sheet open always dismisses modal first, preserving Portal!
         assertEquals(
