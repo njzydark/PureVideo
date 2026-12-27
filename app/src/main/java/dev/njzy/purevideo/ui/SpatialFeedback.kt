@@ -378,17 +378,21 @@ fun SpatialActionBurstLayer(
             )
         }
     } else {
-        SpatialBurstVisualStage(
-            kind = kind,
-            palette = palette,
-            progress = p,
-            canvasW = canvasW,
-            canvasH = canvasH,
-            heroIcon = heroIcon,
-            coinCount = coinCount,
-            compact = compact,
-            insideFloatingAugment = false,
-        )
+        // Zero-size layout anchor so in-place bursts (e.g. comment like buttons inside LazyColumn)
+        // NEVER stretch the host pill or comment row while overflowing cleanly centered on the button.
+        Box(Modifier.size(0.dp), contentAlignment = Alignment.Center) {
+            SpatialBurstVisualStage(
+                kind = kind,
+                palette = palette,
+                progress = p,
+                canvasW = canvasW,
+                canvasH = canvasH,
+                heroIcon = heroIcon,
+                coinCount = coinCount,
+                compact = compact,
+                insideFloatingAugment = false,
+            )
+        }
     }
 }
 
