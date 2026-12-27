@@ -49,6 +49,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
@@ -600,16 +601,16 @@ fun SpatialOnboardingPortal(
         }
     }
 
-    // Phase 3: Portal <-> Form recede choreography
-    val recedeProgress by
+    // Phase 3: Portal <-> Form recede choreography (kept as State<Float> so outer portal never recomposes per frame)
+    val recedeProgressState =
         animateFloatAsState(
             targetValue = if (receded) 1f else 0f,
             animationSpec = composeTween(durationMillis = 240, easing = FastOutSlowInEasing),
             label = "portalRecede",
         )
 
-    // Phase 4: Portal -> Library contract & fade choreography
-    val exitProgress by
+    // Phase 4: Portal -> Library contract & fade choreography (kept as State<Float>)
+    val exitProgressState =
         animateFloatAsState(
             targetValue = if (exiting) 1f else 0f,
             animationSpec =
@@ -633,48 +634,39 @@ fun SpatialOnboardingPortal(
         val cardHeight = (354f * scaleFactor).dp // Strict 2:3 collector monolith ratio
         val cardStepPx = with(density) { (236f * scaleFactor).dp.toPx().coerceAtLeast(120f) }
 
-        val chromeAlpha = (1f - recedeProgress).coerceIn(0f, 1f) * (1f - exitProgress)
-
         val focusedItem = safeItems[clampedFocus]
-        val headerAccent by
-            animateColorAsState(
-                targetValue = Color(focusedItem.accentTint),
-                animationSpec = composeTween(durationMillis = 420, easing = FastOutSlowInEasing),
-                label = "portalHeaderAccent",
-            )
-        val headerSecondaryAccent by
-            animateColorAsState(
-                targetValue = portalSecondaryAccent(focusedItem.kind, Color(focusedItem.accentTint)),
-                animationSpec = composeTween(durationMillis = 460, easing = FastOutSlowInEasing),
-                label = "portalHeaderSecondaryAccent",
-            )
 
         Column(
             modifier =
                 Modifier.fillMaxSize()
-                    .padding(bottom = (18f * scaleFactor).dp),
+                    .padding(bottom = (6f * scaleFactor).dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
+            verticalArrangement = Arrangement.Bottom,
         ) {
-            // 1. Borderless Vertical Editorial Title backed by Organic Morphing Brand-Tinted Light Nebula
+            // 1. Borderless Vertical Editorial Title backed by Zero-Allocation Organic Fluid Light Nebula
             PortalFloatingHeader(
                 subtitle = resolvePortalHeaderSubtitle(mode),
-                accentColor = headerAccent,
-                secondaryAccentColor = headerSecondaryAccent,
+                focusedKind = focusedItem.kind,
+                targetAccentTint = focusedItem.accentTint,
                 scaleFactor = scaleFactor,
                 animateAurora = !receded && !exiting,
-                zElevationDp = 14f * headerEnter.value * (1f - recedeProgress) * (1f - exitProgress),
+                zElevationProvider = {
+                    14f * headerEnter.value * (1f - recedeProgressState.value) * (1f - exitProgressState.value)
+                },
                 modifier =
                     Modifier.graphicsLayer {
                         val h = headerEnter.value
+                        val recede = recedeProgressState.value
+                        val exit = exitProgressState.value
+                        val chromeAlpha = (1f - recede).coerceIn(0f, 1f) * (1f - exit)
                         alpha = h * chromeAlpha
-                        translationY = (1f - h) * (-10.dp.toPx()) - exitProgress * 8.dp.toPx()
+                        translationY = (1f - h) * (-10.dp.toPx()) - exit * 8.dp.toPx()
                     },
             )
 
             Spacer(Modifier.height((10f * scaleFactor).dp))
 
-            // 2. Upright 3D Depth-Layered Spatial Sleeve Stage with Smooth Edge Feathering
+            // 2. Isolated Upright 3D Depth-Layered Spatial Sleeve Stage (carousel animations only recompose this scope)
             val stageHeight = cardHeight + (34f * scaleFactor).dp
             Box(
                 modifier =
@@ -755,64 +747,38 @@ fun SpatialOnboardingPortal(
                         },
                 contentAlignment = Alignment.Center,
             ) {
-                val currentVirtual = virtualIndexAnim.value
-                safeItems.forEachIndexed { idx, item ->
-                    key(item.id) {
-                        val offsetFromFocus = idx.toFloat() - currentVirtual
-                        val enterVal = cardEnters.getOrNull(idx)?.value ?: 1f
-                        val pose =
-                            computePortalSleevePose(
-                                offsetFromFocus = offsetFromFocus,
-                                scaleFactor = scaleFactor,
-                                recedeProgress = recedeProgress,
-                                enterProgress = enterVal,
-                                exitProgress = exitProgress,
-                            )
-                        if (pose.visible) {
-                            val isCenterFocused = idx == clampedFocus && abs(offsetFromFocus) < 0.35f
-                            val edgeFadeStops =
-                                computePortalEdgeFadeStops(
-                                    cardCenterXDp = pose.translationXDp,
-                                    cardVisualWidthDp = cardWidth.value * pose.scale,
-                                    stageHalfWidthDp = stageHalfWidthDp,
-                                )
-                            PortalCollectorSleeve(
-                                item = item,
-                                pose = pose,
-                                cardWidth = cardWidth,
-                                cardHeight = cardHeight,
-                                scaleFactor = scaleFactor,
-                                edgeFadeStops = edgeFadeStops,
-                                isCenterFocused = isCenterFocused,
-                                interactive = !receded && !exiting,
-                                onCardClick = {
-                                    when (val out = resolvePortalCardTapAction(idx, clampedFocus, safeItems)) {
-                                        is PortalRouteOutcome.FocusIndex -> {
-                                            SpatialSoundEngine.play(ctx, SpatialSoundKind.PORTAL_FOCUS_TICK)
-                                            onFocusIndexChange(out.index)
-                                        }
-                                        is PortalRouteOutcome.OpenSheet,
-                                        PortalRouteOutcome.PickLocalDir,
-                                        is PortalRouteOutcome.PluginAction -> onActivateItem(item)
-                                        PortalRouteOutcome.None -> Unit
-                                    }
-                                },
-                                onCtaClick = { onActivateItem(item) },
-                            )
-                        }
-                    }
-                }
+                PortalSleeveStage(
+                    items = safeItems,
+                    clampedFocus = clampedFocus,
+                    virtualIndexAnim = virtualIndexAnim,
+                    cardEnters = cardEnters,
+                    recedeProgressState = recedeProgressState,
+                    exitProgressState = exitProgressState,
+                    cardWidth = cardWidth,
+                    cardHeight = cardHeight,
+                    scaleFactor = scaleFactor,
+                    stageHalfWidthDp = stageHalfWidthDp,
+                    interactive = !receded && !exiting,
+                    onFocusIndexChange = { nextIdx ->
+                        SpatialSoundEngine.play(ctx, SpatialSoundKind.PORTAL_FOCUS_TICK)
+                        onFocusIndexChange(nextIdx)
+                    },
+                    onActivateItem = onActivateItem,
+                )
             }
 
-            Spacer(Modifier.height((16f * scaleFactor).dp))
+            Spacer(Modifier.height((12f * scaleFactor).dp))
 
-            // 3. Tightly Anchored Pagination Dots + Whisper-Quiet Ghost Footer Link (well above CaptionBar)
+            // 3. Tightly Anchored Pagination Dots + Whisper-Quiet Ghost Footer Link (sits closely above CaptionBar)
             Column(
                 modifier =
                     Modifier.graphicsLayer {
                         val f = footerEnter.value
+                        val recede = recedeProgressState.value
+                        val exit = exitProgressState.value
+                        val chromeAlpha = (1f - recede).coerceIn(0f, 1f) * (1f - exit)
                         alpha = f * chromeAlpha
-                        translationY = (1f - f) * 8.dp.toPx() + exitProgress * 6.dp.toPx()
+                        translationY = (1f - f) * 8.dp.toPx() + exit * 6.dp.toPx()
                     },
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy((8f * scaleFactor).dp),
@@ -838,6 +804,70 @@ fun SpatialOnboardingPortal(
     }
 }
 
+@Composable
+private fun PortalSleeveStage(
+    items: List<SourcePortalItem>,
+    clampedFocus: Int,
+    virtualIndexAnim: Animatable<Float, *>,
+    cardEnters: List<Animatable<Float, *>>,
+    recedeProgressState: androidx.compose.runtime.State<Float>,
+    exitProgressState: androidx.compose.runtime.State<Float>,
+    cardWidth: Dp,
+    cardHeight: Dp,
+    scaleFactor: Float,
+    stageHalfWidthDp: Float,
+    interactive: Boolean,
+    onFocusIndexChange: (Int) -> Unit,
+    onActivateItem: (SourcePortalItem) -> Unit,
+) {
+    val currentVirtual = virtualIndexAnim.value
+    val recedeProgress = recedeProgressState.value
+    val exitProgress = exitProgressState.value
+    items.forEachIndexed { idx, item ->
+        key(item.id) {
+            val offsetFromFocus = idx.toFloat() - currentVirtual
+            val enterVal = cardEnters.getOrNull(idx)?.value ?: 1f
+            val pose =
+                computePortalSleevePose(
+                    offsetFromFocus = offsetFromFocus,
+                    scaleFactor = scaleFactor,
+                    recedeProgress = recedeProgress,
+                    enterProgress = enterVal,
+                    exitProgress = exitProgress,
+                )
+            if (pose.visible) {
+                val isCenterFocused = idx == clampedFocus && abs(offsetFromFocus) < 0.35f
+                val edgeFadeStops =
+                    computePortalEdgeFadeStops(
+                        cardCenterXDp = pose.translationXDp,
+                        cardVisualWidthDp = cardWidth.value * pose.scale,
+                        stageHalfWidthDp = stageHalfWidthDp,
+                    )?.map { (u, a) -> u to ((a * 50f).roundToInt() / 50f) }
+                PortalCollectorSleeve(
+                    item = item,
+                    pose = pose,
+                    cardWidth = cardWidth,
+                    cardHeight = cardHeight,
+                    scaleFactor = scaleFactor,
+                    edgeFadeStops = edgeFadeStops,
+                    isCenterFocused = isCenterFocused,
+                    interactive = interactive,
+                    onCardClick = {
+                        when (val out = resolvePortalCardTapAction(idx, clampedFocus, items)) {
+                            is PortalRouteOutcome.FocusIndex -> onFocusIndexChange(out.index)
+                            is PortalRouteOutcome.OpenSheet,
+                            PortalRouteOutcome.PickLocalDir,
+                            is PortalRouteOutcome.PluginAction -> onActivateItem(item)
+                            PortalRouteOutcome.None -> Unit
+                        }
+                    },
+                    onCtaClick = { onActivateItem(item) },
+                )
+            }
+        }
+    }
+}
+
 private fun portalSecondaryAccent(kind: Kind, fallback: Color): Color =
     when (kind) {
         Kind.EMBY -> Color(0xFF2DD4BF)
@@ -852,13 +882,26 @@ private fun portalSecondaryAccent(kind: Kind, fallback: Color): Color =
 @Composable
 private fun PortalFloatingHeader(
     subtitle: String,
-    accentColor: Color,
-    secondaryAccentColor: Color,
+    focusedKind: Kind,
+    targetAccentTint: Long,
     scaleFactor: Float,
     animateAurora: Boolean,
-    zElevationDp: Float,
+    zElevationProvider: () -> Float,
     modifier: Modifier = Modifier,
 ) {
+    val accentColor by
+        animateColorAsState(
+            targetValue = Color(targetAccentTint),
+            animationSpec = composeTween(durationMillis = 420, easing = FastOutSlowInEasing),
+            label = "portalHeaderAccent",
+        )
+    val secondaryAccentColor by
+        animateColorAsState(
+            targetValue = portalSecondaryAccent(focusedKind, Color(targetAccentTint)),
+            animationSpec = composeTween(durationMillis = 460, easing = FastOutSlowInEasing),
+            label = "portalHeaderSecondaryAccent",
+        )
+
     val twoPi = (2.0 * PI).toFloat()
     // Keep State objects (NOT delegated `by`) so phase reads happen strictly inside Canvas draw phase:
     // ZERO Compose recompositions per frame while the fluid aurora animates at 90Hz!
@@ -898,10 +941,56 @@ private fun PortalFloatingHeader(
     val subShadow = remember { Shadow(Color.Black.copy(alpha = 0.64f), Offset(0f, 1.5f), 12f) }
     val silkHighlight = remember(accentColor) { lerpColor(accentColor, Color.White, 0.42f) }
 
+    // Pre-allocated unit-circle radial brushes (center = Zero, radius = 1f) transformed via GPU matrix:
+    // achieves 0 bytes/frame heap allocation at 90Hz!
+    val darkCoreBrush =
+        remember {
+            Brush.radialGradient(
+                0.0f to Color(0xFF06080E).copy(alpha = 0.52f),
+                0.42f to Color(0xFF06080E).copy(alpha = 0.28f),
+                0.74f to Color(0xFF06080E).copy(alpha = 0.08f),
+                1.0f to Color.Transparent,
+                center = Offset.Zero,
+                radius = 1f,
+            )
+        }
+    val primaryLobeBrush =
+        remember(accentColor) {
+            Brush.radialGradient(
+                0.0f to accentColor.copy(alpha = 0.36f),
+                0.48f to accentColor.copy(alpha = 0.16f),
+                0.80f to accentColor.copy(alpha = 0.04f),
+                1.0f to Color.Transparent,
+                center = Offset.Zero,
+                radius = 1f,
+            )
+        }
+    val secondaryLobeBrush =
+        remember(secondaryAccentColor) {
+            Brush.radialGradient(
+                0.0f to secondaryAccentColor.copy(alpha = 0.28f),
+                0.50f to secondaryAccentColor.copy(alpha = 0.11f),
+                0.82f to secondaryAccentColor.copy(alpha = 0.02f),
+                1.0f to Color.Transparent,
+                center = Offset.Zero,
+                radius = 1f,
+            )
+        }
+    val silkGlintBrush =
+        remember(silkHighlight) {
+            Brush.radialGradient(
+                0.0f to silkHighlight.copy(alpha = 0.20f),
+                0.55f to silkHighlight.copy(alpha = 0.06f),
+                1.0f to Color.Transparent,
+                center = Offset.Zero,
+                radius = 1f,
+            )
+        }
+
     Box(
         modifier =
             modifier
-                .zOffset { zElevationDp.coerceAtLeast(0f).dp.toPx() }
+                .zOffset { zElevationProvider().coerceAtLeast(0f).dp.toPx() }
                 .width((360f * scaleFactor).dp)
                 .height((96f * scaleFactor).dp),
         contentAlignment = Alignment.Center,
@@ -918,22 +1007,12 @@ private fun PortalFloatingHeader(
 
             // 1. Ultra-soft feather-edged dark atmospheric core for effortless white-text legibility over bright walls
             val coreBreath = 1f + 0.06f * sin(phaseC)
+            val coreR = ryBase * 1.15f
             withTransform({
-                scale(scaleX = 1.65f * coreBreath, scaleY = 0.78f / coreBreath, pivot = Offset(cx, cy))
+                translate(left = cx, top = cy)
+                scale(scaleX = coreR * 1.65f * coreBreath, scaleY = coreR * 0.78f / coreBreath, pivot = Offset.Zero)
             }) {
-                drawCircle(
-                    brush =
-                        Brush.radialGradient(
-                            0.0f to Color(0xFF06080E).copy(alpha = 0.52f),
-                            0.42f to Color(0xFF06080E).copy(alpha = 0.28f),
-                            0.74f to Color(0xFF06080E).copy(alpha = 0.08f),
-                            1.0f to Color.Transparent,
-                            center = Offset(cx, cy),
-                            radius = ryBase * 1.15f,
-                        ),
-                    radius = ryBase * 1.15f,
-                    center = Offset(cx, cy),
-                )
+                drawCircle(brush = darkCoreBrush, radius = 1f, center = Offset.Zero)
             }
 
             // 2. Primary morphing brand-color fluid lobe (drifting & stretching organically)
@@ -941,25 +1020,14 @@ private fun PortalFloatingHeader(
             val p1y = cy + ryBase * 0.18f * sin(phaseB)
             val p1r = ryBase * (0.95f + 0.14f * sin(phaseA + 1.2f))
             withTransform({
+                translate(left = p1x, top = p1y)
                 scale(
-                    scaleX = 1.55f + 0.24f * cos(phaseB),
-                    scaleY = 0.72f + 0.14f * sin(phaseA),
-                    pivot = Offset(p1x, p1y),
+                    scaleX = p1r * (1.55f + 0.24f * cos(phaseB)),
+                    scaleY = p1r * (0.72f + 0.14f * sin(phaseA)),
+                    pivot = Offset.Zero,
                 )
             }) {
-                drawCircle(
-                    brush =
-                        Brush.radialGradient(
-                            0.0f to accentColor.copy(alpha = 0.36f),
-                            0.48f to accentColor.copy(alpha = 0.16f),
-                            0.80f to accentColor.copy(alpha = 0.04f),
-                            1.0f to Color.Transparent,
-                            center = Offset(p1x, p1y),
-                            radius = p1r,
-                        ),
-                    radius = p1r,
-                    center = Offset(p1x, p1y),
-                )
+                drawCircle(brush = primaryLobeBrush, radius = 1f, center = Offset.Zero)
             }
 
             // 3. Counter-drifting secondary harmonic fluid lobe
@@ -967,25 +1035,14 @@ private fun PortalFloatingHeader(
             val p2y = cy - ryBase * 0.16f * cos(phaseA)
             val p2r = ryBase * (0.88f + 0.16f * cos(phaseC + 0.7f))
             withTransform({
+                translate(left = p2x, top = p2y)
                 scale(
-                    scaleX = 1.48f + 0.22f * sin(phaseA),
-                    scaleY = 0.76f + 0.12f * cos(phaseC),
-                    pivot = Offset(p2x, p2y),
+                    scaleX = p2r * (1.48f + 0.22f * sin(phaseA)),
+                    scaleY = p2r * (0.76f + 0.12f * cos(phaseC)),
+                    pivot = Offset.Zero,
                 )
             }) {
-                drawCircle(
-                    brush =
-                        Brush.radialGradient(
-                            0.0f to secondaryAccentColor.copy(alpha = 0.28f),
-                            0.50f to secondaryAccentColor.copy(alpha = 0.11f),
-                            0.82f to secondaryAccentColor.copy(alpha = 0.02f),
-                            1.0f to Color.Transparent,
-                            center = Offset(p2x, p2y),
-                            radius = p2r,
-                        ),
-                    radius = p2r,
-                    center = Offset(p2x, p2y),
-                )
+                drawCircle(brush = secondaryLobeBrush, radius = 1f, center = Offset.Zero)
             }
 
             // 4. Subtle luminous silk-white core glint riding the fluid motion
@@ -993,20 +1050,10 @@ private fun PortalFloatingHeader(
             val p3y = cy + ryBase * 0.10f * cos(phaseC + 1.4f)
             val p3r = ryBase * 0.62f
             withTransform({
-                scale(scaleX = 1.45f, scaleY = 0.68f, pivot = Offset(p3x, p3y))
+                translate(left = p3x, top = p3y)
+                scale(scaleX = p3r * 1.45f, scaleY = p3r * 0.68f, pivot = Offset.Zero)
             }) {
-                drawCircle(
-                    brush =
-                        Brush.radialGradient(
-                            0.0f to silkHighlight.copy(alpha = 0.20f),
-                            0.55f to silkHighlight.copy(alpha = 0.06f),
-                            1.0f to Color.Transparent,
-                            center = Offset(p3x, p3y),
-                            radius = p3r,
-                        ),
-                    radius = p3r,
-                    center = Offset(p3x, p3y),
-                )
+                drawCircle(brush = silkGlintBrush, radius = 1f, center = Offset.Zero)
             }
         }
 
@@ -1058,7 +1105,7 @@ private fun PortalCollectorSleeve(
 ) {
     val density = LocalDensity.current
     val sleeveRadius = (24f * scaleFactor).dp
-    val sleeveShape = RoundedCornerShape(sleeveRadius)
+    val sleeveShape = remember(sleeveRadius) { RoundedCornerShape(sleeveRadius) }
     val cardHoverGroup = remember(item.id) { SpatialHoverEffectGroup.obtain() }
 
     val focus = pose.focusWeight
@@ -1100,9 +1147,9 @@ private fun PortalCollectorSleeve(
             )
         val sleeveFillBrush =
             Brush.verticalGradient(
-                0.0f to Color(0xFF151821).copy(alpha = lerpFloat(0.84f, 0.93f, focus)),
-                0.52f to Color(0xFF0A0C11).copy(alpha = lerpFloat(0.88f, 0.95f, focus)),
-                1.0f to Color(0xFF050609).copy(alpha = lerpFloat(0.92f, 0.97f, focus)),
+                0.0f to Color(0xFF151821).copy(alpha = lerpFloat(0.88f, 0.94f, focus)),
+                0.52f to Color(0xFF0A0C11).copy(alpha = lerpFloat(0.92f, 0.96f, focus)),
+                1.0f to Color(0xFF050609).copy(alpha = lerpFloat(0.95f, 0.98f, focus)),
             )
         val topSpecularBrush =
             Brush.verticalGradient(
@@ -1112,13 +1159,14 @@ private fun PortalCollectorSleeve(
             )
 
         // CRITICAL PICO OS 6 Spatial Hover + Clip + Transparent Window Rule:
-        // 1. NEVER place `.silentClick()` (clickable) on an unclipped rectangular Box over a transparent
-        //    window — PICO OS 6 HWUI paints its rectangular default gaze highlight in the 4 outer corners
-        //    outside the 24dp radius, producing sharp 90° corners with white corner triangles on B3110!
-        // 2. Keep the outer wrapper Box NON-CLICKABLE (`Responder` only) so it smoothly scales the entire
-        //    rounded sleeve OUTSIDE `Offscreen DstIn` without clipping scaled corners or drawing any rect.
-        // 3. Place `.clip(sleeveShape)` BEFORE `.spatialHoverEffectGroup(cardHoverGroup).silentClick(...)`
-        //    on the inner card Box so every clickable/hover RenderNode strictly honors the 24dp rounded outline.
+        // 1. On B3110 HWUI, activating `spatialHoverEffect` inside a `zOffset` subtree can bypass
+        //    parent `RenderNode.clipToOutline` (`.clip(sleeveShape)`), exposing any unshaped
+        //    `.background(brush)` or `Canvas.drawRect()` as sharp 90° corners!
+        // 2. Therefore EVERY background fill, scrim, hover sheen, and Canvas wash MUST draw an
+        //    explicit Skia RoundRect (`sleeveShape` / `drawRoundRect(CornerRadius)`) directly —
+        //    zero pixels outside the 24dp radius are ever emitted to the GPU.
+        // 3. Keep the outer scale Box NON-CLICKABLE (`Responder` only) so it smoothly scales the
+        //    entire rounded sleeve OUTSIDE `Offscreen DstIn` without clipping scaled corners.
         Box(
             modifier =
                 Modifier.graphicsLayer {
@@ -1133,7 +1181,7 @@ private fun PortalCollectorSleeve(
                                 )
                                 .spatialHoverEffect { ctx ->
                                     animation(tween(durationMillis = 150, easing = FastOutSlowInEasing)) {
-                                        scale(if (ctx.isActive) (if (isCenterFocused) 1.024f else 1.048f) else 1f)
+                                        scale(if (ctx.isActive) (if (isCenterFocused) 1.024f else 1.045f) else 1f)
                                     }
                                 }
                         } else {
@@ -1171,16 +1219,19 @@ private fun PortalCollectorSleeve(
                                 base
                             }
                         }
-                        .background(sleeveFillBrush)
-                        .background(topSpecularBrush)
+                        .background(sleeveFillBrush, sleeveShape)
+                        .background(topSpecularBrush, sleeveShape)
                         .border(BorderStroke(1.dp, rimBrush), sleeveShape),
             ) {
-                // Sculptural studio key-light wash — wakes ONLY on the focused center monolith (flanking cards stay pure monochrome obsidian)
+                // Sculptural studio key-light wash — drawn strictly via drawRoundRect (never drawRect!)
+                // so HWUI hover layers can NEVER un-clip it into 90° corners on B3110.
                 Canvas(Modifier.matchParentSize()) {
                     val w = size.width
                     val h = size.height
+                    val cornerPx = sleeveRadius.toPx()
+                    val corner = CornerRadius(cornerPx, cornerPx)
                     if (focus > 0.02f) {
-                        drawRect(
+                        drawRoundRect(
                             brush =
                                 Brush.radialGradient(
                                     colors =
@@ -1191,11 +1242,12 @@ private fun PortalCollectorSleeve(
                                         ),
                                     center = Offset(w * 0.5f, h * 0.28f),
                                     radius = maxOf(w, h) * 0.68f,
-                                )
+                                ),
+                            cornerRadius = corner,
                         )
                     }
                     // Whisper-soft neutral optical halo right behind the floating emblem
-                    drawRect(
+                    drawRoundRect(
                         brush =
                             Brush.radialGradient(
                                 colors =
@@ -1205,7 +1257,8 @@ private fun PortalCollectorSleeve(
                                     ),
                                 center = Offset(w * 0.5f, h * 0.34f),
                                 radius = w * 0.44f,
-                            )
+                            ),
+                        cornerRadius = corner,
                     )
                 }
 
@@ -1292,45 +1345,43 @@ private fun PortalCollectorSleeve(
                     }
                 }
 
-                // Depth dimming scrim placed BEFORE hover wake overlay so eye-gaze cleanly wakes flanking cards!
+                // Depth dimming scrim drawn directly with sleeveShape (never un-clips on HWUI hover)
                 val dimScrim = (1f - lum) * 0.28f
                 if (dimScrim > 0.01f) {
                     Box(
                         Modifier.matchParentSize()
-                            .clip(sleeveShape)
-                            .background(Color(0xFF030407).copy(alpha = dimScrim))
+                            .background(Color(0xFF030407).copy(alpha = dimScrim), sleeveShape)
                     )
                 }
 
-                // Unmistakable, crisp eye-gaze hover wake (clipped BEFORE spatialHoverEffect so RenderNode stays rounded)
+                // Sleek eye-gaze hover wake — drawn strictly with sleeveShape (zero milky wash, zero 90° corners)
                 if (interactive) {
                     val hoverRimBrush =
                         remember(accentColor, isCenterFocused) {
                             Brush.verticalGradient(
-                                0.0f to Color.White.copy(alpha = if (isCenterFocused) 0.74f else 0.80f),
-                                0.45f to accentColor.copy(alpha = if (isCenterFocused) 0.42f else 0.52f),
-                                1.0f to Color.White.copy(alpha = 0.28f),
+                                0.0f to Color.White.copy(alpha = if (isCenterFocused) 0.72f else 0.78f),
+                                0.45f to accentColor.copy(alpha = if (isCenterFocused) 0.44f else 0.54f),
+                                1.0f to Color.White.copy(alpha = 0.26f),
                             )
                         }
                     val hoverFillBrush =
                         remember(accentColor, isCenterFocused) {
                             Brush.verticalGradient(
-                                0.0f to Color.White.copy(alpha = if (isCenterFocused) 0.08f else 0.14f),
-                                0.45f to accentColor.copy(alpha = if (isCenterFocused) 0.04f else 0.09f),
-                                1.0f to Color.White.copy(alpha = 0.02f),
+                                0.0f to Color.White.copy(alpha = if (isCenterFocused) 0.05f else 0.065f),
+                                0.45f to accentColor.copy(alpha = if (isCenterFocused) 0.03f else 0.055f),
+                                1.0f to Color.Transparent,
                             )
                         }
                     Box(
                         Modifier.matchParentSize()
-                            .clip(sleeveShape)
                             .spatialHoverEffect { ctx ->
                                 animation(tween(durationMillis = 135, easing = FastOutSlowInEasing)) {
                                     alpha(if (ctx.isActive) 1f else 0f)
                                 }
                             }
-                            .background(hoverFillBrush)
+                            .background(hoverFillBrush, sleeveShape)
                             .border(
-                                BorderStroke(if (isCenterFocused) 1.5.dp else 1.75.dp, hoverRimBrush),
+                                BorderStroke(if (isCenterFocused) 1.5.dp else 1.65.dp, hoverRimBrush),
                                 sleeveShape,
                             )
                     )
@@ -1394,7 +1445,7 @@ private fun PortalPrimaryCtaPill(
                             base
                         }
                     }
-                    .background(pillBrush)
+                    .background(pillBrush, CircleShape)
                     .border(BorderStroke(0.75.dp, Color.White.copy(alpha = 0.85f)), CircleShape),
             contentAlignment = Alignment.Center,
         ) {
@@ -1500,13 +1551,12 @@ private fun PortalGhostFooterLink(
             if (enabled) {
                 Box(
                     Modifier.matchParentSize()
-                        .clip(CircleShape)
                         .spatialHoverEffect { ctx ->
                             animation(tween(durationMillis = 140, easing = FastOutSlowInEasing)) {
                                 alpha(if (ctx.isActive) 1f else 0f)
                             }
                         }
-                        .background(Color.White.copy(alpha = 0.14f))
+                        .background(Color.White.copy(alpha = 0.14f), CircleShape)
                         .border(BorderStroke(0.6.dp, Color.White.copy(alpha = 0.26f)), CircleShape)
                 )
             }
