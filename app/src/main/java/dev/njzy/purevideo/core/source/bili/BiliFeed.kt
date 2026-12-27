@@ -739,7 +739,7 @@ class BiliFeed(
                 ),
                 ref,
             )
-        return parseBiliReplyPage(data)
+        return parseBiliReplyPage(data, includePinned = mode != 2)
     }
 
     fun subReplies(

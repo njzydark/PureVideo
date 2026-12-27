@@ -95,8 +95,8 @@ fun parseBiliToView(data: JSONObject): List<Entry> =
 fun parseBiliReply(j: JSONObject, pinned: Boolean = false): BiliReply? =
     dev.njzy.purevideo.core.source.bili.parseBiliReply(j, pinned)
 
-fun parseBiliReplyPage(data: JSONObject): BiliReplyPage =
-    dev.njzy.purevideo.core.source.bili.parseBiliReplyPage(data)
+fun parseBiliReplyPage(data: JSONObject, includePinned: Boolean = true): BiliReplyPage =
+    dev.njzy.purevideo.core.source.bili.parseBiliReplyPage(data, includePinned)
 
 fun parseBiliSubReplies(data: JSONObject): Pair<List<BiliReply>, Boolean> =
     dev.njzy.purevideo.core.source.bili.parseBiliSubReplies(data)

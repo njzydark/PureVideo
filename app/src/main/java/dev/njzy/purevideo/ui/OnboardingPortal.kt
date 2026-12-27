@@ -662,6 +662,7 @@ fun SpatialOnboardingPortal(
                 accentColor = headerAccent,
                 secondaryAccentColor = headerSecondaryAccent,
                 scaleFactor = scaleFactor,
+                animateAurora = !receded && !exiting,
                 zElevationDp = 14f * headerEnter.value * (1f - recedeProgress) * (1f - exitProgress),
                 modifier =
                     Modifier.graphicsLayer {
@@ -854,34 +855,44 @@ private fun PortalFloatingHeader(
     accentColor: Color,
     secondaryAccentColor: Color,
     scaleFactor: Float,
+    animateAurora: Boolean,
     zElevationDp: Float,
     modifier: Modifier = Modifier,
 ) {
     val twoPi = (2.0 * PI).toFloat()
-    val infinite = rememberInfiniteTransition(label = "portalHeaderAurora")
-    // Mutually incommensurate slow periods (6.8s / 9.3s / 11.9s) create continuously morphing,
-    // organic, non-repeating fluid light silhouettes behind the borderless vertical typography.
-    val phaseA by
-        infinite.animateFloat(
-            initialValue = 0f,
-            targetValue = twoPi,
-            animationSpec = infiniteRepeatable(composeTween(6800, easing = LinearEasing), RepeatMode.Restart),
-            label = "auroraA",
-        )
-    val phaseB by
-        infinite.animateFloat(
-            initialValue = 0f,
-            targetValue = twoPi,
-            animationSpec = infiniteRepeatable(composeTween(9300, easing = LinearEasing), RepeatMode.Restart),
-            label = "auroraB",
-        )
-    val phaseC by
-        infinite.animateFloat(
-            initialValue = 0f,
-            targetValue = twoPi,
-            animationSpec = infiniteRepeatable(composeTween(11900, easing = LinearEasing), RepeatMode.Restart),
-            label = "auroraC",
-        )
+    // Keep State objects (NOT delegated `by`) so phase reads happen strictly inside Canvas draw phase:
+    // ZERO Compose recompositions per frame while the fluid aurora animates at 90Hz!
+    val phaseAState: androidx.compose.runtime.State<Float>
+    val phaseBState: androidx.compose.runtime.State<Float>
+    val phaseCState: androidx.compose.runtime.State<Float>
+    if (animateAurora) {
+        val infinite = rememberInfiniteTransition(label = "portalHeaderAurora")
+        phaseAState =
+            infinite.animateFloat(
+                initialValue = 0f,
+                targetValue = twoPi,
+                animationSpec = infiniteRepeatable(composeTween(6800, easing = LinearEasing), RepeatMode.Restart),
+                label = "auroraA",
+            )
+        phaseBState =
+            infinite.animateFloat(
+                initialValue = 0f,
+                targetValue = twoPi,
+                animationSpec = infiniteRepeatable(composeTween(9300, easing = LinearEasing), RepeatMode.Restart),
+                label = "auroraB",
+            )
+        phaseCState =
+            infinite.animateFloat(
+                initialValue = 0f,
+                targetValue = twoPi,
+                animationSpec = infiniteRepeatable(composeTween(11900, easing = LinearEasing), RepeatMode.Restart),
+                label = "auroraC",
+            )
+    } else {
+        phaseAState = remember { mutableFloatStateOf(0.4f) }
+        phaseBState = remember { mutableFloatStateOf(1.1f) }
+        phaseCState = remember { mutableFloatStateOf(2.2f) }
+    }
 
     val titleShadow = remember { Shadow(Color.Black.copy(alpha = 0.68f), Offset(0f, 2f), 14f) }
     val subShadow = remember { Shadow(Color.Black.copy(alpha = 0.64f), Offset(0f, 1.5f), 12f) }
@@ -897,6 +908,9 @@ private fun PortalFloatingHeader(
     ) {
         // Completely borderless organic morphing fluid light clouds behind the vertical typography
         Canvas(Modifier.fillMaxSize()) {
+            val phaseA = phaseAState.value
+            val phaseB = phaseBState.value
+            val phaseC = phaseCState.value
             val cx = size.width * 0.5f
             val cy = size.height * 0.5f
             val rxBase = size.width * 0.42f
@@ -1097,11 +1111,14 @@ private fun PortalCollectorSleeve(
                 1.0f to Color.Transparent,
             )
 
-        // CRITICAL PICO OS 6 Spatial Hover + Offscreen Layer Rule (matching Design.kt):
-        // Keep pose scale/alpha AND spatialHoverEffect { scale(...) } on an outer wrapper Box
-        // OUTSIDE the inner card's Offscreen DstIn layer & .clip(sleeveShape). Otherwise scaling
-        // 1.056x inside a fixed-size Offscreen rect or on the same Box as .clip() chops all 4
-        // rounded corners into sharp 90° right angles on B3110!
+        // CRITICAL PICO OS 6 Spatial Hover + Clip + Transparent Window Rule:
+        // 1. NEVER place `.silentClick()` (clickable) on an unclipped rectangular Box over a transparent
+        //    window — PICO OS 6 HWUI paints its rectangular default gaze highlight in the 4 outer corners
+        //    outside the 24dp radius, producing sharp 90° corners with white corner triangles on B3110!
+        // 2. Keep the outer wrapper Box NON-CLICKABLE (`Responder` only) so it smoothly scales the entire
+        //    rounded sleeve OUTSIDE `Offscreen DstIn` without clipping scaled corners or drawing any rect.
+        // 3. Place `.clip(sleeveShape)` BEFORE `.spatialHoverEffectGroup(cardHoverGroup).silentClick(...)`
+        //    on the inner card Box so every clickable/hover RenderNode strictly honors the 24dp rounded outline.
         Box(
             modifier =
                 Modifier.graphicsLayer {
@@ -1111,16 +1128,12 @@ private fun PortalCollectorSleeve(
                 }
                     .let { base ->
                         if (interactive) {
-                            base.spatialHoverEffectGroup(cardHoverGroup)
-                                .silentClick(
-                                    label =
-                                        if (isCenterFocused) "${item.title} · ${item.ctaLabel}"
-                                        else item.title,
-                                    on = onCardClick,
+                            base.spatialHoverEffectGroup(
+                                    cardHoverGroup.behavior(SpatialHoverEffectGroup.Behavior.Responder)
                                 )
                                 .spatialHoverEffect { ctx ->
                                     animation(tween(durationMillis = 150, easing = FastOutSlowInEasing)) {
-                                        scale(if (ctx.isActive) (if (isCenterFocused) 1.026f else 1.056f) else 1f)
+                                        scale(if (ctx.isActive) (if (isCenterFocused) 1.024f else 1.048f) else 1f)
                                     }
                                 }
                         } else {
@@ -1145,6 +1158,19 @@ private fun PortalCollectorSleeve(
                             }
                         }
                         .clip(sleeveShape)
+                        .let { base ->
+                            if (interactive) {
+                                base.spatialHoverEffectGroup(cardHoverGroup)
+                                    .silentClick(
+                                        label =
+                                            if (isCenterFocused) "${item.title} · ${item.ctaLabel}"
+                                            else item.title,
+                                        on = onCardClick,
+                                    )
+                            } else {
+                                base
+                            }
+                        }
                         .background(sleeveFillBrush)
                         .background(topSpecularBrush)
                         .border(BorderStroke(1.dp, rimBrush), sleeveShape),
@@ -1276,28 +1302,32 @@ private fun PortalCollectorSleeve(
                     )
                 }
 
-                // Unmistakable, crisp eye-gaze hover wake (placed ABOVE dimScrim so flanking cards clearly light up on gaze)
+                // Unmistakable, crisp eye-gaze hover wake (clipped BEFORE spatialHoverEffect so RenderNode stays rounded)
                 if (interactive) {
                     val hoverRimBrush =
-                        Brush.verticalGradient(
-                            0.0f to Color.White.copy(alpha = if (isCenterFocused) 0.74f else 0.80f),
-                            0.45f to accentColor.copy(alpha = if (isCenterFocused) 0.42f else 0.52f),
-                            1.0f to Color.White.copy(alpha = 0.28f),
-                        )
+                        remember(accentColor, isCenterFocused) {
+                            Brush.verticalGradient(
+                                0.0f to Color.White.copy(alpha = if (isCenterFocused) 0.74f else 0.80f),
+                                0.45f to accentColor.copy(alpha = if (isCenterFocused) 0.42f else 0.52f),
+                                1.0f to Color.White.copy(alpha = 0.28f),
+                            )
+                        }
                     val hoverFillBrush =
-                        Brush.verticalGradient(
-                            0.0f to Color.White.copy(alpha = if (isCenterFocused) 0.08f else 0.14f),
-                            0.45f to accentColor.copy(alpha = if (isCenterFocused) 0.04f else 0.09f),
-                            1.0f to Color.White.copy(alpha = 0.02f),
-                        )
+                        remember(accentColor, isCenterFocused) {
+                            Brush.verticalGradient(
+                                0.0f to Color.White.copy(alpha = if (isCenterFocused) 0.08f else 0.14f),
+                                0.45f to accentColor.copy(alpha = if (isCenterFocused) 0.04f else 0.09f),
+                                1.0f to Color.White.copy(alpha = 0.02f),
+                            )
+                        }
                     Box(
                         Modifier.matchParentSize()
+                            .clip(sleeveShape)
                             .spatialHoverEffect { ctx ->
                                 animation(tween(durationMillis = 135, easing = FastOutSlowInEasing)) {
                                     alpha(if (ctx.isActive) 1f else 0f)
                                 }
                             }
-                            .clip(sleeveShape)
                             .background(hoverFillBrush)
                             .border(
                                 BorderStroke(if (isCenterFocused) 1.5.dp else 1.75.dp, hoverRimBrush),
@@ -1338,8 +1368,9 @@ private fun PortalPrimaryCtaPill(
                 }
                 .let { base ->
                     if (enabled) {
-                        base.spatialHoverEffectGroup(group)
-                            .silentClick(label = label, on = onClick)
+                        base.spatialHoverEffectGroup(
+                                group.behavior(SpatialHoverEffectGroup.Behavior.Responder)
+                            )
                             .spatialHoverEffect { ctx ->
                                 animation(tween(durationMillis = 140, easing = FastOutSlowInEasing)) {
                                     scale(if (ctx.isActive) 1.032f else 1f)
@@ -1348,23 +1379,37 @@ private fun PortalPrimaryCtaPill(
                     } else {
                         base
                     }
-                }
-                .clip(CircleShape)
-                .background(pillBrush)
-                .border(BorderStroke(0.75.dp, Color.White.copy(alpha = 0.85f)), CircleShape),
+                },
         contentAlignment = Alignment.Center,
     ) {
-        PVText(
-            text = label,
-            style =
-                PicoTheme.typography.titleSmall.copy(
-                    fontSize = (13.5f * scaleFactor).sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 0.2.sp,
-                ),
-            color = Color(0xFF0E1014),
-            maxLines = 1,
-        )
+        Box(
+            modifier =
+                Modifier.fillMaxSize()
+                    .clip(CircleShape)
+                    .let { base ->
+                        if (enabled) {
+                            base.spatialHoverEffectGroup(group)
+                                .silentClick(label = label, on = onClick)
+                        } else {
+                            base
+                        }
+                    }
+                    .background(pillBrush)
+                    .border(BorderStroke(0.75.dp, Color.White.copy(alpha = 0.85f)), CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            PVText(
+                text = label,
+                style =
+                    PicoTheme.typography.titleSmall.copy(
+                        fontSize = (13.5f * scaleFactor).sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 0.2.sp,
+                    ),
+                color = Color(0xFF0E1014),
+                maxLines = 1,
+            )
+        }
     }
 }
 
@@ -1390,13 +1435,9 @@ private fun PortalPaginationDots(
             Box(
                 modifier =
                     Modifier.height(22.dp)
+                        .clip(CircleShape)
                         .spatialHoverEffectGroup(dotGroup)
                         .silentClick(label = "第 ${i + 1} 项") { onSelect(i) }
-                        .spatialHoverEffect { ctx ->
-                            animation(tween(durationMillis = 130, easing = FastOutSlowInEasing)) {
-                                scale(if (ctx.isActive) 1.32f else 1f)
-                            }
-                        }
                         .padding(horizontal = 3.dp),
                 contentAlignment = Alignment.Center,
             ) {
@@ -1428,8 +1469,9 @@ private fun PortalGhostFooterLink(
             Modifier.height((38f * scaleFactor).dp)
                 .let { base ->
                     if (enabled) {
-                        base.spatialHoverEffectGroup(group)
-                            .silentClick(label = label, on = onClick)
+                        base.spatialHoverEffectGroup(
+                                group.behavior(SpatialHoverEffectGroup.Behavior.Responder)
+                            )
                             .spatialHoverEffect { ctx ->
                                 animation(tween(durationMillis = 140, easing = FastOutSlowInEasing)) {
                                     scale(if (ctx.isActive) 1.03f else 1f)
@@ -1441,29 +1483,44 @@ private fun PortalGhostFooterLink(
                 },
         contentAlignment = Alignment.Center,
     ) {
-        if (enabled) {
-            Box(
-                Modifier.matchParentSize()
-                    .spatialHoverEffect { ctx ->
-                        animation(tween(durationMillis = 140, easing = FastOutSlowInEasing)) {
-                            alpha(if (ctx.isActive) 1f else 0f)
-                        }
-                    }
+        Box(
+            modifier =
+                Modifier.height((38f * scaleFactor).dp)
                     .clip(CircleShape)
-                    .background(Color.White.copy(alpha = 0.14f))
-                    .border(BorderStroke(0.6.dp, Color.White.copy(alpha = 0.26f)), CircleShape)
+                    .let { base ->
+                        if (enabled) {
+                            base.spatialHoverEffectGroup(group)
+                                .silentClick(label = label, on = onClick)
+                        } else {
+                            base
+                        }
+                    },
+            contentAlignment = Alignment.Center,
+        ) {
+            if (enabled) {
+                Box(
+                    Modifier.matchParentSize()
+                        .clip(CircleShape)
+                        .spatialHoverEffect { ctx ->
+                            animation(tween(durationMillis = 140, easing = FastOutSlowInEasing)) {
+                                alpha(if (ctx.isActive) 1f else 0f)
+                            }
+                        }
+                        .background(Color.White.copy(alpha = 0.14f))
+                        .border(BorderStroke(0.6.dp, Color.White.copy(alpha = 0.26f)), CircleShape)
+                )
+            }
+            PVText(
+                text = label,
+                modifier = Modifier.padding(horizontal = (18f * scaleFactor).dp),
+                style =
+                    PicoTheme.typography.bodyMedium.copy(
+                        fontSize = (14f * scaleFactor).sp,
+                        fontWeight = FontWeight.Medium,
+                        shadow = textShadow,
+                    ),
+                color = Color.White.copy(alpha = 0.95f),
             )
         }
-        PVText(
-            text = label,
-            modifier = Modifier.padding(horizontal = (18f * scaleFactor).dp),
-            style =
-                PicoTheme.typography.bodyMedium.copy(
-                    fontSize = (14f * scaleFactor).sp,
-                    fontWeight = FontWeight.Medium,
-                    shadow = textShadow,
-                ),
-            color = Color.White.copy(alpha = 0.95f),
-        )
     }
 }

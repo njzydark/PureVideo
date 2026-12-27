@@ -1500,6 +1500,12 @@ class CoreTest {
         assertEquals(1, parsed.replies[1].previewReplies.size)
         assertEquals("https://i0.hdslb.com/u2.jpg", parsed.replies[1].avatar)
 
+        // Latest-sort mode (mode=2) skips pinned top replies so row #1 is genuinely the newest reply
+        val parsedLatest = parseBiliReplyPage(pageJson, includePinned = false)
+        assertEquals(1, parsedLatest.replies.size)
+        assertFalse(parsedLatest.replies[0].pinned)
+        assertEquals("https://i0.hdslb.com/u2.jpg", parsedLatest.replies[0].avatar)
+
         // Sub-replies pagination
         val subJson =
             JSONObject(

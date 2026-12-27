@@ -34,7 +34,9 @@ import dev.njzy.purevideo.core.source.bili.*
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -1175,6 +1177,10 @@ private fun BiliDetailCommentsSheet(
     val likingRpids = remember { mutableStateMapOf<Long, Boolean>() }
     var overlayToast by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
+    val sheetScope = rememberCoroutineScope()
+    var fetchJob by remember { mutableStateOf<Job?>(null) }
+    var fetchGen by remember { mutableIntStateOf(0) }
+    var hasLoadedOnce by remember { mutableStateOf(false) }
 
     LaunchedEffect(overlayToast) {
         if (overlayToast.isNotBlank()) {
@@ -1201,7 +1207,7 @@ private fun BiliDetailCommentsSheet(
         }
         replaceInState(updated)
         likingRpids[target.rpid] = true
-        l.scope.launch {
+        sheetScope.launch {
             val res = withContext(Dispatchers.IO) { l.shelf.bili.likeReply(aid, bvid, target.rpid, nextLiked) }
             if (!res.ok) {
                 replaceInState(target)
@@ -1211,11 +1217,16 @@ private fun BiliDetailCommentsSheet(
         }
     }
 
-    fun fetchPage(reset: Boolean) {
+    fun fetchPage(reset: Boolean, clearExisting: Boolean = false) {
         if (!reset && (loading || isEnd)) return
         val targetMode = mode
         val offset = if (reset) "" else nextOffset
+        val gen = if (reset) ++fetchGen else fetchGen
         if (reset) {
+            fetchJob?.cancel()
+            if (clearExisting) {
+                replies = emptyList()
+            }
             expandedSubs.clear()
             subHasMore.clear()
             subPage.clear()
@@ -1223,36 +1234,46 @@ private fun BiliDetailCommentsSheet(
             errorMsg = ""
             isEnd = false
             nextOffset = ""
-        }
-        loading = true
-        l.scope.launch {
-            try {
-                val res =
-                    withContext(Dispatchers.IO) {
-                        l.shelf.bili.replies(aid, bvid, mode = targetMode, nextOffset = offset)
-                    }
-                if (mode == targetMode) {
-                    total = res.totalCount.coerceAtLeast(total)
-                    replies =
-                        if (reset) res.replies
-                        else (replies + res.replies).distinctBy { it.rpid }
-                    nextOffset = res.nextOffset
-                    isEnd = res.isEnd
-                    errorMsg = ""
-                }
-            } catch (e: Exception) {
-                errorMsg = (e as? Failure)?.label ?: "评论加载失败"
-            } finally {
-                loading = false
+            if (clearExisting) {
+                sheetScope.launch { listState.scrollToItem(0) }
             }
         }
+        loading = true
+        fetchJob =
+            sheetScope.launch {
+                try {
+                    val res =
+                        withContext(Dispatchers.IO) {
+                            l.shelf.bili.replies(aid, bvid, mode = targetMode, nextOffset = offset)
+                        }
+                    if (fetchGen == gen && mode == targetMode) {
+                        total = res.totalCount.coerceAtLeast(total)
+                        replies =
+                            if (reset) res.replies
+                            else (replies + res.replies).distinctBy { it.rpid }
+                        nextOffset = res.nextOffset
+                        isEnd = res.isEnd
+                        errorMsg = ""
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (fetchGen == gen && mode == targetMode) {
+                        errorMsg = (e as? Failure)?.label ?: "评论加载失败"
+                    }
+                } finally {
+                    if (fetchGen == gen) {
+                        loading = false
+                    }
+                }
+            }
     }
 
     fun fetchSubReplies(rootRpid: Long, more: Boolean) {
         if (subLoading[rootRpid] == true) return
         val nextP = if (more) (subPage[rootRpid] ?: 1) + 1 else 1
         subLoading[rootRpid] = true
-        l.scope.launch {
+        sheetScope.launch {
             try {
                 val (items, hasMore) =
                     withContext(Dispatchers.IO) {
@@ -1262,6 +1283,8 @@ private fun BiliDetailCommentsSheet(
                 expandedSubs[rootRpid] = (prev + items).distinctBy { it.rpid }
                 subHasMore[rootRpid] = hasMore
                 subPage[rootRpid] = nextP
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 // Ignore transient sub-reply errors
             } finally {
@@ -1271,7 +1294,9 @@ private fun BiliDetailCommentsSheet(
     }
 
     LaunchedEffect(aid, mode) {
-        fetchPage(reset = true)
+        val clearNow = hasLoadedOnce || mode != 3
+        hasLoadedOnce = true
+        fetchPage(reset = true, clearExisting = clearNow)
     }
 
     LaunchedEffect(listState, isEnd, loading, replies.size) {
@@ -1297,7 +1322,7 @@ private fun BiliDetailCommentsSheet(
         width = sheetWidth,
         headerContent = {
             Row(
-                Modifier.align(Alignment.CenterStart).padding(end = 224.dp),
+                Modifier.align(Alignment.CenterStart).padding(end = 200.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -1331,10 +1356,15 @@ private fun BiliDetailCommentsSheet(
                 }
             }
             ObsidianSegmentedControl(
-                options = listOf("按热度", "按时间"),
+                options = listOf("最热", "最新"),
                 selectedIndex = if (mode == 3) 0 else 1,
-                onSelect = { idx -> mode = if (idx == 0) 3 else 2 },
-                modifier = Modifier.align(Alignment.CenterEnd).padding(end = 46.dp).width(164.dp),
+                onSelect = { idx ->
+                    val nextMode = if (idx == 0) 3 else 2
+                    if (mode != nextMode) {
+                        mode = nextMode
+                    }
+                },
+                modifier = Modifier.align(Alignment.CenterEnd).padding(end = 46.dp).width(142.dp),
             )
         },
     ) {
@@ -1348,7 +1378,7 @@ private fun BiliDetailCommentsSheet(
                         ) {
                             CometSpinner(size = 18.dp)
                             PVText(
-                                "正在加载评论…",
+                                if (mode == 2) "正在加载最新评论…" else "正在加载热门评论…",
                                 style = PicoTheme.typography.bodySmall.copy(fontSize = 13.5.sp),
                                 color = PVColors.textSecondary,
                             )
@@ -1362,7 +1392,7 @@ private fun BiliDetailCommentsSheet(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             PVText(errorMsg, color = PVColors.textSecondary)
-                            Pill("重试", icons.Refresh, compact = true) { fetchPage(reset = true) }
+                            Pill("重试", icons.Refresh, compact = true) { fetchPage(reset = true, clearExisting = true) }
                         }
                     }
                 }

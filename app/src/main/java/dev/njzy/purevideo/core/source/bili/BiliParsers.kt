@@ -643,7 +643,10 @@ fun parseBiliReply(j: JSONObject, pinned: Boolean = false): BiliReply? {
     )
 }
 
-fun parseBiliReplyPage(data: JSONObject): BiliReplyPage {
+fun parseBiliReplyPage(
+    data: JSONObject,
+    includePinned: Boolean = true,
+): BiliReplyPage {
     val seen = HashSet<Long>()
     val list = mutableListOf<BiliReply>()
     fun addReply(obj: JSONObject?, pinned: Boolean) {
@@ -652,8 +655,10 @@ fun parseBiliReplyPage(data: JSONObject): BiliReplyPage {
         if (seen.add(parsed.rpid)) list += parsed
     }
 
-    data.rows("top_replies").forEach { addReply(it, pinned = true) }
-    data.optJSONObject("top")?.optJSONObject("upper")?.let { addReply(it, pinned = true) }
+    if (includePinned) {
+        data.rows("top_replies").forEach { addReply(it, pinned = true) }
+        data.optJSONObject("top")?.optJSONObject("upper")?.let { addReply(it, pinned = true) }
+    }
     data.rows("replies").forEach { addReply(it, pinned = false) }
 
     val cursor = data.child("cursor")
