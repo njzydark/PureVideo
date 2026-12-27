@@ -569,27 +569,6 @@ fun Dialogs(l: Library, local: () -> Unit) {
                         }
                     }
 
-                    "添加来源" -> {
-                        Column(Modifier.fillMaxWidth()) {
-                            SheetRowItem("连接 Emby 媒体库", "支持海报墙、继续观看与多版本", PVIcons.BrandEmby) {
-                                l.pushModal("Emby")
-                            }
-                            SheetRowItem("连接 Jellyfin 媒体库", "支持海报墙、继续观看、HDR 与 3D 原盘", PVIcons.BrandJellyfin, showTopDivider = true) {
-                                l.pushModal("Jellyfin")
-                            }
-                            SheetRowItem("连接 SMB 局域网共享", "直连 NAS 共享目录，支持 3D 蓝光原盘与外挂字幕", PVIcons.SmbServer, showTopDivider = true) {
-                                l.pushModal("SMB")
-                            }
-                            SheetRowItem("添加 WebDAV 网盘", "支持目录浏览、Range 播放与同目录字幕", PVIcons.BrandWebDav, showTopDivider = true) {
-                                l.pushModal("WebDAV")
-                            }
-                            SheetRowItem("授权本机目录", "通过系统文件选择器读取本机视频与 ISO", icons.Folder, showTopDivider = true, onClick = local)
-                            SheetRowItem("哔哩哔哩扫码登录", "同步账号画质权限与弹幕体验", PVIcons.BrandBilibili, showTopDivider = true) {
-                                l.pushModal("扫码登录")
-                            }
-                        }
-                    }
-
                     "扫码登录" -> Qr(l)
 
                     "检查更新" -> if (BuildConfig.IN_APP_UPDATE_ENABLED) UpdateDetailsSheetContent(l)

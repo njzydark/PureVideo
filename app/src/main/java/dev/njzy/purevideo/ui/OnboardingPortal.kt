@@ -3,9 +3,14 @@ package dev.njzy.purevideo.ui
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween as composeTween
 import androidx.compose.foundation.BorderStroke
@@ -51,7 +56,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp as lerpColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
@@ -72,9 +79,12 @@ import com.pico.spatial.ui.foundation.hover.tween
 import com.pico.spatial.ui.foundation.layout.zOffset
 import dev.njzy.purevideo.core.model.Kind
 import dev.njzy.purevideo.core.model.SourceInstance
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sign
+import kotlin.math.sin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -629,8 +639,14 @@ fun SpatialOnboardingPortal(
         val headerAccent by
             animateColorAsState(
                 targetValue = Color(focusedItem.accentTint),
-                animationSpec = composeTween(durationMillis = 300, easing = FastOutSlowInEasing),
+                animationSpec = composeTween(durationMillis = 420, easing = FastOutSlowInEasing),
                 label = "portalHeaderAccent",
+            )
+        val headerSecondaryAccent by
+            animateColorAsState(
+                targetValue = portalSecondaryAccent(focusedItem.kind, Color(focusedItem.accentTint)),
+                animationSpec = composeTween(durationMillis = 460, easing = FastOutSlowInEasing),
+                label = "portalHeaderSecondaryAccent",
             )
 
         Column(
@@ -640,12 +656,13 @@ fun SpatialOnboardingPortal(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {
-            // 1. Sleek Smoked-Obsidian Micro-Capsule Header (unified with TopNavBar glass DNA, zero duplicate icon)
+            // 1. Borderless Vertical Editorial Title backed by Organic Morphing Brand-Tinted Light Nebula
             PortalFloatingHeader(
                 subtitle = resolvePortalHeaderSubtitle(mode),
                 accentColor = headerAccent,
+                secondaryAccentColor = headerSecondaryAccent,
                 scaleFactor = scaleFactor,
-                zElevationDp = 16f * headerEnter.value * (1f - recedeProgress) * (1f - exitProgress),
+                zElevationDp = 14f * headerEnter.value * (1f - recedeProgress) * (1f - exitProgress),
                 modifier =
                     Modifier.graphicsLayer {
                         val h = headerEnter.value
@@ -654,7 +671,7 @@ fun SpatialOnboardingPortal(
                     },
             )
 
-            Spacer(Modifier.height((22f * scaleFactor).dp))
+            Spacer(Modifier.height((10f * scaleFactor).dp))
 
             // 2. Upright 3D Depth-Layered Spatial Sleeve Stage with Smooth Edge Feathering
             val stageHeight = cardHeight + (34f * scaleFactor).dp
@@ -820,85 +837,194 @@ fun SpatialOnboardingPortal(
     }
 }
 
+private fun portalSecondaryAccent(kind: Kind, fallback: Color): Color =
+    when (kind) {
+        Kind.EMBY -> Color(0xFF2DD4BF)
+        Kind.JELLYFIN -> Color(0xFF00A4DC)
+        Kind.BILI -> Color(0xFF23ADE5)
+        Kind.SMB -> Color(0xFF7DD3FC)
+        Kind.DAV -> Color(0xFF2DD4BF)
+        Kind.LOCAL -> Color(0xFFF59E0B)
+        else -> fallback
+    }
+
 @Composable
 private fun PortalFloatingHeader(
     subtitle: String,
     accentColor: Color,
+    secondaryAccentColor: Color,
     scaleFactor: Float,
     zElevationDp: Float,
     modifier: Modifier = Modifier,
 ) {
-    val capsuleFill =
-        Brush.verticalGradient(
-            0.0f to Color(0xFF171A24).copy(alpha = 0.88f),
-            0.55f to Color(0xFF0C0E14).copy(alpha = 0.92f),
-            1.0f to Color(0xFF07080C).copy(alpha = 0.95f),
+    val twoPi = (2.0 * PI).toFloat()
+    val infinite = rememberInfiniteTransition(label = "portalHeaderAurora")
+    // Mutually incommensurate slow periods (6.8s / 9.3s / 11.9s) create continuously morphing,
+    // organic, non-repeating fluid light silhouettes behind the borderless vertical typography.
+    val phaseA by
+        infinite.animateFloat(
+            initialValue = 0f,
+            targetValue = twoPi,
+            animationSpec = infiniteRepeatable(composeTween(6800, easing = LinearEasing), RepeatMode.Restart),
+            label = "auroraA",
         )
-    val capsuleRim =
-        Brush.verticalGradient(
-            0.0f to Color.White.copy(alpha = 0.36f),
-            0.42f to accentColor.copy(alpha = 0.34f),
-            1.0f to Color.White.copy(alpha = 0.10f),
+    val phaseB by
+        infinite.animateFloat(
+            initialValue = 0f,
+            targetValue = twoPi,
+            animationSpec = infiniteRepeatable(composeTween(9300, easing = LinearEasing), RepeatMode.Restart),
+            label = "auroraB",
         )
-    val topGlint =
-        Brush.horizontalGradient(
-            0.0f to Color.Transparent,
-            0.28f to Color.White.copy(alpha = 0.08f),
-            0.50f to accentColor.copy(alpha = 0.20f),
-            0.72f to Color.White.copy(alpha = 0.08f),
-            1.0f to Color.Transparent,
+    val phaseC by
+        infinite.animateFloat(
+            initialValue = 0f,
+            targetValue = twoPi,
+            animationSpec = infiniteRepeatable(composeTween(11900, easing = LinearEasing), RepeatMode.Restart),
+            label = "auroraC",
         )
+
+    val titleShadow = remember { Shadow(Color.Black.copy(alpha = 0.68f), Offset(0f, 2f), 14f) }
+    val subShadow = remember { Shadow(Color.Black.copy(alpha = 0.64f), Offset(0f, 1.5f), 12f) }
+    val silkHighlight = remember(accentColor) { lerpColor(accentColor, Color.White, 0.42f) }
 
     Box(
         modifier =
             modifier
                 .zOffset { zElevationDp.coerceAtLeast(0f).dp.toPx() }
-                .padding(horizontal = (12f * scaleFactor).dp, vertical = (6f * scaleFactor).dp),
+                .width((360f * scaleFactor).dp)
+                .height((96f * scaleFactor).dp),
         contentAlignment = Alignment.Center,
     ) {
-        Box(
-            modifier =
-                Modifier.height((40f * scaleFactor).dp)
-                    .clip(CircleShape)
-                    .background(capsuleFill)
-                    .background(topGlint)
-                    .border(BorderStroke(0.9.dp, capsuleRim), CircleShape)
-                    .padding(horizontal = (20f * scaleFactor).dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy((12f * scaleFactor).dp),
-            ) {
-                PVText(
-                    text = "PUREVIDEO",
-                    style =
-                        PicoTheme.typography.labelLarge.copy(
-                            fontSize = (12.5f * scaleFactor).sp,
-                            fontWeight = FontWeight.SemiBold,
-                            letterSpacing = 2.4.sp,
+        // Completely borderless organic morphing fluid light clouds behind the vertical typography
+        Canvas(Modifier.fillMaxSize()) {
+            val cx = size.width * 0.5f
+            val cy = size.height * 0.5f
+            val rxBase = size.width * 0.42f
+            val ryBase = size.height * 0.44f
+
+            // 1. Ultra-soft feather-edged dark atmospheric core for effortless white-text legibility over bright walls
+            val coreBreath = 1f + 0.06f * sin(phaseC)
+            withTransform({
+                scale(scaleX = 1.65f * coreBreath, scaleY = 0.78f / coreBreath, pivot = Offset(cx, cy))
+            }) {
+                drawCircle(
+                    brush =
+                        Brush.radialGradient(
+                            0.0f to Color(0xFF06080E).copy(alpha = 0.52f),
+                            0.42f to Color(0xFF06080E).copy(alpha = 0.28f),
+                            0.74f to Color(0xFF06080E).copy(alpha = 0.08f),
+                            1.0f to Color.Transparent,
+                            center = Offset(cx, cy),
+                            radius = ryBase * 1.15f,
                         ),
-                    color = Color.White.copy(alpha = 0.95f),
-                    maxLines = 1,
-                )
-                Box(
-                    modifier =
-                        Modifier.width(1.dp)
-                            .height((12f * scaleFactor).dp)
-                            .background(Color.White.copy(alpha = 0.22f))
-                )
-                PVText(
-                    text = subtitle,
-                    style =
-                        PicoTheme.typography.bodyMedium.copy(
-                            fontSize = (13f * scaleFactor).sp,
-                            fontWeight = FontWeight.Medium,
-                            letterSpacing = 0.4.sp,
-                        ),
-                    color = Color.White.copy(alpha = 0.80f),
-                    maxLines = 1,
+                    radius = ryBase * 1.15f,
+                    center = Offset(cx, cy),
                 )
             }
+
+            // 2. Primary morphing brand-color fluid lobe (drifting & stretching organically)
+            val p1x = cx + rxBase * 0.26f * cos(phaseA)
+            val p1y = cy + ryBase * 0.18f * sin(phaseB)
+            val p1r = ryBase * (0.95f + 0.14f * sin(phaseA + 1.2f))
+            withTransform({
+                scale(
+                    scaleX = 1.55f + 0.24f * cos(phaseB),
+                    scaleY = 0.72f + 0.14f * sin(phaseA),
+                    pivot = Offset(p1x, p1y),
+                )
+            }) {
+                drawCircle(
+                    brush =
+                        Brush.radialGradient(
+                            0.0f to accentColor.copy(alpha = 0.36f),
+                            0.48f to accentColor.copy(alpha = 0.16f),
+                            0.80f to accentColor.copy(alpha = 0.04f),
+                            1.0f to Color.Transparent,
+                            center = Offset(p1x, p1y),
+                            radius = p1r,
+                        ),
+                    radius = p1r,
+                    center = Offset(p1x, p1y),
+                )
+            }
+
+            // 3. Counter-drifting secondary harmonic fluid lobe
+            val p2x = cx - rxBase * 0.28f * sin(phaseC)
+            val p2y = cy - ryBase * 0.16f * cos(phaseA)
+            val p2r = ryBase * (0.88f + 0.16f * cos(phaseC + 0.7f))
+            withTransform({
+                scale(
+                    scaleX = 1.48f + 0.22f * sin(phaseA),
+                    scaleY = 0.76f + 0.12f * cos(phaseC),
+                    pivot = Offset(p2x, p2y),
+                )
+            }) {
+                drawCircle(
+                    brush =
+                        Brush.radialGradient(
+                            0.0f to secondaryAccentColor.copy(alpha = 0.28f),
+                            0.50f to secondaryAccentColor.copy(alpha = 0.11f),
+                            0.82f to secondaryAccentColor.copy(alpha = 0.02f),
+                            1.0f to Color.Transparent,
+                            center = Offset(p2x, p2y),
+                            radius = p2r,
+                        ),
+                    radius = p2r,
+                    center = Offset(p2x, p2y),
+                )
+            }
+
+            // 4. Subtle luminous silk-white core glint riding the fluid motion
+            val p3x = cx + rxBase * 0.16f * sin(phaseB + 2.1f)
+            val p3y = cy + ryBase * 0.10f * cos(phaseC + 1.4f)
+            val p3r = ryBase * 0.62f
+            withTransform({
+                scale(scaleX = 1.45f, scaleY = 0.68f, pivot = Offset(p3x, p3y))
+            }) {
+                drawCircle(
+                    brush =
+                        Brush.radialGradient(
+                            0.0f to silkHighlight.copy(alpha = 0.20f),
+                            0.55f to silkHighlight.copy(alpha = 0.06f),
+                            1.0f to Color.Transparent,
+                            center = Offset(p3x, p3y),
+                            radius = p3r,
+                        ),
+                    radius = p3r,
+                    center = Offset(p3x, p3y),
+                )
+            }
+        }
+
+        // Pure vertical 2-line editorial typography (zero border, zero box, zero icon/dot)
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy((4f * scaleFactor).dp),
+        ) {
+            PVText(
+                text = "PureVideo",
+                style =
+                    PicoTheme.typography.headlineMedium.copy(
+                        fontSize = (23f * scaleFactor).sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.5.sp,
+                        shadow = titleShadow,
+                    ),
+                color = Color.White,
+                maxLines = 1,
+            )
+            PVText(
+                text = subtitle,
+                style =
+                    PicoTheme.typography.bodyMedium.copy(
+                        fontSize = (13f * scaleFactor).sp,
+                        fontWeight = FontWeight.Medium,
+                        letterSpacing = 1.8.sp,
+                        shadow = subShadow,
+                    ),
+                color = Color.White.copy(alpha = 0.90f),
+                maxLines = 1,
+            )
         }
     }
 }
