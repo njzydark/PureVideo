@@ -16,6 +16,7 @@ import dev.njzy.purevideo.ui.SourcePortalItem
 import dev.njzy.purevideo.ui.SpatialSoundKind
 import dev.njzy.purevideo.ui.buildSourcePortalItems
 import dev.njzy.purevideo.ui.computePortalCardEnterDelayMs
+import dev.njzy.purevideo.ui.computePortalEdgeFadeStops
 import dev.njzy.purevideo.ui.computePortalScaleFactor
 import dev.njzy.purevideo.ui.computePortalSleevePose
 import dev.njzy.purevideo.ui.generateSpatialSoundPcm
@@ -85,6 +86,9 @@ class SpatialOnboardingTest {
         assertTrue(extended.last().isPlugin)
         assertEquals(PortalRouteOutcome.PluginAction("plugin:plex"), resolvePortalCtaAction(extended.last()))
         assertEquals(2, resolveDefaultPortalFocusIndex(extended))
+        assertEquals(1, resolveDefaultPortalFocusIndex(extended, lastFocusedId = "builtin:bili"))
+        assertEquals(6, resolveDefaultPortalFocusIndex(extended, lastFocusedId = "plugin:plex"))
+        assertEquals(2, resolveDefaultPortalFocusIndex(extended, lastFocusedId = "plugin:removed"))
     }
 
     @Test
@@ -154,7 +158,7 @@ class SpatialOnboardingTest {
         assertEquals(0f, right1.rotationYDeg, 1e-3f)
         assertEquals(0.86f, left1.scale, 1e-3f)
         assertEquals(0.96f, left1.alpha, 1e-3f)
-        assertEquals(0.80f, left1.contentLuminance, 1e-3f)
+        assertEquals(0.76f, left1.contentLuminance, 1e-3f)
         assertEquals(22f, left1.zOffsetDp, 1e-3f)
         assertEquals(0f, left1.ctaVisibility, 1e-3f)
         assertTrue(center.zIndex > left1.zIndex)
@@ -162,19 +166,29 @@ class SpatialOnboardingTest {
         val right2 = computePortalSleevePose(+2f)
         assertEquals(0f, right2.rotationYDeg, 1e-3f)
         assertEquals(0.74f, right2.scale, 1e-3f)
-        assertEquals(0.86f, right2.alpha, 1e-3f)
-        assertEquals(0.62f, right2.contentLuminance, 1e-3f)
+        assertEquals(0.88f, right2.alpha, 1e-3f)
+        assertEquals(0.58f, right2.contentLuminance, 1e-3f)
         assertEquals(8f, right2.zOffsetDp, 1e-3f)
         assertTrue(left1.zIndex > right2.zIndex)
 
         val right3 = computePortalSleevePose(+3f)
         assertEquals(0f, right3.rotationYDeg, 1e-3f)
-        assertEquals(0.63f, right3.scale, 1e-3f)
-        assertEquals(0.60f, right3.alpha, 1e-3f)
+        assertEquals(0.64f, right3.scale, 1e-3f)
+        assertEquals(0.76f, right3.alpha, 1e-3f)
         assertEquals(0f, right3.zOffsetDp, 1e-3f)
         assertTrue("Outer +3 card must stay visible to signal scrollability", right3.visible)
-        val outerEdgeDp = right3.translationXDp + 234f * right3.scale * 0.5f
-        assertTrue("Outer ±3 card must fit strictly inside 1280dp window half-width ($outerEdgeDp)", outerEdgeDp < 630f)
+
+        // Smooth horizontal edge feathering: center & ±1 stay unfeathered (null); outer ±3 melts smoothly to 0
+        assertNull(computePortalEdgeFadeStops(center.translationXDp, 236f * center.scale, 640f))
+        assertNull(computePortalEdgeFadeStops(right1.translationXDp, 236f * right1.scale, 640f))
+        val right3Stops = computePortalEdgeFadeStops(right3.translationXDp, 236f * right3.scale, 640f)
+        assertTrue("Outer +3 card must apply horizontal edge feathering", right3Stops != null && right3Stops.size == 9)
+        assertTrue("Right +3 card fades from higher inner alpha to 0 at outer edge", right3Stops!!.first().second > 0.3f)
+        assertEquals(0f, right3Stops.last().second, 1e-3f)
+        val left3Stops = computePortalEdgeFadeStops(-right3.translationXDp, 236f * right3.scale, 640f)
+        assertTrue("Left -3 card must apply mirrored horizontal edge feathering", left3Stops != null && left3Stops.size == 9)
+        assertEquals(0f, left3Stops!!.first().second, 1e-3f)
+        assertTrue(left3Stops.last().second > 0.3f)
 
         // Continuous interpolation at mid-step 0.5f
         val mid = computePortalSleevePose(0.5f)

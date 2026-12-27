@@ -251,7 +251,10 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         private set
     var portalPhase by mutableStateOf(PortalTransitionPhase.INACTIVE)
         private set
-    var portalFocusedIndex by mutableIntStateOf(resolveDefaultPortalFocusIndex(portalItems))
+    var portalFocusedIndex by mutableIntStateOf(
+        resolveDefaultPortalFocusIndex(portalItems, vault.portalLastFocusId())
+    )
+        private set
     private var portalTransitionJob: Job? = null
 
     val isPortalActive: Boolean
@@ -265,8 +268,14 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         if (shouldAutoOpenOnboardingPortal(vault.sources(), vault.isOnboardingDismissed())) {
             onboardingPortalMode = OnboardingPortalMode.FIRST_LAUNCH
             portalPhase = PortalTransitionPhase.PORTAL_ACTIVE
-            portalFocusedIndex = resolveDefaultPortalFocusIndex(portalItems)
+            portalFocusedIndex = resolveDefaultPortalFocusIndex(portalItems, vault.portalLastFocusId())
         }
+    }
+
+    fun setPortalFocusIndex(index: Int) {
+        val clamped = index.coerceIn(0, (portalItems.size - 1).coerceAtLeast(0))
+        portalFocusedIndex = clamped
+        portalItems.getOrNull(clamped)?.let { vault.setPortalLastFocusId(it.id) }
     }
 
     fun openAddSourcePortal() {
@@ -279,7 +288,7 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         cancel()
         portalTransitionJob?.cancel()
         onboardingPortalMode = OnboardingPortalMode.ADD_SOURCE
-        portalFocusedIndex = resolveDefaultPortalFocusIndex(portalItems)
+        portalFocusedIndex = resolveDefaultPortalFocusIndex(portalItems, vault.portalLastFocusId())
         portalPhase = PortalTransitionPhase.ENTERING_FROM_LIB
         portalTransitionJob =
             scope.launch {

@@ -4401,14 +4401,14 @@ fun WindowContainerScope.HomePage() {
                     PortalShortcutAction.FocusPrev -> {
                         val next = stepPortalFocusIndex(l.portalFocusedIndex, -1, l.portalItems.size)
                         if (next != l.portalFocusedIndex) {
-                            l.portalFocusedIndex = next
+                            l.setPortalFocusIndex(next)
                             SpatialSoundEngine.play(ctx, SpatialSoundKind.PORTAL_FOCUS_TICK)
                         }
                     }
                     PortalShortcutAction.FocusNext -> {
                         val next = stepPortalFocusIndex(l.portalFocusedIndex, +1, l.portalItems.size)
                         if (next != l.portalFocusedIndex) {
-                            l.portalFocusedIndex = next
+                            l.setPortalFocusIndex(next)
                             SpatialSoundEngine.play(ctx, SpatialSoundKind.PORTAL_FOCUS_TICK)
                         }
                     }
@@ -4620,7 +4620,7 @@ fun WindowContainerScope.HomePage() {
                     focusedIndex = l.portalFocusedIndex,
                     receded = l.sheet.isNotEmpty() || l.error.isNotEmpty(),
                     exiting = l.portalPhase == PortalTransitionPhase.EXITING_TO_LIB,
-                    onFocusIndexChange = { idx -> l.portalFocusedIndex = idx },
+                    onFocusIndexChange = { idx -> l.setPortalFocusIndex(idx) },
                     onActivateItem = { item ->
                         if (l.portalPhase != PortalTransitionPhase.PORTAL_ACTIVE) return@SpatialOnboardingPortal
                         when (val route = resolvePortalCtaAction(item)) {

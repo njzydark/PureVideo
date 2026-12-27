@@ -75,6 +75,12 @@ class Vault(ctx: Context) {
         set("onboarding.dismissed", if (dismissed) "1" else "0")
     }
 
+    fun portalLastFocusId(): String = get("onboarding.last_focus_id")
+
+    fun setPortalLastFocusId(id: String) {
+        if (id.isNotBlank()) set("onboarding.last_focus_id", id)
+    }
+
     fun readGlobalCinemaPrefs(): GlobalCinemaPrefs? {
         val raw = get("global.cinema.prefs")
         if (raw.isBlank()) return null

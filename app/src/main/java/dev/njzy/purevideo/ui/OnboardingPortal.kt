@@ -42,17 +42,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
-import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Shadow
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -73,9 +70,6 @@ import com.pico.spatial.ui.foundation.hover.spatialHoverEffect
 import com.pico.spatial.ui.foundation.hover.spatialHoverEffectGroup
 import com.pico.spatial.ui.foundation.hover.tween
 import com.pico.spatial.ui.foundation.layout.zOffset
-import com.pico.spatial.ui.foundation.material.backgroundMaterial
-import com.pico.spatial.ui.platform.Material
-import com.pico.spatial.ui.platform.MaterialHighlight
 import dev.njzy.purevideo.R
 import dev.njzy.purevideo.core.model.Kind
 import dev.njzy.purevideo.core.model.SourceInstance
@@ -195,8 +189,13 @@ fun buildSourcePortalItems(
 
 fun resolveDefaultPortalFocusIndex(
     items: List<SourcePortalItem> = BUILT_IN_SOURCE_PORTAL_ITEMS,
+    lastFocusedId: String = "",
 ): Int {
     if (items.isEmpty()) return 0
+    if (lastFocusedId.isNotBlank()) {
+        val savedIdx = items.indexOfFirst { it.id == lastFocusedId }
+        if (savedIdx >= 0) return savedIdx
+    }
     val embyIdx = items.indexOfFirst { it.id == DEFAULT_PORTAL_CENTER_ID }
     if (embyIdx >= 0) return embyIdx
     return (items.size / 2).coerceIn(0, items.lastIndex)
@@ -354,13 +353,51 @@ data class PortalSleevePose(
     val visible: Boolean,
 )
 
-// Clean upright spatial depth shelf: zero awkward Y-skew/distortion, symmetric left-right spacing,
-// genuine stereoscopic +Z elevation on the focused center sleeve, and zero window-edge clipping at ±3.
-private val SHELF_STEP_X_DP = floatArrayOf(0f, 224f, 404f, 542f, 650f)
+// Clean upright spatial depth shelf: zero Y-skew distortion, symmetric spacing,
+// genuine stereoscopic +Z elevation on focused card, and continuous horizontal edge-feathering.
+private val SHELF_STEP_X_DP = floatArrayOf(0f, 234f, 424f, 578f, 700f)
 private val SHELF_STEP_Z_DP = floatArrayOf(46f, 22f, 8f, 0f, 0f)
-private val SHELF_STEP_SCALE = floatArrayOf(1.00f, 0.86f, 0.74f, 0.63f, 0.56f)
-private val SHELF_STEP_ALPHA = floatArrayOf(1.00f, 0.96f, 0.86f, 0.60f, 0.00f)
-private val SHELF_STEP_LUMINANCE = floatArrayOf(1.00f, 0.80f, 0.62f, 0.46f, 0.30f)
+private val SHELF_STEP_SCALE = floatArrayOf(1.00f, 0.86f, 0.74f, 0.64f, 0.56f)
+private val SHELF_STEP_ALPHA = floatArrayOf(1.00f, 0.96f, 0.88f, 0.76f, 0.00f)
+private val SHELF_STEP_LUMINANCE = floatArrayOf(1.00f, 0.76f, 0.58f, 0.44f, 0.30f)
+
+private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
+    if (edge1 <= edge0) return if (x < edge0) 0f else 1f
+    val t = ((x - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
+    return t * t * (3f - 2f * t)
+}
+
+/**
+ * Computes smooth world-space horizontal edge-feather alpha stops (matching above-screen danmaku's
+ * DstIn gradient feathering) for a card centered at [cardCenterXDp] with visual width [cardVisualWidthDp]
+ * inside a stage of half-width [stageHalfWidthDp].
+ *
+ * Returns `null` when the entire card lies comfortably inside the unfeathered center zone so focused
+ * and inner cards avoid unnecessary offscreen compositing.
+ */
+fun computePortalEdgeFadeStops(
+    cardCenterXDp: Float,
+    cardVisualWidthDp: Float,
+    stageHalfWidthDp: Float,
+    outerSafeMarginDp: Float = 14f,
+    fadeZoneFraction: Float = 0.32f,
+): List<Pair<Float, Float>>? {
+    if (cardVisualWidthDp <= 1f || stageHalfWidthDp <= outerSafeMarginDp + 10f) return null
+    val outerZeroX = (stageHalfWidthDp - outerSafeMarginDp).coerceAtLeast(1f)
+    val innerFullX = (outerZeroX * (1f - fadeZoneFraction.coerceIn(0.08f, 0.45f))).coerceAtLeast(0f)
+    val leftEdgeX = cardCenterXDp - cardVisualWidthDp * 0.5f
+    val rightEdgeX = cardCenterXDp + cardVisualWidthDp * 0.5f
+    if (leftEdgeX >= -innerFullX && rightEdgeX <= innerFullX) return null
+
+    val sampleCount = 9
+    return List(sampleCount) { idx ->
+        val u = idx.toFloat() / (sampleCount - 1).toFloat()
+        val worldX = leftEdgeX + u * cardVisualWidthDp
+        val absX = abs(worldX)
+        val alpha = 1f - smoothstep(innerFullX, outerZeroX, absX)
+        u to alpha.coerceIn(0f, 1f)
+    }
+}
 
 private fun samplePiecewiseCurve(table: FloatArray, absOffset: Float): Float {
     val maxIdx = table.lastIndex
@@ -581,24 +618,22 @@ fun SpatialOnboardingPortal(
     val latestExiting by rememberUpdatedState(exiting)
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+        val stageHalfWidthDp = maxWidth.value * 0.5f
         val scaleFactor = computePortalScaleFactor(maxWidth.value, maxHeight.value)
-        val cardWidth = (234f * scaleFactor).dp
-        val cardHeight = (351f * scaleFactor).dp // Strict 2:3 collector sleeve ratio
-        val cardStepPx = with(density) { (224f * scaleFactor).dp.toPx().coerceAtLeast(120f) }
+        val cardWidth = (236f * scaleFactor).dp
+        val cardHeight = (354f * scaleFactor).dp // Strict 2:3 collector monolith ratio
+        val cardStepPx = with(density) { (234f * scaleFactor).dp.toPx().coerceAtLeast(120f) }
 
         val chromeAlpha = (1f - recedeProgress).coerceIn(0f, 1f) * (1f - exitProgress)
 
         Column(
             modifier =
                 Modifier.fillMaxSize()
-                    .padding(
-                        top = (26f * scaleFactor).dp,
-                        bottom = (20f * scaleFactor).dp,
-                    ),
+                    .padding(bottom = (18f * scaleFactor).dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.SpaceBetween,
+            verticalArrangement = Arrangement.Center,
         ) {
-            // 1. Floating Minimalist Spatial Header (zero heavy background pill)
+            // 1. Compact Floating Header anchored naturally just above the cards
             PortalFloatingHeader(
                 subtitle = resolvePortalHeaderSubtitle(mode),
                 scaleFactor = scaleFactor,
@@ -610,8 +645,10 @@ fun SpatialOnboardingPortal(
                     },
             )
 
-            // 2. Upright 3D Depth-Layered Spatial Sleeve Stage
-            val stageHeight = cardHeight + (76f * scaleFactor).dp
+            Spacer(Modifier.height((22f * scaleFactor).dp))
+
+            // 2. Upright 3D Depth-Layered Spatial Sleeve Stage with Smooth Edge Feathering
+            val stageHeight = cardHeight + (34f * scaleFactor).dp
             Box(
                 modifier =
                     Modifier.fillMaxWidth()
@@ -706,12 +743,19 @@ fun SpatialOnboardingPortal(
                             )
                         if (pose.visible) {
                             val isCenterFocused = idx == clampedFocus && abs(offsetFromFocus) < 0.35f
+                            val edgeFadeStops =
+                                computePortalEdgeFadeStops(
+                                    cardCenterXDp = pose.translationXDp,
+                                    cardVisualWidthDp = cardWidth.value * pose.scale,
+                                    stageHalfWidthDp = stageHalfWidthDp,
+                                )
                             PortalCollectorSleeve(
                                 item = item,
                                 pose = pose,
                                 cardWidth = cardWidth,
                                 cardHeight = cardHeight,
                                 scaleFactor = scaleFactor,
+                                edgeFadeStops = edgeFadeStops,
                                 isCenterFocused = isCenterFocused,
                                 interactive = !receded && !exiting,
                                 onCardClick = {
@@ -733,7 +777,9 @@ fun SpatialOnboardingPortal(
                 }
             }
 
-            // 3. Minimal Pagination Dots + Whisper-Quiet Floating Ghost Footer Link
+            Spacer(Modifier.height((16f * scaleFactor).dp))
+
+            // 3. Tightly Anchored Pagination Dots + Whisper-Quiet Ghost Footer Link (well above CaptionBar)
             Column(
                 modifier =
                     Modifier.graphicsLayer {
@@ -742,7 +788,7 @@ fun SpatialOnboardingPortal(
                         translationY = (1f - f) * 8.dp.toPx() + exitProgress * 6.dp.toPx()
                     },
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy((12f * scaleFactor).dp),
+                verticalArrangement = Arrangement.spacedBy((8f * scaleFactor).dp),
             ) {
                 PortalPaginationDots(
                     count = safeItems.size,
@@ -828,27 +874,32 @@ private fun PortalCollectorSleeve(
     cardWidth: Dp,
     cardHeight: Dp,
     scaleFactor: Float,
+    edgeFadeStops: List<Pair<Float, Float>>?,
     isCenterFocused: Boolean,
     interactive: Boolean,
     onCardClick: () -> Unit,
     onCtaClick: () -> Unit,
 ) {
     val density = LocalDensity.current
-    val sleeveRadius = (22f * scaleFactor).dp
+    val sleeveRadius = (24f * scaleFactor).dp
     val sleeveShape = RoundedCornerShape(sleeveRadius)
-    val panelRadius = (15f * scaleFactor).dp
-    val panelShape = RoundedCornerShape(panelRadius)
     val cardHoverGroup = remember(item.id) { SpatialHoverEffectGroup.obtain() }
 
     val focus = pose.focusWeight
     val lum = pose.contentLuminance
     val accentColor = remember(item.accentTint) { Color(item.accentTint) }
+    val edgeFadeBrush =
+        remember(edgeFadeStops) {
+            edgeFadeStops?.let { stops ->
+                Brush.horizontalGradient(
+                    colorStops = stops.map { (u, a) -> u to Color.Black.copy(alpha = a) }.toTypedArray()
+                )
+            }
+        }
 
     // Generous inner padding inside zOffset so hover-scaled sleeve corners NEVER clip on PICO OS 6.
-    // Keep zOffset attached unconditionally (0f -> 46f) so PICO Spatial Compose updates in place
-    // without stale hardware layer ghosting during focus switches.
     val zPadH = (16f * scaleFactor).dp
-    val zPadV = (20f * scaleFactor).dp
+    val zPadV = (16f * scaleFactor).dp
 
     Box(
         modifier =
@@ -863,27 +914,30 @@ private fun PortalCollectorSleeve(
                 .padding(horizontal = zPadH, vertical = zPadV),
         contentAlignment = Alignment.Center,
     ) {
+        // Architectural single-surface smoked obsidian monolith (zero nested frames, zero milky fog)
         val rimBrush =
             Brush.verticalGradient(
-                0.0f to Color.White.copy(alpha = lerpFloat(0.18f, 0.44f, focus)),
-                0.35f to Color.White.copy(alpha = lerpFloat(0.09f, 0.20f, focus)),
-                1.0f to Color.White.copy(alpha = lerpFloat(0.05f, 0.11f, focus)),
+                0.0f to Color.White.copy(alpha = lerpFloat(0.20f, 0.52f, focus)),
+                0.28f to Color.White.copy(alpha = lerpFloat(0.08f, 0.22f, focus)),
+                0.70f to accentColor.copy(alpha = 0.20f * focus),
+                1.0f to Color.White.copy(alpha = lerpFloat(0.04f, 0.12f, focus)),
             )
-        // Rich smoked obsidian glass on BOTH center and flanking cards (never milky washed-out fog over sunlit walls)
         val sleeveFillBrush =
             Brush.verticalGradient(
-                0.0f to Color(0xFF14161D).copy(alpha = lerpFloat(0.86f, 0.89f, focus)),
-                0.55f to Color(0xFF0C0D12).copy(alpha = lerpFloat(0.90f, 0.92f, focus)),
-                1.0f to Color(0xFF08090D).copy(alpha = lerpFloat(0.92f, 0.95f, focus)),
+                0.0f to Color(0xFF151821).copy(alpha = lerpFloat(0.84f, 0.93f, focus)),
+                0.52f to Color(0xFF0A0C11).copy(alpha = lerpFloat(0.88f, 0.95f, focus)),
+                1.0f to Color(0xFF050609).copy(alpha = lerpFloat(0.92f, 0.97f, focus)),
             )
-        val topSheenBrush =
+        val topSpecularBrush =
             Brush.verticalGradient(
-                0.0f to Color.White.copy(alpha = lerpFloat(0.03f, 0.08f, focus)),
-                0.22f to Color.White.copy(alpha = 0.01f),
+                0.0f to Color.White.copy(alpha = lerpFloat(0.04f, 0.10f, focus)),
+                0.18f to Color.White.copy(alpha = 0.015f),
                 1.0f to Color.Transparent,
             )
 
-        // IMPORTANT: spatialHoverEffect precedes clip/background/border per AGENTS.md spatial rules
+        // IMPORTANT: spatialHoverEffect precedes clip/background/border per AGENTS.md spatial rules.
+        // Smooth DstIn horizontal edge feathering applied via CompositingStrategy.Offscreen on outer cards
+        // so cards dissolve seamlessly into passthrough air with zero harsh vertical cutoff.
         Box(
             modifier =
                 Modifier.size(cardWidth, cardHeight)
@@ -891,6 +945,19 @@ private fun PortalCollectorSleeve(
                         scaleX = pose.scale
                         scaleY = pose.scale
                         alpha = pose.alpha
+                        if (edgeFadeBrush != null) {
+                            compositingStrategy = CompositingStrategy.Offscreen
+                        }
+                    }
+                    .let { base ->
+                        if (edgeFadeBrush != null) {
+                            base.drawWithContent {
+                                drawContent()
+                                drawRect(brush = edgeFadeBrush, blendMode = BlendMode.DstIn)
+                            }
+                        } else {
+                            base
+                        }
                     }
                     .let { base ->
                         if (interactive) {
@@ -903,7 +970,7 @@ private fun PortalCollectorSleeve(
                                 )
                                 .spatialHoverEffect { ctx ->
                                     animation(tween(durationMillis = 150, easing = FastOutSlowInEasing)) {
-                                        scale(if (ctx.isActive) (if (isCenterFocused) 1.02f else 1.032f) else 1f)
+                                        scale(if (ctx.isActive) (if (isCenterFocused) 1.026f else 1.056f) else 1f)
                                     }
                                 }
                         } else {
@@ -911,27 +978,41 @@ private fun PortalCollectorSleeve(
                         }
                     }
                     .clip(sleeveShape)
-                    .backgroundMaterial(
-                        enable = true,
-                        style = Material.Regular,
-                        highlight = MaterialHighlight.Automatic,
-                    )
                     .background(sleeveFillBrush)
-                    .background(topSheenBrush)
+                    .background(topSpecularBrush)
                     .border(BorderStroke(1.dp, rimBrush), sleeveShape),
         ) {
-            // Subtle eye-gaze rim lift (whisper-soft, never white fog)
-            if (interactive) {
-                Box(
-                    Modifier.matchParentSize()
-                        .spatialHoverEffect { ctx ->
-                            animation(tween(durationMillis = 140, easing = FastOutSlowInEasing)) {
-                                alpha(if (ctx.isActive) 1f else 0f)
-                            }
-                        }
-                        .clip(sleeveShape)
-                        .background(Color.White.copy(alpha = 0.045f))
-                        .border(BorderStroke(1.dp, Color.White.copy(alpha = 0.30f)), sleeveShape)
+            // Sculptural studio key-light wash — wakes ONLY on the focused center monolith (flanking cards stay pure monochrome obsidian)
+            Canvas(Modifier.matchParentSize()) {
+                val w = size.width
+                val h = size.height
+                if (focus > 0.02f) {
+                    drawRect(
+                        brush =
+                            Brush.radialGradient(
+                                colors =
+                                    listOf(
+                                        accentColor.copy(alpha = 0.25f * focus),
+                                        accentColor.copy(alpha = 0.08f * focus),
+                                        Color.Transparent,
+                                    ),
+                                center = Offset(w * 0.5f, h * 0.28f),
+                                radius = maxOf(w, h) * 0.68f,
+                            )
+                    )
+                }
+                // Whisper-soft neutral optical halo right behind the floating emblem
+                drawRect(
+                    brush =
+                        Brush.radialGradient(
+                            colors =
+                                listOf(
+                                    Color.White.copy(alpha = lerpFloat(0.045f, 0.11f, focus)),
+                                    Color.Transparent,
+                                ),
+                            center = Offset(w * 0.5f, h * 0.34f),
+                            radius = w * 0.44f,
+                        )
                 )
             }
 
@@ -939,135 +1020,54 @@ private fun PortalCollectorSleeve(
                 modifier =
                     Modifier.fillMaxSize()
                         .padding(
-                            start = (12f * scaleFactor).dp,
-                            end = (12f * scaleFactor).dp,
-                            top = (12f * scaleFactor).dp,
-                            bottom = (14f * scaleFactor).dp,
+                            start = (18f * scaleFactor).dp,
+                            end = (18f * scaleFactor).dp,
+                            top = (22f * scaleFactor).dp,
+                            bottom = (18f * scaleFactor).dp,
                         ),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                // Upper Bespoke Architectural Cover Artwork (~58% height)
+                // Upper Pure Floating Monochrome Brand Emblem (no nested rectangle, no square medallion box)
                 Box(
-                    modifier =
-                        Modifier.fillMaxWidth()
-                            .weight(0.58f)
-                            .clip(panelShape)
-                            .border(
-                                BorderStroke(
-                                    0.75.dp,
-                                    Brush.verticalGradient(
-                                        0f to accentColor.copy(alpha = lerpFloat(0.16f, 0.34f, focus)),
-                                        0.4f to Color.White.copy(alpha = lerpFloat(0.08f, 0.14f, focus)),
-                                        1f to Color.White.copy(alpha = 0.05f),
-                                    ),
-                                ),
-                                panelShape,
-                            ),
+                    modifier = Modifier.fillMaxWidth().weight(0.56f),
                     contentAlignment = Alignment.Center,
                 ) {
-                    // Procedural source-specific cinema cover artwork
-                    Canvas(Modifier.matchParentSize()) {
-                        drawPortalCoverArtwork(
-                            item = item,
-                            accent = accentColor,
-                            focus = focus,
-                            luminance = lum,
-                        )
-                    }
-
-                    // Precision top-right editorial micro-badge (e.g. 4K HDR / 3D ISO / 4K 弹幕)
-                    if (item.coverBadge.isNotBlank()) {
-                        Box(
-                            modifier =
-                                Modifier.align(Alignment.TopEnd)
-                                    .padding(top = (9f * scaleFactor).dp, end = (9f * scaleFactor).dp)
-                                    .clip(CircleShape)
-                                    .background(Color.Black.copy(alpha = 0.42f))
-                                    .border(
-                                        0.6.dp,
-                                        Color.White.copy(alpha = lerpFloat(0.12f, 0.22f, focus)),
-                                        CircleShape,
-                                    )
-                                    .padding(horizontal = (7.5f * scaleFactor).dp, vertical = (2.5f * scaleFactor).dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            PVText(
-                                text = item.coverBadge,
-                                style =
-                                    PicoTheme.typography.labelSmall.copy(
-                                        fontSize = (9.5f * scaleFactor).sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        letterSpacing = 0.45.sp,
-                                    ),
-                                color = Color.White.copy(alpha = lerpFloat(0.58f, 0.86f, focus)),
-                            )
-                        }
-                    }
-
-                    // Elevated glass medallion framing the crisp monochrome brand emblem
-                    val medallionSize = (lerpFloat(68f, 78f, focus) * scaleFactor).dp
-                    val iconSize = (lerpFloat(36f, 44f, focus) * scaleFactor).dp
-                    Box(
-                        modifier =
-                            Modifier.size(medallionSize)
-                                .clip(RoundedCornerShape((22f * scaleFactor).dp))
-                                .background(
-                                    Brush.verticalGradient(
-                                        0f to Color.White.copy(alpha = lerpFloat(0.09f, 0.14f, focus)),
-                                        1f to Color(0xFF0A0C12).copy(alpha = 0.56f),
-                                    )
-                                )
-                                .border(
-                                    BorderStroke(
-                                        0.9.dp,
-                                        Brush.verticalGradient(
-                                            0f to Color.White.copy(alpha = lerpFloat(0.20f, 0.38f, focus)),
-                                            0.55f to accentColor.copy(alpha = lerpFloat(0.18f, 0.36f, focus)),
-                                            1f to Color.White.copy(alpha = 0.08f),
-                                        ),
-                                    ),
-                                    RoundedCornerShape((22f * scaleFactor).dp),
-                                ),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Image(
-                            imageVector = portalBrandIcon(item.kind),
-                            contentDescription = null,
-                            modifier = Modifier.size(iconSize),
-                            colorFilter =
-                                ColorFilter.tint(
-                                    Color(0xFFF3F6FA).copy(alpha = lerpFloat(0.74f, 0.98f, focus))
-                                ),
-                        )
-                    }
+                    val iconSize = (lerpFloat(54f, 70f, focus) * scaleFactor).dp
+                    Image(
+                        imageVector = portalBrandIcon(item.kind),
+                        contentDescription = null,
+                        modifier = Modifier.size(iconSize),
+                        colorFilter =
+                            ColorFilter.tint(
+                                Color(0xFFF5F7FB).copy(alpha = lerpFloat(0.72f, 0.99f, focus))
+                            ),
+                    )
                 }
 
-                // Lower Metadata & Focused Pill CTA Area (~42% height)
+                // Lower Clean Editorial Typography & Center-Only Pill CTA
                 Column(
                     modifier =
                         Modifier.fillMaxWidth()
-                            .weight(0.42f)
+                            .weight(0.44f)
                             .padding(
-                                top = (lerpFloat(22f, 12f, pose.ctaVisibility) * scaleFactor).dp,
-                                start = (4f * scaleFactor).dp,
-                                end = (4f * scaleFactor).dp,
+                                top = (lerpFloat(14f, 4f, pose.ctaVisibility) * scaleFactor).dp,
                             ),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy((4f * scaleFactor).dp),
+                        verticalArrangement = Arrangement.spacedBy((5f * scaleFactor).dp),
                     ) {
                         PVText(
                             text = item.title,
                             style =
                                 PicoTheme.typography.titleLarge.copy(
-                                    fontSize = (18.5f * scaleFactor).sp,
+                                    fontSize = (lerpFloat(18f, 21f, focus) * scaleFactor).sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    letterSpacing = (-0.2).sp,
+                                    letterSpacing = (-0.3).sp,
                                 ),
-                            color = Color.White.copy(alpha = lerpFloat(0.78f, 0.98f, focus)),
+                            color = Color.White.copy(alpha = lerpFloat(0.76f, 0.99f, focus)),
                             textAlign = TextAlign.Center,
                             maxLines = 1,
                         )
@@ -1075,10 +1075,10 @@ private fun PortalCollectorSleeve(
                             text = item.subtitle,
                             style =
                                 PicoTheme.typography.bodySmall.copy(
-                                    fontSize = (11.5f * scaleFactor).sp,
+                                    fontSize = (12f * scaleFactor).sp,
                                     fontWeight = FontWeight.Normal,
                                 ),
-                            color = Color.White.copy(alpha = lerpFloat(0.50f, 0.70f, focus)),
+                            color = Color.White.copy(alpha = lerpFloat(0.46f, 0.70f, focus)),
                             textAlign = TextAlign.Center,
                             maxLines = 1,
                         )
@@ -1094,304 +1094,52 @@ private fun PortalCollectorSleeve(
                             onClick = onCtaClick,
                         )
                     } else {
-                        Spacer(Modifier.height((6f * scaleFactor).dp))
+                        Spacer(Modifier.height((8f * scaleFactor).dp))
                     }
                 }
             }
 
-            // Subtle depth dimming scrim on non-focused flanking sleeves (preserves dark obsidian glass richness)
-            val dimScrim = (1f - lum) * 0.42f
+            // Depth dimming scrim placed BEFORE hover wake overlay so eye-gaze cleanly wakes flanking cards!
+            val dimScrim = (1f - lum) * 0.28f
             if (dimScrim > 0.01f) {
                 Box(
                     Modifier.matchParentSize()
                         .clip(sleeveShape)
-                        .background(Color(0xFF040508).copy(alpha = dimScrim))
+                        .background(Color(0xFF030407).copy(alpha = dimScrim))
+                )
+            }
+
+            // Unmistakable, crisp eye-gaze hover wake (placed ABOVE dimScrim so flanking cards clearly light up on gaze)
+            if (interactive) {
+                val hoverRimBrush =
+                    Brush.verticalGradient(
+                        0.0f to Color.White.copy(alpha = if (isCenterFocused) 0.74f else 0.80f),
+                        0.45f to accentColor.copy(alpha = if (isCenterFocused) 0.42f else 0.52f),
+                        1.0f to Color.White.copy(alpha = 0.28f),
+                    )
+                val hoverFillBrush =
+                    Brush.verticalGradient(
+                        0.0f to Color.White.copy(alpha = if (isCenterFocused) 0.08f else 0.14f),
+                        0.45f to accentColor.copy(alpha = if (isCenterFocused) 0.04f else 0.09f),
+                        1.0f to Color.White.copy(alpha = 0.02f),
+                    )
+                Box(
+                    Modifier.matchParentSize()
+                        .spatialHoverEffect { ctx ->
+                            animation(tween(durationMillis = 135, easing = FastOutSlowInEasing)) {
+                                alpha(if (ctx.isActive) 1f else 0f)
+                            }
+                        }
+                        .clip(sleeveShape)
+                        .background(hoverFillBrush)
+                        .border(
+                            BorderStroke(if (isCenterFocused) 1.5.dp else 1.75.dp, hoverRimBrush),
+                            sleeveShape,
+                        )
                 )
             }
         }
     }
-}
-
-/**
- * Bespoke architectural dark-luxury cover artwork per media source:
- * restrained studio lighting, precision hairline geometry, and source-specific visual motifs
- * (zero loud neon, zero stock clutter, crisp at 4K Micro-OLED).
- */
-private fun DrawScope.drawPortalCoverArtwork(
-    item: SourcePortalItem,
-    accent: Color,
-    focus: Float,
-    luminance: Float,
-) {
-    val w = size.width
-    val h = size.height
-    val mood = lerpFloat(0.62f, 1.0f, focus) * luminance
-
-    // 1. Rich obsidian base with directional studio gradient
-    val baseTop =
-        when (item.kind) {
-            Kind.EMBY -> Color(0xFF0B1F15)
-            Kind.JELLYFIN -> Color(0xFF16102B)
-            Kind.BILI -> Color(0xFF241120)
-            Kind.SMB -> Color(0xFF0D192B)
-            Kind.DAV -> Color(0xFF0A1D26)
-            Kind.LOCAL -> Color(0xFF21180E)
-            else -> Color(0xFF131620)
-        }
-    val baseBottom = Color(0xFF07080C)
-    drawRect(
-        brush =
-            Brush.verticalGradient(
-                0.0f to baseTop,
-                0.68f to Color(0xFF0B0D13),
-                1.0f to baseBottom,
-            )
-    )
-
-    // 2. Sculptural optical key-light bloom (controlled, tasteful dark-luxury glow)
-    drawRect(
-        brush =
-            Brush.radialGradient(
-                colors =
-                    listOf(
-                        accent.copy(alpha = 0.24f * mood),
-                        accent.copy(alpha = 0.08f * mood),
-                        Color.Transparent,
-                    ),
-                center = Offset(w * 0.5f, h * 0.42f),
-                radius = maxOf(w, h) * 0.78f,
-            )
-    )
-
-    // 3. Secondary subtle counter-light for dimensionality
-    val secondaryAccent =
-        when (item.kind) {
-            Kind.EMBY -> Color(0xFF2DD4BF)
-            Kind.JELLYFIN -> Color(0xFF00A4DC)
-            Kind.BILI -> Color(0xFF23ADE5)
-            Kind.SMB -> Color(0xFF7DD3FC)
-            Kind.DAV -> Color(0xFF2DD4BF)
-            Kind.LOCAL -> Color(0xFFF59E0B)
-            else -> accent
-        }
-    drawRect(
-        brush =
-            Brush.radialGradient(
-                colors =
-                    listOf(
-                        secondaryAccent.copy(alpha = 0.11f * mood),
-                        Color.Transparent,
-                    ),
-                center = Offset(w * 0.86f, h * 0.88f),
-                radius = maxOf(w, h) * 0.62f,
-            )
-    )
-
-    // 4. Bespoke architectural line-art motif per source (quiet obsidian restraint so brand icon stays hero)
-    val lineAlpha = 0.095f * mood
-    val hiLineAlpha = 0.165f * mood
-    when (item.kind) {
-        Kind.EMBY -> {
-            // Subtle architectural cinema poster-wall mosaic tiles in background
-            val cols = 3
-            val rows = 2
-            val padX = w * 0.08f
-            val padY = h * 0.14f
-            val gap = w * 0.045f
-            val tileW = (w - padX * 2f - gap * (cols - 1)) / cols
-            val tileH = (h - padY * 2f - gap * (rows - 1)) / rows
-            for (r in 0 until rows) {
-                for (c in 0 until cols) {
-                    val x = padX + c * (tileW + gap)
-                    val y = padY + r * (tileH + gap) + (if (c == 1) -h * 0.03f else h * 0.02f)
-                    val isAccentTile = (r == 0 && c == 2) || (r == 1 && c == 0)
-                    drawRoundRect(
-                        color = if (isAccentTile) accent.copy(alpha = 0.065f * mood) else Color.White.copy(alpha = 0.032f * mood),
-                        topLeft = Offset(x, y),
-                        size = Size(tileW, tileH),
-                        cornerRadius = CornerRadius(w * 0.035f, w * 0.035f),
-                    )
-                    drawRoundRect(
-                        color = if (isAccentTile) accent.copy(alpha = hiLineAlpha) else Color.White.copy(alpha = lineAlpha),
-                        topLeft = Offset(x, y),
-                        size = Size(tileW, tileH),
-                        cornerRadius = CornerRadius(w * 0.035f, w * 0.035f),
-                        style = Stroke(width = 1.dp.toPx()),
-                    )
-                }
-            }
-        }
-
-        Kind.JELLYFIN -> {
-            // Concentric optical direct-stream rings + soft diagonal aurora beam
-            val center = Offset(w * 0.5f, h * 0.5f)
-            listOf(0.28f, 0.42f, 0.56f).forEachIndexed { idx, frac ->
-                val radius = minOf(w, h) * frac
-                drawCircle(
-                    color = (if (idx == 1) secondaryAccent else accent).copy(alpha = (0.14f - idx * 0.03f) * mood),
-                    radius = radius,
-                    center = center,
-                    style = Stroke(width = (1.1f - idx * 0.15f).dp.toPx()),
-                )
-            }
-            val wave =
-                Path().apply {
-                    moveTo(0f, h * 0.76f)
-                    cubicTo(w * 0.30f, h * 0.62f, w * 0.65f, h * 0.88f, w, h * 0.68f)
-                }
-            drawPath(
-                path = wave,
-                brush = Brush.horizontalGradient(listOf(accent.copy(alpha = 0.04f), secondaryAccent.copy(alpha = 0.19f * mood), accent.copy(alpha = 0.04f))),
-                style = Stroke(width = 1.4.dp.toPx(), cap = StrokeCap.Round),
-            )
-        }
-
-        Kind.BILI -> {
-            // Floating spatial danmaku light-stream capsules across upper & lower depth planes
-            val lanes =
-                listOf(
-                    Triple(0.08f, 0.20f, 0.34f),
-                    Triple(0.54f, 0.26f, 0.36f),
-                    Triple(0.14f, 0.74f, 0.44f),
-                    Triple(0.62f, 0.82f, 0.28f),
-                    Triple(0.06f, 0.85f, 0.24f),
-                )
-            lanes.forEachIndexed { idx, (xFrac, yFrac, wFrac) ->
-                val barH = h * 0.048f
-                val barW = w * wFrac
-                val tint = if (idx % 2 == 0) accent else secondaryAccent
-                drawRoundRect(
-                    color = tint.copy(alpha = 0.095f * mood),
-                    topLeft = Offset(w * xFrac, h * yFrac),
-                    size = Size(barW, barH),
-                    cornerRadius = CornerRadius(barH / 2f, barH / 2f),
-                )
-                drawRoundRect(
-                    color = tint.copy(alpha = 0.18f * mood),
-                    topLeft = Offset(w * xFrac, h * yFrac),
-                    size = Size(barW, barH),
-                    cornerRadius = CornerRadius(barH / 2f, barH / 2f),
-                    style = Stroke(width = 0.85.dp.toPx()),
-                )
-            }
-        }
-
-        Kind.SMB -> {
-            // Optical Blu-ray disc reflection arcs + precision NAS bay horizontal rails
-            val discCenter = Offset(w * 0.5f, h * 0.5f)
-            drawCircle(
-                brush =
-                    Brush.sweepGradient(
-                        0.0f to Color.White.copy(alpha = 0.03f * mood),
-                        0.22f to accent.copy(alpha = 0.18f * mood),
-                        0.45f to Color.White.copy(alpha = 0.04f * mood),
-                        0.72f to secondaryAccent.copy(alpha = 0.15f * mood),
-                        1.0f to Color.White.copy(alpha = 0.03f * mood),
-                        center = discCenter,
-                    ),
-                radius = minOf(w, h) * 0.42f,
-                center = discCenter,
-                style = Stroke(width = minOf(w, h) * 0.065f),
-            )
-            listOf(0.20f, 0.80f).forEach { yFrac ->
-                drawLine(
-                    brush =
-                        Brush.horizontalGradient(
-                            listOf(Color.Transparent, Color.White.copy(alpha = lineAlpha), Color.Transparent)
-                        ),
-                    start = Offset(w * 0.12f, h * yFrac),
-                    end = Offset(w * 0.88f, h * yFrac),
-                    strokeWidth = 1.dp.toPx(),
-                )
-            }
-        }
-
-        Kind.DAV -> {
-            // Remote cloud constellation orbital arcs & subtle horizon grid
-            val center = Offset(w * 0.5f, h * 0.56f)
-            drawArc(
-                color = accent.copy(alpha = 0.16f * mood),
-                startAngle = 195f,
-                sweepAngle = 150f,
-                useCenter = false,
-                topLeft = Offset(center.x - w * 0.42f, center.y - h * 0.34f),
-                size = Size(w * 0.84f, h * 0.68f),
-                style = Stroke(width = 1.1.dp.toPx(), cap = StrokeCap.Round),
-            )
-            drawArc(
-                color = secondaryAccent.copy(alpha = 0.12f * mood),
-                startAngle = 205f,
-                sweepAngle = 130f,
-                useCenter = false,
-                topLeft = Offset(center.x - w * 0.32f, center.y - h * 0.24f),
-                size = Size(w * 0.64f, h * 0.48f),
-                style = Stroke(width = 0.9.dp.toPx(), cap = StrokeCap.Round),
-            )
-            listOf(Offset(w * 0.18f, h * 0.34f), Offset(w * 0.82f, h * 0.32f), Offset(w * 0.24f, h * 0.76f), Offset(w * 0.78f, h * 0.74f))
-                .forEach { pt ->
-                    drawCircle(color = accent.copy(alpha = 0.30f * mood), radius = 2.1.dp.toPx(), center = pt)
-                }
-        }
-
-        Kind.LOCAL -> {
-            // Layered architectural glass vault cards & film-frame side perforations
-            val backRectW = w * 0.68f
-            val backRectH = h * 0.54f
-            drawRoundRect(
-                color = accent.copy(alpha = 0.06f * mood),
-                topLeft = Offset((w - backRectW) * 0.5f, h * 0.17f),
-                size = Size(backRectW, backRectH),
-                cornerRadius = CornerRadius(w * 0.055f, w * 0.055f),
-                style = Stroke(width = 1.dp.toPx()),
-            )
-            drawRoundRect(
-                color = Color.White.copy(alpha = lineAlpha),
-                topLeft = Offset((w - backRectW * 1.12f) * 0.5f, h * 0.25f),
-                size = Size(backRectW * 1.12f, backRectH * 1.04f),
-                cornerRadius = CornerRadius(w * 0.06f, w * 0.06f),
-                style = Stroke(width = 0.9.dp.toPx()),
-            )
-            // Minimalist cinema film-frame notches along left & right edges
-            val notchH = h * 0.045f
-            val notchW = w * 0.032f
-            for (i in 0 until 4) {
-                val y = h * (0.20f + i * 0.18f)
-                drawRoundRect(
-                    color = accent.copy(alpha = 0.14f * mood),
-                    topLeft = Offset(w * 0.055f, y),
-                    size = Size(notchW, notchH),
-                    cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx()),
-                )
-                drawRoundRect(
-                    color = accent.copy(alpha = 0.14f * mood),
-                    topLeft = Offset(w * 0.945f - notchW, y),
-                    size = Size(notchW, notchH),
-                    cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx()),
-                )
-            }
-        }
-
-        else -> {
-            // Clean architectural radial rings for future JS plugins
-            drawCircle(
-                color = accent.copy(alpha = 0.22f * mood),
-                radius = minOf(w, h) * 0.38f,
-                center = Offset(w * 0.5f, h * 0.5f),
-                style = Stroke(width = 1.1.dp.toPx()),
-            )
-        }
-    }
-
-    // 5. Crisp optical glass top specular sheen & soft vignette framing
-    drawRect(
-        brush =
-            Brush.verticalGradient(
-                0.0f to Color.White.copy(alpha = 0.08f * mood),
-                0.20f to Color.Transparent,
-                0.78f to Color.Transparent,
-                1.0f to Color.Black.copy(alpha = 0.34f),
-            )
-    )
 }
 
 @Composable
@@ -1470,11 +1218,18 @@ private fun PortalPaginationDots(
                     animationSpec = composeTween(durationMillis = 220, easing = FastOutSlowInEasing),
                     label = "portalDotWidth_$i",
                 )
+            val dotGroup = remember(i) { SpatialHoverEffectGroup.obtain() }
             Box(
                 modifier =
-                    Modifier.height(20.dp)
+                    Modifier.height(22.dp)
+                        .spatialHoverEffectGroup(dotGroup)
                         .silentClick(label = "第 ${i + 1} 项") { onSelect(i) }
-                        .padding(horizontal = 2.dp),
+                        .spatialHoverEffect { ctx ->
+                            animation(tween(durationMillis = 130, easing = FastOutSlowInEasing)) {
+                                scale(if (ctx.isActive) 1.32f else 1f)
+                            }
+                        }
+                        .padding(horizontal = 3.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Box(
@@ -1483,7 +1238,7 @@ private fun PortalPaginationDots(
                             .height(6.dp)
                             .clip(CircleShape)
                             .background(
-                                Color.White.copy(alpha = if (active) 0.96f else 0.36f)
+                                Color.White.copy(alpha = if (active) 0.96f else 0.42f)
                             )
                 )
             }
