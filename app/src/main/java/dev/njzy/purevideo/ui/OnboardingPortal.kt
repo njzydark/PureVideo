@@ -1,5 +1,6 @@
 package dev.njzy.purevideo.ui
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
@@ -56,7 +57,6 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
@@ -70,7 +70,6 @@ import com.pico.spatial.ui.foundation.hover.spatialHoverEffect
 import com.pico.spatial.ui.foundation.hover.spatialHoverEffectGroup
 import com.pico.spatial.ui.foundation.hover.tween
 import com.pico.spatial.ui.foundation.layout.zOffset
-import dev.njzy.purevideo.R
 import dev.njzy.purevideo.core.model.Kind
 import dev.njzy.purevideo.core.model.SourceInstance
 import kotlin.math.abs
@@ -249,8 +248,8 @@ fun shouldDeferInitialLibraryLoad(
 
 fun resolvePortalHeaderSubtitle(mode: OnboardingPortalMode): String =
     when (mode) {
-        OnboardingPortalMode.FIRST_LAUNCH -> "选择你的片库来源"
-        OnboardingPortalMode.ADD_SOURCE -> "添加媒体来源"
+        OnboardingPortalMode.FIRST_LAUNCH -> "选择片库"
+        OnboardingPortalMode.ADD_SOURCE -> "添加来源"
     }
 
 fun resolvePortalFooterLabel(mode: OnboardingPortalMode): String =
@@ -626,6 +625,14 @@ fun SpatialOnboardingPortal(
 
         val chromeAlpha = (1f - recedeProgress).coerceIn(0f, 1f) * (1f - exitProgress)
 
+        val focusedItem = safeItems[clampedFocus]
+        val headerAccent by
+            animateColorAsState(
+                targetValue = Color(focusedItem.accentTint),
+                animationSpec = composeTween(durationMillis = 300, easing = FastOutSlowInEasing),
+                label = "portalHeaderAccent",
+            )
+
         Column(
             modifier =
                 Modifier.fillMaxSize()
@@ -633,10 +640,12 @@ fun SpatialOnboardingPortal(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {
-            // 1. Compact Floating Header anchored naturally just above the cards
+            // 1. Sleek Smoked-Obsidian Micro-Capsule Header (unified with TopNavBar glass DNA, zero duplicate icon)
             PortalFloatingHeader(
                 subtitle = resolvePortalHeaderSubtitle(mode),
+                accentColor = headerAccent,
                 scaleFactor = scaleFactor,
+                zElevationDp = 16f * headerEnter.value * (1f - recedeProgress) * (1f - exitProgress),
                 modifier =
                     Modifier.graphicsLayer {
                         val h = headerEnter.value
@@ -814,56 +823,83 @@ fun SpatialOnboardingPortal(
 @Composable
 private fun PortalFloatingHeader(
     subtitle: String,
+    accentColor: Color,
     scaleFactor: Float,
+    zElevationDp: Float,
     modifier: Modifier = Modifier,
 ) {
-    val titleShadow = remember { Shadow(Color.Black.copy(alpha = 0.78f), Offset(0f, 2f), 14f) }
-    val subShadow = remember { Shadow(Color.Black.copy(alpha = 0.78f), Offset(0f, 2f), 14f) }
-    Column(
-        modifier = modifier,
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy((5f * scaleFactor).dp),
+    val capsuleFill =
+        Brush.verticalGradient(
+            0.0f to Color(0xFF171A24).copy(alpha = 0.88f),
+            0.55f to Color(0xFF0C0E14).copy(alpha = 0.92f),
+            1.0f to Color(0xFF07080C).copy(alpha = 0.95f),
+        )
+    val capsuleRim =
+        Brush.verticalGradient(
+            0.0f to Color.White.copy(alpha = 0.36f),
+            0.42f to accentColor.copy(alpha = 0.34f),
+            1.0f to Color.White.copy(alpha = 0.10f),
+        )
+    val topGlint =
+        Brush.horizontalGradient(
+            0.0f to Color.Transparent,
+            0.28f to Color.White.copy(alpha = 0.08f),
+            0.50f to accentColor.copy(alpha = 0.20f),
+            0.72f to Color.White.copy(alpha = 0.08f),
+            1.0f to Color.Transparent,
+        )
+
+    Box(
+        modifier =
+            modifier
+                .zOffset { zElevationDp.coerceAtLeast(0f).dp.toPx() }
+                .padding(horizontal = (12f * scaleFactor).dp, vertical = (6f * scaleFactor).dp),
+        contentAlignment = Alignment.Center,
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy((10f * scaleFactor).dp),
+        Box(
+            modifier =
+                Modifier.height((40f * scaleFactor).dp)
+                    .clip(CircleShape)
+                    .background(capsuleFill)
+                    .background(topGlint)
+                    .border(BorderStroke(0.9.dp, capsuleRim), CircleShape)
+                    .padding(horizontal = (20f * scaleFactor).dp),
+            contentAlignment = Alignment.Center,
         ) {
-            Box(
-                modifier =
-                    Modifier.size((28f * scaleFactor).dp)
-                        .clip(CircleShape)
-                        .border(0.75.dp, Color.White.copy(alpha = 0.28f), CircleShape),
-                contentAlignment = Alignment.Center,
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy((12f * scaleFactor).dp),
             ) {
-                Image(
-                    painter = painterResource(id = R.mipmap.ic_spatial_launcher),
-                    contentDescription = "PureVideo",
-                    modifier = Modifier.fillMaxSize(),
+                PVText(
+                    text = "PUREVIDEO",
+                    style =
+                        PicoTheme.typography.labelLarge.copy(
+                            fontSize = (12.5f * scaleFactor).sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 2.4.sp,
+                        ),
+                    color = Color.White.copy(alpha = 0.95f),
+                    maxLines = 1,
+                )
+                Box(
+                    modifier =
+                        Modifier.width(1.dp)
+                            .height((12f * scaleFactor).dp)
+                            .background(Color.White.copy(alpha = 0.22f))
+                )
+                PVText(
+                    text = subtitle,
+                    style =
+                        PicoTheme.typography.bodyMedium.copy(
+                            fontSize = (13f * scaleFactor).sp,
+                            fontWeight = FontWeight.Medium,
+                            letterSpacing = 0.4.sp,
+                        ),
+                    color = Color.White.copy(alpha = 0.80f),
+                    maxLines = 1,
                 )
             }
-            PVText(
-                text = "PureVideo",
-                style =
-                    PicoTheme.typography.headlineMedium.copy(
-                        fontSize = (24f * scaleFactor).sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = (-0.4).sp,
-                        shadow = titleShadow,
-                    ),
-                color = Color.White,
-            )
         }
-        PVText(
-            text = subtitle,
-            style =
-                PicoTheme.typography.bodyMedium.copy(
-                    fontSize = (13.5f * scaleFactor).sp,
-                    fontWeight = FontWeight.Medium,
-                    letterSpacing = 0.25.sp,
-                    shadow = subShadow,
-                ),
-            color = Color.White.copy(alpha = 0.94f),
-        )
     }
 }
 

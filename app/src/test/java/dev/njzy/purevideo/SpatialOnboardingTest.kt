@@ -133,8 +133,8 @@ class SpatialOnboardingTest {
         assertFalse(shouldDeferInitialLibraryLoad(OnboardingPortalMode.ADD_SOURCE, PortalTransitionPhase.PORTAL_ACTIVE))
         assertFalse(shouldDeferInitialLibraryLoad(null, PortalTransitionPhase.INACTIVE))
 
-        assertEquals("选择你的片库来源", resolvePortalHeaderSubtitle(OnboardingPortalMode.FIRST_LAUNCH))
-        assertEquals("添加媒体来源", resolvePortalHeaderSubtitle(OnboardingPortalMode.ADD_SOURCE))
+        assertEquals("选择片库", resolvePortalHeaderSubtitle(OnboardingPortalMode.FIRST_LAUNCH))
+        assertEquals("添加来源", resolvePortalHeaderSubtitle(OnboardingPortalMode.ADD_SOURCE))
         assertEquals("先随便看看 ›", resolvePortalFooterLabel(OnboardingPortalMode.FIRST_LAUNCH))
         assertEquals("返回片库", resolvePortalFooterLabel(OnboardingPortalMode.ADD_SOURCE))
     }
