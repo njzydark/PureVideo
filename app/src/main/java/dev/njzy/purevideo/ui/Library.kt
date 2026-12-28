@@ -1237,10 +1237,16 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
                 f.filterId = page.selectedFilterId
             }
             val nextIds = page.sections.firstOrNull()?.entries.orEmpty().map { it.id }
-            f.page = page
+            val resolvedPage =
+                if (id == "live" && page.upList.isEmpty() && f.page.upList.isNotEmpty()) {
+                    page.copy(upList = f.page.upList)
+                } else {
+                    page
+                }
+            f.page = resolvedPage
             val shouldResetScroll =
                 if (id.startsWith("pgc_index:")) scrollToTop
-                else scrollToTop || (prevIds.isNotEmpty() && prevIds != nextIds)
+                else scrollToTop || (prevIds.isNotEmpty() && prevIds != nextIds) || (id == "live" && resolvedPage.upList.isNotEmpty() && prevIds.isEmpty())
             if (shouldResetScroll) {
                 resetFrameScrollToTop(f)
             }

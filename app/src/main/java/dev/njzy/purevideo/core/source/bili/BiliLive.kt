@@ -307,7 +307,7 @@ class BiliLive(private val client: BiliClient) {
             val data =
                 client.liveData(
                     "xlive/web-ucenter/v1/xfetter/GetWebList",
-                    mapOf("page" to 1, "page_size" to 20),
+                    mapOf("page" to 1, "page_size" to 30),
                 )
             parseBiliFollowedLiveList(data)
         }.getOrDefault(emptyList())
