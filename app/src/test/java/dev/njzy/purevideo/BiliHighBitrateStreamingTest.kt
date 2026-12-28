@@ -36,6 +36,7 @@ import dev.njzy.purevideo.player.DEFAULT_AUDIO_SLOW_FLOOR_BYTES_PER_SEC
 import dev.njzy.purevideo.player.DEFAULT_VIDEO_SLOW_FLOOR_BYTES_PER_SEC
 import dev.njzy.purevideo.player.LOW_BITRATE_VIDEO_SLOW_FLOOR_BYTES_PER_SEC
 import dev.njzy.purevideo.player.ResilientChunkedStreamEngine
+import dev.njzy.purevideo.player.SLOW_SWITCH_MIN_INTERVAL_MS
 import dev.njzy.purevideo.player.buildCinemaLoadControl
 import dev.njzy.purevideo.player.resolveChunkStreamTrackPolicy
 import dev.njzy.purevideo.player.resolveCinemaBufferConfig
@@ -47,6 +48,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -72,7 +74,6 @@ class BiliHighBitrateStreamingTest {
         assertEquals(-100, scoreCdnUrl(genericXyQuad))
         assertEquals(-100, scoreCdnUrl(genericXyOther))
 
-        // All Tier 5 -> strictly preserve server-provided baseUrl first
         val allTier5 =
             rankCdnUrls(
                 baseUrl = mcdnBase,
@@ -80,7 +81,6 @@ class BiliHighBitrateStreamingTest {
             )
         assertEquals(listOf(mcdnBase, mountainEdge, genericXyOther, mountainSub), allTier5)
 
-        // When upos-* exists alongside Tier 5 -> upos-* still wins
         val mixed =
             rankCdnUrls(
                 baseUrl = mcdnBase,
@@ -99,25 +99,28 @@ class BiliHighBitrateStreamingTest {
     // ==================== 2. Track Policy & Unbounded Continuous Stream ====================
 
     @Test
-    fun `track policy defaults to unbounded continuous stream and scales slow threshold by bitrate`() {
-        val highBitrateVideo = resolveChunkStreamTrackPolicy(isAudioTrack = false, targetBitrateBps = 24_000_000L)
-        assertEquals(ChunkTrackKind.VIDEO, highBitrateVideo.trackKind)
-        assertEquals(C.LENGTH_UNSET.toLong(), highBitrateVideo.chunkSizeBytes)
-        assertEquals((24_000_000L / 8L * 1.15).toLong(), highBitrateVideo.slowNodeThresholdBytesPerSec)
+    fun `track policy defaults to unbounded continuous stream with sub-realtime slow thresholds and 6s window`() {
+        val fourK13M = resolveChunkStreamTrackPolicy(isAudioTrack = false, targetBitrateBps = 13_875_000L)
+        assertEquals(ChunkTrackKind.VIDEO, fourK13M.trackKind)
+        assertEquals(C.LENGTH_UNSET.toLong(), fourK13M.chunkSizeBytes)
+        assertEquals(6_000L, fourK13M.slowNodeMinElapsedMs)
+        assertEquals(1024L * 1024L, fourK13M.slowNodeMinBytesSampled)
+        assertEquals(SLOW_SWITCH_MIN_INTERVAL_MS, fourK13M.slowSwitchMinIntervalMs)
+        assertEquals((13_875_000L / 8L * 0.75).toLong(), fourK13M.slowNodeThresholdBytesPerSec) // ~1300 KB/s
 
-        val mediumHighVideo = resolveChunkStreamTrackPolicy(isAudioTrack = false, targetBitrateBps = 8_000_000L)
-        assertEquals(C.LENGTH_UNSET.toLong(), mediumHighVideo.chunkSizeBytes)
-        assertEquals(DEFAULT_VIDEO_SLOW_FLOOR_BYTES_PER_SEC, mediumHighVideo.slowNodeThresholdBytesPerSec)
+        val highBitrate20M = resolveChunkStreamTrackPolicy(isAudioTrack = false, targetBitrateBps = 20_000_000L)
+        assertEquals(1_875_000L, highBitrate20M.slowNodeThresholdBytesPerSec)
+
+        val eightMbpsVideo = resolveChunkStreamTrackPolicy(isAudioTrack = false, targetBitrateBps = 8_000_000L)
+        assertEquals(750_000L, eightMbpsVideo.slowNodeThresholdBytesPerSec)
 
         val lowBitrateVideo = resolveChunkStreamTrackPolicy(isAudioTrack = false, targetBitrateBps = 1_500_000L)
-        assertEquals(C.LENGTH_UNSET.toLong(), lowBitrateVideo.chunkSizeBytes)
         assertEquals(LOW_BITRATE_VIDEO_SLOW_FLOOR_BYTES_PER_SEC, lowBitrateVideo.slowNodeThresholdBytesPerSec)
 
         val sixMbpsVideo = resolveChunkStreamTrackPolicy(isAudioTrack = false, targetBitrateBps = 6_000_000L)
-        assertEquals((6_000_000L / 8L * 1.35).toLong(), sixMbpsVideo.slowNodeThresholdBytesPerSec)
+        assertEquals((6_000_000L / 8L * 0.80).toLong(), sixMbpsVideo.slowNodeThresholdBytesPerSec)
 
         val unknownVideo = resolveChunkStreamTrackPolicy(isAudioTrack = false, targetBitrateBps = 0L)
-        assertEquals(C.LENGTH_UNSET.toLong(), unknownVideo.chunkSizeBytes)
         assertEquals(DEFAULT_VIDEO_SLOW_FLOOR_BYTES_PER_SEC, unknownVideo.slowNodeThresholdBytesPerSec)
 
         val standardAudio = resolveChunkStreamTrackPolicy(isAudioTrack = true, targetBitrateBps = 192_000L)
@@ -126,12 +129,12 @@ class BiliHighBitrateStreamingTest {
         assertEquals(DEFAULT_AUDIO_SLOW_FLOOR_BYTES_PER_SEC, standardAudio.slowNodeThresholdBytesPerSec)
 
         val flacAudio = resolveChunkStreamTrackPolicy(isAudioTrack = true, targetBitrateBps = 1_600_000L)
-        assertEquals((1_600_000L / 8L * 1.15).toLong(), flacAudio.slowNodeThresholdBytesPerSec)
+        assertEquals((1_600_000L / 8L * 0.75).toLong(), flacAudio.slowNodeThresholdBytesPerSec)
     }
 
     @Test
     fun `default engine opens a single unbounded continuous stream without forced range chunking and aborts on seek`() {
-        val totalSize = 5 * 1024 * 1024 // 5 MiB (larger than legacy 2 MiB chunk)
+        val totalSize = 5 * 1024 * 1024
         val payload = ByteArray(totalSize) { ((it * 131 + 17) and 0xFF).toByte() }
         val openCalls = mutableListOf<Triple<String, Long, Long>>()
         val abortCount = AtomicInteger(0)
@@ -188,7 +191,7 @@ class BiliHighBitrateStreamingTest {
         assertEquals("Continuous mode must complete entire 5 MiB stream in a single open()", 1, openCalls.size)
         assertEquals(Triple(url, 0L, C.LENGTH_UNSET.toLong()), openCalls.first())
 
-        // Open mid-stream and immediately seek -> abort() must cancel the in-flight upstream call
+        // Open mid-stream and seek -> abort() cancels the in-flight call immediately
         engine.open(url, 1024L, C.LENGTH_UNSET.toLong())
         val firstSlice = ByteArray(1024)
         assertEquals(1024, engine.read(firstSlice, 0, firstSlice.size))
@@ -205,11 +208,74 @@ class BiliHighBitrateStreamingTest {
         assertEquals("close() must invoke abort() on active stream", 2, abortCount.get())
     }
 
-    // ==================== 3. Slow-Node Failover, Pause Immunity & All-Slow Fallback ====================
+    // ==================== 3. Live-4K Regression Tests: TTFB Isolation, Ping-Pong & Tier Protection ====================
 
     @Test
-    fun `continuous stream trips slow node hot failover at exact offset and stays on healthy node across seeks`() {
-        val totalSize = 3 * 1024 * 1024 // 3 MiB
+    fun `high open ttfb never pollutes pure read throughput and healthy 1698-1946 KBps 4K stream stays locked on primary`() {
+        val totalSize = 24 * 1024 * 1024 // 24 MiB (~14s of 13.88 Mbps 4K video)
+        val payload = ByteArray(totalSize) { (it and 0xFF).toByte() }
+        val upos0 = "https://upos-sz-mirrorcoso1.bilivideo.com/v.m4s"
+        val upos1 = "https://upos-sz-mirrorcos.bilivideo.com/v.m4s"
+        val pcdn2 = "https://xy113x207x85x211xy.edge.mountaintoys.cn/v.m4s"
+        val fakeNowNs = AtomicLong(10_000_000_000L)
+        val activeIdx = AtomicInteger(0)
+        val opens = mutableListOf<String>()
+
+        val upstream =
+            object : ChunkStreamUpstream {
+                private var pos = 0
+
+                override fun open(url: String, position: Long, length: Long): ChunkOpenResult {
+                    opens += url
+                    pos = position.toInt()
+                    // Simulate severe 2,794 ms cold-TLS TTFB that previously caused fake 168 KB/s switch!
+                    fakeNowNs.addAndGet(2_794_000_000L)
+                    return ChunkOpenResult(
+                        bytesReturned = (totalSize - pos).toLong(),
+                        responseHeaders = mapOf("Content-Range" to listOf("bytes $pos-${totalSize - 1}/$totalSize")),
+                    )
+                }
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    if (pos >= totalSize) return C.RESULT_END_OF_INPUT
+                    val n = minOf(length, totalSize - pos, 256 * 1024)
+                    System.arraycopy(payload, pos, buffer, offset, n)
+                    pos += n
+                    // 256 KiB in 150 ms -> ~1,748 KB/s (in the exact 1698-1946 KB/s range from real 4K logs)
+                    fakeNowNs.addAndGet(150_000_000L)
+                    return n
+                }
+
+                override fun close() {}
+            }
+
+        val engine =
+            ResilientChunkedStreamEngine(
+                upstream = upstream,
+                candidateUrls = listOf(upos0, upos1, pcdn2),
+                activeIndexHolder = activeIdx,
+                trackPolicy = resolveChunkStreamTrackPolicy(isAudioTrack = false, targetBitrateBps = 13_875_000L),
+                clockNs = { fakeNowNs.get() },
+            )
+        engine.open(upos0, 0L, C.LENGTH_UNSET.toLong())
+        val buf = ByteArray(256 * 1024)
+        var totalRead = 0
+        while (true) {
+            val n = engine.read(buf, 0, buf.size)
+            if (n == C.RESULT_END_OF_INPUT) break
+            totalRead += n
+        }
+        engine.close()
+
+        assertEquals(totalSize, totalRead)
+        assertEquals("Healthy 4K stream with high open TTFB must never switch nodes", listOf(upos0), opens)
+        assertEquals(0, activeIdx.get())
+        assertEquals(upos0, engine.currentActiveUrl)
+    }
+
+    @Test
+    fun `genuine slow 20M node switches cleanly after 6s active read and remembers healthy node across seeks`() {
+        val totalSize = 6 * 1024 * 1024 // 6 MiB
         val payload = ByteArray(totalSize) { ((it * 29 + 3) and 0xFF).toByte() }
         val slowUrl = "https://cn-sc-cd-01.edge.mountaintoys.cn/v.m4s"
         val fastUrl = "https://xy114x80x12x34xy.mcdn.bilivideo.cn:4483/v.m4s"
@@ -227,20 +293,22 @@ class BiliHighBitrateStreamingTest {
                     opened += Triple(url, position, length)
                     currentUrl = url
                     pos = position.toInt()
-                    val avail = (totalSize - pos).coerceAtLeast(0)
                     fakeNowNs.addAndGet(if (url == slowUrl) 600_000_000L else 60_000_000L)
                     return ChunkOpenResult(
-                        bytesReturned = avail.toLong(),
+                        bytesReturned = (totalSize - pos).toLong(),
                         responseHeaders = mapOf("Content-Range" to listOf("bytes $pos-${totalSize - 1}/$totalSize")),
                     )
                 }
 
                 override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
                     if (pos >= totalSize) return C.RESULT_END_OF_INPUT
-                    val n = minOf(length, totalSize - pos, 128 * 1024)
+                    val n = minOf(length, totalSize - pos, 256 * 1024)
                     System.arraycopy(payload, pos, buffer, offset, n)
                     pos += n
-                    fakeNowNs.addAndGet(if (currentUrl == slowUrl) 500_000_000L else 10_000_000L)
+                    // Slow node: 256 KiB takes 750 ms (~349 KB/s << 1,875 KB/s threshold for 20 Mbps)
+                    // 8 reads = 2 MiB (>= 1 MiB) in 6,000 ms (exact 6s pure read window!)
+                    // Fast node: 256 KiB takes 20 ms (~13.1 MB/s)
+                    fakeNowNs.addAndGet(if (currentUrl == slowUrl) 750_000_000L else 20_000_000L)
                     return n
                 }
 
@@ -259,7 +327,7 @@ class BiliHighBitrateStreamingTest {
 
         assertEquals(totalSize.toLong(), engine.open(slowUrl, 0L, C.LENGTH_UNSET.toLong()))
         val out = ByteArrayOutputStream()
-        val buf = ByteArray(128 * 1024)
+        val buf = ByteArray(256 * 1024)
         while (true) {
             val n = engine.read(buf, 0, buf.size)
             if (n == C.RESULT_END_OF_INPUT) break
@@ -271,20 +339,188 @@ class BiliHighBitrateStreamingTest {
         assertEquals(1, activeIdx.get())
         assertEquals(fastUrl, engine.currentActiveUrl)
         assertTrue(healthTracker.isInCooldown(0, fakeNowNs.get() / 1_000_000L))
-        // Exactly 2 opens total: slowUrl at 0, then continuous failover to fastUrl at 512 KiB!
+        // Switched right after 6s pure read (8 * 256 KiB = 2 MiB)
         assertEquals(2, opened.size)
-        assertEquals(Triple(fastUrl, 512L * 1024L, C.LENGTH_UNSET.toLong()), opened[1])
+        assertEquals(Triple(fastUrl, 2L * 1024L * 1024L, C.LENGTH_UNSET.toLong()), opened[1])
 
         // Subsequent seek stays directly on healthy fastUrl
         opened.clear()
-        engine.open(slowUrl, 1024L * 1024L, C.LENGTH_UNSET.toLong())
+        engine.open(slowUrl, 3L * 1024L * 1024L, C.LENGTH_UNSET.toLong())
         assertEquals(fastUrl, opened.first().first)
         engine.close()
     }
 
     @Test
+    fun `live official upos node above 400 KBps never proactively downgrades to tier 5 pcdn while stall or error falls back`() {
+        val upos0 = "https://upos-sz-mirrorcoso1.bilivideo.com/v.m4s"
+        val pcdn1 = "https://xy113x207x85x211xy.edge.mountaintoys.cn/v.m4s"
+        val totalSize = 10 * 1024 * 1024
+        val payload = ByteArray(totalSize) { (it and 0xFF).toByte() }
+
+        // Case A: Live UPOS at ~900 KB/s (< 1,875 KB/s 20M threshold, but >= 400 KB/s live floor) -> MUST NOT jump to Tier-5 PCDN
+        run {
+            val fakeNowNs = AtomicLong(10_000_000_000L)
+            val activeIdx = AtomicInteger(0)
+            val opens = mutableListOf<String>()
+            val upstream =
+                object : ChunkStreamUpstream {
+                    private var pos = 0
+                    override fun open(url: String, position: Long, length: Long): ChunkOpenResult {
+                        opens += url
+                        pos = position.toInt()
+                        fakeNowNs.addAndGet(100_000_000L)
+                        return ChunkOpenResult((totalSize - pos).toLong(), mapOf("Content-Range" to listOf("bytes $pos-${totalSize - 1}/$totalSize")))
+                    }
+                    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                        if (pos >= totalSize) return C.RESULT_END_OF_INPUT
+                        val n = minOf(length, totalSize - pos, 256 * 1024)
+                        System.arraycopy(payload, pos, buffer, offset, n)
+                        pos += n
+                        fakeNowNs.addAndGet(290_000_000L) // ~904 KB/s (>= 400 KB/s)
+                        return n
+                    }
+                    override fun close() {}
+                }
+            val engine =
+                ResilientChunkedStreamEngine(
+                    upstream = upstream,
+                    candidateUrls = listOf(upos0, pcdn1),
+                    activeIndexHolder = activeIdx,
+                    trackPolicy = resolveChunkStreamTrackPolicy(isAudioTrack = false, targetBitrateBps = 20_000_000L),
+                    clockNs = { fakeNowNs.get() },
+                )
+            engine.open(upos0, 0L, C.LENGTH_UNSET.toLong())
+            val buf = ByteArray(256 * 1024)
+            while (engine.read(buf, 0, buf.size) != C.RESULT_END_OF_INPUT) {}
+            engine.close()
+
+            assertEquals("Live UPOS >= 400 KB/s must not proactively downgrade to Tier-5 edge.mountaintoys.cn", listOf(upos0), opens)
+            assertEquals(0, activeIdx.get())
+        }
+
+        // Case B: Truly stalled UPOS at ~200 KB/s (< 400 KB/s) -> DOES fall back to Tier-5 PCDN after 6s window
+        run {
+            val fakeNowNs = AtomicLong(10_000_000_000L)
+            val activeIdx = AtomicInteger(0)
+            val opens = mutableListOf<String>()
+            val upstream =
+                object : ChunkStreamUpstream {
+                    private var cur = ""
+                    private var pos = 0
+                    override fun open(url: String, position: Long, length: Long): ChunkOpenResult {
+                        opens += url
+                        cur = url
+                        pos = position.toInt()
+                        return ChunkOpenResult((totalSize - pos).toLong(), mapOf("Content-Range" to listOf("bytes $pos-${totalSize - 1}/$totalSize")))
+                    }
+                    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                        if (pos >= totalSize) return C.RESULT_END_OF_INPUT
+                        val n = minOf(length, totalSize - pos, 256 * 1024)
+                        System.arraycopy(payload, pos, buffer, offset, n)
+                        pos += n
+                        // UPOS stalled at ~200 KB/s (< 400 KB/s), PCDN healthy at 5 MB/s
+                        fakeNowNs.addAndGet(if (cur == upos0) 1_300_000_000L else 50_000_000L)
+                        return n
+                    }
+                    override fun close() {}
+                }
+            val engine =
+                ResilientChunkedStreamEngine(
+                    upstream = upstream,
+                    candidateUrls = listOf(upos0, pcdn1),
+                    activeIndexHolder = activeIdx,
+                    trackPolicy = resolveChunkStreamTrackPolicy(isAudioTrack = false, targetBitrateBps = 20_000_000L),
+                    clockNs = { fakeNowNs.get() },
+                )
+            engine.open(upos0, 0L, C.LENGTH_UNSET.toLong())
+            val buf = ByteArray(256 * 1024)
+            while (engine.read(buf, 0, buf.size) != C.RESULT_END_OF_INPUT) {}
+            engine.close()
+
+            assertEquals("Stalled UPOS < 400 KB/s must fall back to Tier-5 candidate", listOf(upos0, pcdn1), opens)
+            assertEquals(1, activeIdx.get())
+        }
+    }
+
+    @Test
+    fun `all-cooling nodes respect 15s throttle and 1_25x speedup guard with zero ping-pong`() {
+        val upos0 = "https://upos-sz-mirrorcoso1.bilivideo.com/v.m4s"
+        val upos1 = "https://upos-sz-mirrorcos.bilivideo.com/v.m4s"
+        val totalSize = 36 * 1024 * 1024 // 36 MiB (~36s of ~1 MB/s reading)
+        val payload = ByteArray(totalSize) { (it and 0xFF).toByte() }
+        val fakeNowNs = AtomicLong(10_000_000_000L)
+        val activeIdx = AtomicInteger(0)
+        val openSequence = mutableListOf<String>()
+
+        val upstream =
+            object : ChunkStreamUpstream {
+                private var cur = ""
+                private var pos = 0
+
+                override fun open(url: String, position: Long, length: Long): ChunkOpenResult {
+                    openSequence += url
+                    cur = url
+                    pos = position.toInt()
+                    fakeNowNs.addAndGet(150_000_000L)
+                    return ChunkOpenResult(
+                        bytesReturned = (totalSize - pos).toLong(),
+                        responseHeaders = mapOf("Content-Range" to listOf("bytes $pos-${totalSize - 1}/$totalSize")),
+                    )
+                }
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    if (pos >= totalSize) return C.RESULT_END_OF_INPUT
+                    val n = minOf(length, totalSize - pos, 256 * 1024)
+                    System.arraycopy(payload, pos, buffer, offset, n)
+                    pos += n
+                    // Two similar-speed cooling nodes below 20M threshold (1,875 KB/s):
+                    // upos0 ≈ 1,050 KB/s, upos1 ≈ 1,000 KB/s (ratio 1.05x < 1.25x -> MUST NOT ping-pong!)
+                    fakeNowNs.addAndGet(if (cur == upos0) 250_000_000L else 262_000_000L)
+                    return n
+                }
+
+                override fun close() {}
+            }
+
+        val engine =
+            ResilientChunkedStreamEngine(
+                upstream = upstream,
+                candidateUrls = listOf(upos0, upos1),
+                activeIndexHolder = activeIdx,
+                trackPolicy = resolveChunkStreamTrackPolicy(isAudioTrack = false, targetBitrateBps = 20_000_000L),
+                clockNs = { fakeNowNs.get() },
+            )
+        engine.open(upos0, 0L, C.LENGTH_UNSET.toLong())
+        val buf = ByteArray(256 * 1024)
+        var readBytes = 0
+        while (true) {
+            val n = engine.read(buf, 0, buf.size)
+            if (n == C.RESULT_END_OF_INPUT) break
+            readBytes += n
+        }
+        engine.close()
+
+        assertEquals(totalSize, readBytes)
+        // Only ONE exploratory switch (upos0 -> upos1), then zero ping-pong while upos0 is cooling!
+        assertEquals(listOf(upos0, upos1), openSequence)
+
+        // Direct tracker check: 15s global throttle + >= 1.25x speedup + not-just-exited guard
+        val tracker = ChunkNodeHealthTracker(3)
+        tracker.markSlowCooldown(0, nowMs = 10_000L, cooldownMs = 50_000L, measuredBps = 500_000L)
+        tracker.recordSlowSwitch(fromIdx = 0, nowMs = 10_000L)
+        // Within 15s -> throttled (null)
+        assertNull(tracker.selectBestSlowSwitchTarget(currentIdx = 1, nowMs = 20_000L, measuredCurrentBps = 200_000L))
+        // After 15s, all 3 in cooldown: node0 = 500k (just exited), node1 = 200k (cur), node2 = 900k (>= 1.25x & not just exited)
+        tracker.markSlowCooldown(1, nowMs = 26_000L, cooldownMs = 50_000L, measuredBps = 200_000L)
+        tracker.markSlowCooldown(2, nowMs = 26_000L, cooldownMs = 50_000L, measuredBps = 900_000L)
+        assertEquals(2, tracker.selectBestSlowSwitchTarget(currentIdx = 1, nowMs = 26_000L, measuredCurrentBps = 200_000L))
+        // If current node is 800k and node2 is 900k (1.125x < 1.25x) -> blocked (null)
+        assertNull(tracker.selectBestSlowSwitchTarget(currentIdx = 1, nowMs = 26_000L, measuredCurrentBps = 800_000L))
+    }
+
+    @Test
     fun `consumer pause and full buffer backpressure do not falsely trip slow node circuit breaker`() {
-        val totalSize = 2 * 1024 * 1024
+        val totalSize = 4 * 1024 * 1024
         val payload = ByteArray(totalSize) { (it and 0xFF).toByte() }
         val node0 = "https://upos-sz-mirrorcos.bilivideo.com/v.m4s"
         val node1 = "https://upos-sz-mirrorhw.bilivideo.com/v.m4s"
@@ -306,10 +542,10 @@ class BiliHighBitrateStreamingTest {
 
                 override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
                     if (pos >= totalSize) return C.RESULT_END_OF_INPUT
-                    val n = minOf(length, totalSize - pos, 128 * 1024)
+                    val n = minOf(length, totalSize - pos, 256 * 1024)
                     System.arraycopy(payload, pos, buffer, offset, n)
                     pos += n
-                    fakeNowNs.addAndGet(10_000_000L) // ~12.8 MB/s active I/O
+                    fakeNowNs.addAndGet(20_000_000L) // ~13 MB/s active I/O
                     return n
                 }
 
@@ -325,12 +561,11 @@ class BiliHighBitrateStreamingTest {
                 clockNs = { fakeNowNs.get() },
             )
         engine.open(node0, 0L, C.LENGTH_UNSET.toLong())
-        val buf = ByteArray(128 * 1024)
+        val buf = ByteArray(256 * 1024)
         while (true) {
             val n = engine.read(buf, 0, buf.size)
             if (n == C.RESULT_END_OF_INPUT) break
-            // Simulate 8s idle gap outside read() (user pause or ExoPlayer maxBuffer reached)
-            fakeNowNs.addAndGet(8_000_000_000L)
+            fakeNowNs.addAndGet(8_000_000_000L) // 8s pause / buffer-full gap
         }
         engine.close()
 
@@ -339,90 +574,11 @@ class BiliHighBitrateStreamingTest {
     }
 
     @Test
-    fun `when all candidates are slow continuous stream avoids thrashing and locks onto fastest measured node`() {
-        val totalSize = 8 * 1024 * 1024 // 8 MiB
-        val payload = ByteArray(totalSize) { ((it * 19 + 7) and 0xFF).toByte() }
-        val node0 = "https://slow-mid.edge.mountaintoys.cn/v.m4s" // ~500 KB/s
-        val node1 = "https://best-of-slow.mcdn.bilivideo.cn/v.m4s" // ~950 KB/s (best available)
-        val node2 = "https://very-slow.szbdyd.com/v.m4s" // ~300 KB/s
-        val fakeNowNs = AtomicLong(10_000_000_000L)
-        val activeIdx = AtomicInteger(0)
-        val healthTracker = ChunkNodeHealthTracker(3)
-        val openSequence = mutableListOf<String>()
-
-        val upstream =
-            object : ChunkStreamUpstream {
-                private var currentUrl = ""
-                private var pos = 0
-
-                override fun open(url: String, position: Long, length: Long): ChunkOpenResult {
-                    openSequence += url
-                    currentUrl = url
-                    pos = position.toInt()
-                    fakeNowNs.addAndGet(100_000_000L)
-                    return ChunkOpenResult(
-                        bytesReturned = (totalSize - pos).toLong(),
-                        responseHeaders = mapOf("Content-Range" to listOf("bytes $pos-${totalSize - 1}/$totalSize")),
-                    )
-                }
-
-                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-                    if (pos >= totalSize) return C.RESULT_END_OF_INPUT
-                    val n = minOf(length, totalSize - pos, 256 * 1024)
-                    System.arraycopy(payload, pos, buffer, offset, n)
-                    pos += n
-                    val delayMs =
-                        when (currentUrl) {
-                            node0 -> 512L // ~512 KB/s
-                            node1 -> 270L // ~970 KB/s (highest)
-                            else -> 850L // ~308 KB/s
-                        }
-                    fakeNowNs.addAndGet(delayMs * 1_000_000L)
-                    return n
-                }
-
-                override fun close() {}
-            }
-
-        val engine =
-            ResilientChunkedStreamEngine(
-                upstream = upstream,
-                candidateUrls = listOf(node0, node1, node2),
-                activeIndexHolder = activeIdx,
-                trackPolicy =
-                    resolveChunkStreamTrackPolicy(isAudioTrack = false, targetBitrateBps = 0L)
-                        .copy(slowNodeCooldownMs = 60_000L),
-                nodeHealthTracker = healthTracker,
-                clockNs = { fakeNowNs.get() },
-            )
-
-        engine.open(node0, 0L, C.LENGTH_UNSET.toLong())
-        val out = ByteArrayOutputStream()
-        val buf = ByteArray(256 * 1024)
-        while (true) {
-            val n = engine.read(buf, 0, buf.size)
-            if (n == C.RESULT_END_OF_INPUT) break
-            out.write(buf, 0, n)
-        }
-        engine.close()
-
-        assertArrayEquals(payload, out.toByteArray())
-        // Explored node0 -> node1 -> node2 -> fell back to node1 and finished the rest on a single continuous open!
-        assertEquals(listOf(node0, node1, node2, node1), openSequence)
-        assertEquals(1, activeIdx.get())
-        assertEquals(node1, engine.currentActiveUrl)
-
-        val afterCooldownMs = (fakeNowNs.get() / 1_000_000L) + 65_000L
-        assertFalse(healthTracker.isInCooldown(0, afterCooldownMs))
-        assertEquals(2, healthTracker.selectBestSlowSwitchTarget(1, afterCooldownMs))
-    }
-
-    @Test
     fun `hard-failed dead nodes never preempt working slow-cooling node on later seeks or windows`() {
         val dead0 = "https://dead0.edge.mountaintoys.cn/v.m4s"
         val dead1 = "https://dead1.edge.mountaintoys.cn/v.m4s"
         val working2 = "https://working2.edge.mountaintoys.cn/v.m4s"
-        val totalSize = 4 * 1024 * 1024
+        val totalSize = 6 * 1024 * 1024
         val payload = ByteArray(totalSize) { ((it * 13 + 9) and 0xFF).toByte() }
         val fakeNowNs = AtomicLong(10_000_000_000L)
         val activeIdx = AtomicInteger(0)
@@ -452,7 +608,7 @@ class BiliHighBitrateStreamingTest {
                     val n = minOf(length, totalSize - pos, 256 * 1024)
                     System.arraycopy(payload, pos, buffer, offset, n)
                     pos += n
-                    fakeNowNs.addAndGet(320_000_000L) // ~800 KB/s (< 1.2 MB/s floor -> working2 enters slow cooldown)
+                    fakeNowNs.addAndGet(650_000_000L) // ~403 KB/s (< 700 KB/s floor -> working2 enters slow cooldown at 6s)
                     return n
                 }
 
@@ -471,16 +627,16 @@ class BiliHighBitrateStreamingTest {
 
         engine.open(dead0, 0L, C.LENGTH_UNSET.toLong())
         val buf = ByteArray(256 * 1024)
-        // Read 2 MiB (> 2.5s window so working2 enters 50s slow cooldown)
         var readSoFar = 0
-        while (readSoFar < 2 * 1024 * 1024) {
+        while (readSoFar < 3 * 1024 * 1024) {
             val n = engine.read(buf, 0, buf.size)
             assertTrue(n > 0)
             readSoFar += n
         }
-        // Advance 45s (past old 30s hard-fail bug window, while working2 is still in 50s slow cooldown) and seek
+        assertTrue(healthTracker.isInCooldown(2, fakeNowNs.get() / 1_000_000L))
+        // Advance 45s while working2 is still in 50s slow cooldown and seek
         fakeNowNs.addAndGet(45_000_000_000L)
-        engine.open(dead0, 3L * 1024L * 1024L, C.LENGTH_UNSET.toLong())
+        engine.open(dead0, 4L * 1024L * 1024L, C.LENGTH_UNSET.toLong())
         engine.close()
 
         assertEquals(2, activeIdx.get())
@@ -526,13 +682,8 @@ class BiliHighBitrateStreamingTest {
 
                 override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
                     if (pos >= totalSize) return C.RESULT_END_OF_INPUT
-                    if (active == sslNode && pos >= 1_024) {
-                        throw SSLException("UNEXPECTED_EOF")
-                    }
-                    // Simulate clean premature EOF truncation at 3_072 before totalSize
-                    if (active == truncNode && pos >= 3_072) {
-                        return C.RESULT_END_OF_INPUT
-                    }
+                    if (active == sslNode && pos >= 1_024) throw SSLException("UNEXPECTED_EOF")
+                    if (active == truncNode && pos >= 3_072) return C.RESULT_END_OF_INPUT
                     val n = minOf(length, totalSize - pos, 512)
                     System.arraycopy(payload, pos, buffer, offset, n)
                     pos += n

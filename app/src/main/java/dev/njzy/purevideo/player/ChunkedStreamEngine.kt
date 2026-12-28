@@ -4,6 +4,7 @@ import android.util.Log
 import androidx.media3.common.C
 import androidx.media3.datasource.HttpDataSource
 import dev.njzy.purevideo.core.source.bili.extractUrlHost
+import dev.njzy.purevideo.core.source.bili.scoreCdnUrl
 import java.io.EOFException
 import java.io.IOException
 import java.net.*
@@ -11,9 +12,11 @@ import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLHandshakeException
 
-const val DEFAULT_VIDEO_SLOW_FLOOR_BYTES_PER_SEC = 1_200_000L
-const val LOW_BITRATE_VIDEO_SLOW_FLOOR_BYTES_PER_SEC = 450_000L
-const val DEFAULT_AUDIO_SLOW_FLOOR_BYTES_PER_SEC = 96_000L
+const val DEFAULT_VIDEO_SLOW_FLOOR_BYTES_PER_SEC = 700_000L
+const val LOW_BITRATE_VIDEO_SLOW_FLOOR_BYTES_PER_SEC = 300_000L
+const val DEFAULT_AUDIO_SLOW_FLOOR_BYTES_PER_SEC = 64_000L
+const val LIVE_OFFICIAL_NODE_MIN_SPEED_BYTES_PER_SEC = 400_000L
+const val SLOW_SWITCH_MIN_INTERVAL_MS = 15_000L
 private const val LOW_BITRATE_VIDEO_THRESHOLD_BPS = 8_000_000L
 
 enum class ChunkTrackKind { VIDEO, AUDIO }
@@ -24,9 +27,10 @@ data class ChunkStreamTrackPolicy(
     val chunkSizeBytes: Long = C.LENGTH_UNSET.toLong(),
     val slowNodeThresholdBytesPerSec: Long,
     val slowNodeMinBytesSampled: Long,
-    val slowNodeMinElapsedMs: Long = 2_500L,
+    val slowNodeMinElapsedMs: Long = 6_000L,
     val slowNodeHighTtfbMs: Long = 2_000L,
     val slowNodeCooldownMs: Long = 50_000L,
+    val slowSwitchMinIntervalMs: Long = SLOW_SWITCH_MIN_INTERVAL_MS,
 )
 
 /** Production streams default to unbounded continuous Range requests (`LENGTH_UNSET`). */
@@ -34,16 +38,16 @@ fun resolveChunkStreamTrackPolicy(isAudioTrack: Boolean, targetBitrateBps: Long 
     val bitrate = targetBitrateBps.coerceAtLeast(0L)
     val bytesPerSec = bitrate / 8L
     val threshold = when {
-        isAudioTrack -> maxOf(DEFAULT_AUDIO_SLOW_FLOOR_BYTES_PER_SEC, (bytesPerSec * 1.15).toLong())
+        isAudioTrack -> maxOf(DEFAULT_AUDIO_SLOW_FLOOR_BYTES_PER_SEC, (bytesPerSec * 0.75).toLong())
         bitrate in 1L until LOW_BITRATE_VIDEO_THRESHOLD_BPS ->
-            maxOf(LOW_BITRATE_VIDEO_SLOW_FLOOR_BYTES_PER_SEC, (bytesPerSec * 1.35).toLong())
-        else -> maxOf(DEFAULT_VIDEO_SLOW_FLOOR_BYTES_PER_SEC, (bytesPerSec * 1.15).toLong())
+            maxOf(LOW_BITRATE_VIDEO_SLOW_FLOOR_BYTES_PER_SEC, (bytesPerSec * 0.80).toLong())
+        else -> maxOf(DEFAULT_VIDEO_SLOW_FLOOR_BYTES_PER_SEC, (bytesPerSec * 0.75).toLong())
     }
     return ChunkStreamTrackPolicy(
         trackKind = if (isAudioTrack) ChunkTrackKind.AUDIO else ChunkTrackKind.VIDEO,
         targetBitrateBps = bitrate,
         slowNodeThresholdBytesPerSec = threshold,
-        slowNodeMinBytesSampled = if (isAudioTrack) 128L * 1024L else 512L * 1024L,
+        slowNodeMinBytesSampled = if (isAudioTrack) 128L * 1024L else 1024L * 1024L,
     )
 }
 
@@ -92,7 +96,19 @@ class ChunkNodeHealthTracker(candidateCount: Int) {
     )
 
     private val nodes = Array(candidateCount.coerceAtLeast(1)) { NodeState() }
+    private var lastSlowSwitchAtMs: Long = Long.MIN_VALUE
+    private var lastSlowSwitchedFromIdx: Int = -1
     val size: Int get() = nodes.size
+
+    @Synchronized
+    fun isSlowSwitchThrottled(nowMs: Long, minIntervalMs: Long = SLOW_SWITCH_MIN_INTERVAL_MS): Boolean =
+        minIntervalMs > 0L && lastSlowSwitchAtMs != Long.MIN_VALUE && (nowMs - lastSlowSwitchAtMs) < minIntervalMs
+
+    @Synchronized
+    fun recordSlowSwitch(fromIdx: Int, nowMs: Long) {
+        lastSlowSwitchAtMs = nowMs
+        lastSlowSwitchedFromIdx = fromIdx
+    }
 
     @Synchronized
     fun recordSample(idx: Int, bytes: Long, activeIoMs: Long, ttfbMs: Long, highTtfbMs: Long): Int {
@@ -123,15 +139,37 @@ class ChunkNodeHealthTracker(candidateCount: Int) {
     fun isInCooldown(idx: Int, nowMs: Long): Boolean = idx in nodes.indices && nowMs < nodes[idx].cooldownUntilMs
 
     @Synchronized
-    fun selectBestSlowSwitchTarget(currentIdx: Int, nowMs: Long): Int? {
+    fun selectBestSlowSwitchTarget(
+        currentIdx: Int,
+        nowMs: Long,
+        measuredCurrentBps: Long = 0L,
+        minIntervalMs: Long = SLOW_SWITCH_MIN_INTERVAL_MS,
+        isCandidateAllowed: (Int) -> Boolean = { true },
+    ): Int? {
         if (nodes.size <= 1) return null
+        if (isSlowSwitchThrottled(nowMs, minIntervalMs)) return null
         val cur = Math.floorMod(currentIdx, nodes.size)
         for (step in 1 until nodes.size) {
             val cand = (cur + step) % nodes.size
-            if (nodes[cand].hardFailures == 0 && nowMs >= nodes[cand].cooldownUntilMs) return cand
+            if (nodes[cand].hardFailures == 0 && nowMs >= nodes[cand].cooldownUntilMs && isCandidateAllowed(cand)) {
+                return cand
+            }
         }
-        val best = nodes.indices.minWith(compareBy<Int> { nodes[it].hardFailures > 0 }.thenByDescending { rankBps(it) }.thenBy { it })
-        return if (best == cur) null else best
+        // All eligible working nodes are in cooldown: only switch if target is >= 1.25x faster
+        // than current measured speed and was not just exited on the immediately preceding switch.
+        val baselineBps = measuredCurrentBps.takeIf { it > 0L } ?: rankBps(cur).coerceAtLeast(1L)
+        val best =
+            nodes.indices
+                .filter { cand ->
+                    cand != cur &&
+                        cand != lastSlowSwitchedFromIdx &&
+                        nodes[cand].hardFailures == 0 &&
+                        isCandidateAllowed(cand) &&
+                        rankBps(cand) > 0L &&
+                        rankBps(cand) * 4L >= baselineBps * 5L
+                }
+                .maxWithOrNull(compareBy<Int> { rankBps(it) }.thenByDescending { -it })
+        return best
     }
 
     @Synchronized
@@ -340,7 +378,8 @@ class ResilientChunkedStreamEngine(
                 val expected = if (res.bytesReturned != C.LENGTH_UNSET.toLong()) res.bytesReturned else minUnset(reqLen, avail)
                 streamBytesRemaining = expected
                 streamExpectedBytes = expected
-                resetWindow(openNs, openNs / 1_000_000L)
+                // Exclude open() TTFB from active read I/O window so cold-TLS latency never causes false low speed.
+                resetWindow(0L, openNs / 1_000_000L)
                 return expected
             } catch (e: IOException) {
                 closeUpstream()
@@ -400,8 +439,22 @@ class ResilientChunkedStreamEngine(
 
     private fun trySlowSwitch(fromIdx: Int, measuredBps: Long, ttfbMs: Long, reason: String): Boolean {
         val now = nowMs()
+        if (health.isSlowSwitchThrottled(now, policy.slowSwitchMinIntervalMs)) {
+            health.recordSample(fromIdx, measuredBps, 1_000L, ttfbMs, policy.slowNodeHighTtfbMs)
+            return false
+        }
         health.markSlowCooldown(fromIdx, now, policy.slowNodeCooldownMs, measuredBps)
-        val nextIdx = health.selectBestSlowSwitchTarget(fromIdx, now) ?: return false
+        val protectOfficialTier =
+            scoreCdnUrl(urls[fromIdx]) > 0 && measuredBps >= LIVE_OFFICIAL_NODE_MIN_SPEED_BYTES_PER_SEC
+        val nextIdx =
+            health.selectBestSlowSwitchTarget(
+                currentIdx = fromIdx,
+                nowMs = now,
+                measuredCurrentBps = measuredBps,
+                minIntervalMs = policy.slowSwitchMinIntervalMs,
+                isCandidateAllowed = { cand -> !protectOfficialTier || scoreCdnUrl(urls[cand]) >= 0 },
+            ) ?: return false
+        health.recordSlowSwitch(fromIdx, now)
         activeIndexHolder.set(nextIdx)
         runCatching {
             Log.w("PureVideoChunk", "slow failover reason=$reason from=${extractUrlHost(urls[fromIdx])}(#$fromIdx) to=${extractUrlHost(urls[nextIdx])}(#$nextIdx) pos=$currentPos speed=${measuredBps / 1024}KB/s<${policy.slowNodeThresholdBytesPerSec / 1024}KB/s ttfb=${ttfbMs}ms")
