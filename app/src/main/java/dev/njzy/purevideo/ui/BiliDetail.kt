@@ -47,6 +47,150 @@ private fun formatDetailPubdate(sec: Long): String {
 }
 
 /**
+ * Normalizes a video/media description string for detail views:
+ * - Normalizes CRLF/CR line breaks and trims leading/trailing whitespace.
+ * - Treats blank text or Bilibili's common empty-description placeholder `"-"` as empty (`""`)
+ *   so empty descriptions never reserve awkward space or displace adjacent metadata.
+ */
+fun normalizeVideoDescription(raw: String?): String {
+    val trimmed = raw?.replace("\r\n", "\n")?.replace('\r', '\n')?.trim().orEmpty()
+    if (trimmed.isEmpty() || trimmed == "-") return ""
+    return trimmed
+}
+
+/**
+ * Truncated detail description block that automatically detects visual overflow (`maxLines` wrap
+ * or explicit multi-line clipping) and becomes a clean B3110-compliant spatial gaze-clickable
+ * area with zero extra button/label clutter (the `…` ellipsis itself signals truncation).
+ */
+@Composable
+internal fun ExpandableDetailDescription(
+    text: String,
+    maxLines: Int,
+    style: androidx.compose.ui.text.TextStyle,
+    color: Color = Color.White.copy(alpha = 0.78f),
+    expandAccessibilityLabel: String = "查看完整简介",
+    modifier: Modifier = Modifier,
+    onExpand: () -> Unit,
+) {
+    if (text.isBlank()) return
+    var hasOverflow by remember(text, maxLines) { mutableStateOf(false) }
+    val group = remember { SpatialHoverEffectGroup.obtain() }
+    val shape = RoundedCornerShape(10.dp)
+
+    if (hasOverflow) {
+        Box(
+            modifier
+                .fillMaxWidth()
+                .offset(x = (-8).dp)
+                .spatialHoverEffectGroup(group)
+                .silentClick(expandAccessibilityLabel, onExpand)
+        ) {
+            Box(
+                Modifier.matchParentSize()
+                    .spatialHoverEffect {
+                        animation(tween(durationMillis = 140, easing = FastOutSlowInEasing)) {
+                            alpha(if (it.isActive) 1f else 0f)
+                        }
+                    }
+                    .clip(shape)
+                    .background(Color.White.copy(alpha = 0.085f))
+                    .border(0.65.dp, Color.White.copy(alpha = 0.18f), shape)
+            )
+            Text(
+                text = text,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+                color = color,
+                style = style,
+                maxLines = maxLines,
+                overflow = TextOverflow.Ellipsis,
+                onTextLayout = { layout ->
+                    val overflow = layout.hasVisualOverflow
+                    if (overflow != hasOverflow) hasOverflow = overflow
+                },
+            )
+        }
+    } else {
+        Text(
+            text = text,
+            modifier = modifier.fillMaxWidth(),
+            color = color,
+            style = style,
+            maxLines = maxLines,
+            overflow = TextOverflow.Ellipsis,
+            onTextLayout = { layout ->
+                if (layout.hasVisualOverflow) hasOverflow = true
+            },
+        )
+    }
+}
+
+/** Spatial full-description reader sheet built on `ObsidianSheet` with smooth vertical scroll. */
+@Composable
+internal fun DetailDescriptionSheet(
+    sheetTitle: String,
+    itemTitle: String,
+    subtitle: String = "",
+    description: String,
+    onDismiss: () -> Unit,
+) {
+    ObsidianSheet(
+        title = sheetTitle,
+        onDismissRequest = onDismiss,
+        width = 560.dp,
+    ) {
+        if (itemTitle.isNotBlank() || subtitle.isNotBlank()) {
+            Column(
+                Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (itemTitle.isNotBlank()) {
+                    Text(
+                        text = itemTitle,
+                        color = PVColors.textPrimary,
+                        style =
+                            PicoTheme.typography.titleMedium.copy(
+                                fontSize = 15.5.sp,
+                                lineHeight = 22.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (subtitle.isNotBlank()) {
+                    PVText(
+                        subtitle,
+                        style =
+                            PicoTheme.typography.labelMedium.copy(
+                                fontSize = 12.sp,
+                                fontFeatureSettings = "tnum",
+                            ),
+                        color = PVColors.textTertiary,
+                    )
+                }
+            }
+            HairlineHorizontalDivider()
+        }
+        Column(
+            Modifier.fillMaxWidth()
+                .heightIn(max = 420.dp)
+                .verticalScroll(rememberScrollState()),
+        ) {
+            Text(
+                text = description,
+                color = Color.White.copy(alpha = 0.88f),
+                style =
+                    PicoTheme.typography.bodyLargeMultiline.copy(
+                        fontSize = 14.5.sp,
+                        lineHeight = 23.sp,
+                    ),
+            )
+        }
+    }
+}
+
+/**
  * Spatial Apple TV / visionOS-inspired UGC Video Detail View for Bilibili:
  * - Atmospheric soft-blurred cover background tinted with [rememberHeroAtmosphereColor]
  * - Upper half left-right layout:
@@ -99,6 +243,7 @@ fun BiliUgcDetailView(
     var interactionBusy by remember(hero.id) { mutableStateOf(false) }
     var coinPickerOpen by remember(hero.id) { mutableStateOf(false) }
     var favSheetOpen by remember(hero.id) { mutableStateOf(false) }
+    var descSheetOpen by remember(hero.id) { mutableStateOf(false) }
     var inToView by remember(hero.id) { mutableStateOf(meta.inToView) }
     var feedbackToast by remember(hero.id) { mutableStateOf("") }
     var commentsOverlayOpen by remember(hero.id) { mutableStateOf(false) }
@@ -338,13 +483,22 @@ fun BiliUgcDetailView(
                         overflow = TextOverflow.Ellipsis,
                     )
 
+                    val normalizedDesc = remember(hero.note) { normalizeVideoDescription(hero.note) }
+                    val metaItems =
+                        listOfNotNull(
+                            formatDetailPubdate(meta.pubdateSec).takeIf { it.isNotBlank() },
+                            if (meta.viewCount > 0L) "${formatBiliCompactCount(meta.viewCount)}播放" else null,
+                            if (meta.danmakuCount > 0L) "${formatBiliCompactCount(meta.danmakuCount)}弹幕" else null,
+                            if (meta.coinCount > 0L) "${formatBiliCompactCount(meta.coinCount)}投币" else null,
+                        )
+
                     Row(
                         Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(28.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalAlignment = Alignment.Top,
                     ) {
                         Column(
-                            Modifier.weight(1f),
+                            Modifier.weight(1f).padding(top = 2.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             if (meta.upName.isNotBlank()) {
@@ -374,13 +528,6 @@ fun BiliUgcDetailView(
                                 }
                             }
 
-                            val metaItems =
-                                listOfNotNull(
-                                    formatDetailPubdate(meta.pubdateSec).takeIf { it.isNotBlank() },
-                                    if (meta.viewCount > 0L) "${formatBiliCompactCount(meta.viewCount)}播放" else null,
-                                    if (meta.danmakuCount > 0L) "${formatBiliCompactCount(meta.danmakuCount)}弹幕" else null,
-                                    if (meta.coinCount > 0L) "${formatBiliCompactCount(meta.coinCount)}投币" else null,
-                                )
                             if (metaItems.isNotEmpty()) {
                                 PVText(
                                     metaItems.joinToString("  ·  "),
@@ -394,18 +541,20 @@ fun BiliUgcDetailView(
                                 )
                             }
 
-                            if (hero.note.isNotBlank()) {
-                                Text(
-                                    text = hero.note,
-                                    color = Color.White.copy(alpha = 0.78f),
+                            if (normalizedDesc.isNotEmpty()) {
+                                ExpandableDetailDescription(
+                                    text = normalizedDesc,
+                                    maxLines = 3,
                                     style =
                                         PicoTheme.typography.bodyMedium.copy(
                                             fontSize = 13.5.sp,
                                             lineHeight = 20.5.sp,
                                         ),
-                                    maxLines = 3,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                    color = Color.White.copy(alpha = 0.78f),
+                                    expandAccessibilityLabel = "查看完整视频简介",
+                                ) {
+                                    descSheetOpen = true
+                                }
                             }
                         }
 
@@ -824,6 +973,22 @@ fun BiliUgcDetailView(
                 loadFolders = { l.shelf.bili.fetchFavoriteFolders(meta.aid.ifBlank { hero.aid }) },
                 onDismiss = { favSheetOpen = false },
                 onConfirm = { addIds, delIds, nowFav -> triggerFavoriteDeal(addIds, delIds, nowFav) },
+            )
+        }
+
+        val fullDescText = remember(hero.note) { normalizeVideoDescription(hero.note) }
+        if (descSheetOpen && fullDescText.isNotEmpty()) {
+            val descMetaSubtitle =
+                listOfNotNull(
+                    meta.upName.takeIf { it.isNotBlank() },
+                    formatDetailPubdate(meta.pubdateSec).takeIf { it.isNotBlank() },
+                ).joinToString("  ·  ")
+            DetailDescriptionSheet(
+                sheetTitle = "视频简介",
+                itemTitle = hero.name,
+                subtitle = descMetaSubtitle,
+                description = fullDescText,
+                onDismiss = { descSheetOpen = false },
             )
         }
     }

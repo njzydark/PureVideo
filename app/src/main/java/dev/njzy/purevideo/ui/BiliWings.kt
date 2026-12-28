@@ -25,6 +25,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.buildAnnotatedString
@@ -46,8 +47,11 @@ import com.pico.spatial.ui.foundation.hover.spatialHoverEffectGroup
 import com.pico.spatial.ui.foundation.hover.tween
 import com.pico.spatial.ui.foundation.window.Augment
 import com.pico.spatial.ui.foundation.window.AugmentContentAlignment
+import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
 import dev.njzy.purevideo.core.model.*
 import dev.njzy.purevideo.core.source.*
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 private fun formatCompactCount(n: Int): String =
@@ -69,19 +73,25 @@ private fun formatVideoOptionSubtitle(opt: BiliVideoOption): String {
 }
 
 /**
- * Adaptive concave Left Spatial Wing (`+offsets.sideWingYawDegrees`, flattening smoothly on narrow
- * portrait screens and preserving `+16°` on widescreen) for Bilibili playback:
- * - Mirrors the Right Adjust wing (`-offsets.sideWingYawDegrees`) to form a balanced theater wrap.
- * - Tab 1: 弹幕流 (Photon-grade airy smoked glass bubble stream with smart spam folding & DstIn feathering)
- * - Tab 2: 选集 (multi-part episodes, season list & related videos for 1-tap switching)
+ * Adaptive concave Left Spatial Wing (`+offsets.sideWingYawDegrees`, calibrated along natural
+ * viewing-distance geometry from `~12.2°` on narrow portrait to `~25.9°` on default 1600 dp
+ * widescreen, softly capped at `+28°`) for Bilibili playback:
+ * - Hinged along its inner right edge (`pivot = (1, 0.5, 0)`) and mirrors the Right Adjust wing
+ *   (`-offsets.sideWingYawDegrees`, `pivot = (0, 0.5, 0)`) to form a true concave theater wrap.
+ * - VOD Tab 1: 详情 (current cover, UP space entry + follow, like/coin/fav/triple, multi-part/season
+ *   episodes & related videos)
+ * - VOD Tab 2 / Live Tab 1: 弹幕流 / 实时弹幕 (airy smoked glass bubble stream with smart spam folding)
  */
 @Composable
 fun BiliLeftWing(a: Session, offsets: PlayerAugmentOffsets) {
-    LaunchedEffect(a.leftPanel, a.t.item.id) {
-        if (a.leftPanel == "选集") a.ensureBiliMetaLoaded()
+    val isDanmakuTab = a.t.isLive || a.leftPanel == "弹幕流"
+    LaunchedEffect(isDanmakuTab, a.t.item.id) {
+        if (!isDanmakuTab && !a.t.isLive) {
+            a.ensureBiliMetaLoaded()
+            a.ensureBiliInteractionLoaded()
+        }
     }
 
-    val isDanmakuTab = a.leftPanel == "弹幕流"
     val dmMode = DanmakuDisplayMode.fromPref(a.p.dmMode)
     val overlayOn = a.p.dm && dmMode != DanmakuDisplayMode.SIDEBAR
     val wingBrush =
@@ -108,7 +118,6 @@ fun BiliLeftWing(a: Session, offsets: PlayerAugmentOffsets) {
                 .padding(horizontal = 13.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // Ultra-minimal header returning ~88% vertical space to the danmaku bubble stream
             Row(
                 Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -118,26 +127,27 @@ fun BiliLeftWing(a: Session, offsets: PlayerAugmentOffsets) {
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    if (!a.t.isLive) {
+                        ObsidianDrawerTab(
+                            label = "详情",
+                            selected = !isDanmakuTab,
+                            horizontalPad = 8.dp,
+                            fontSizeSp = 13.5f,
+                        ) {
+                            a.leftPanel = "详情"
+                            a.ensureBiliMetaLoaded()
+                            a.ensureBiliInteractionLoaded()
+                            a.touch()
+                        }
+                    }
                     ObsidianDrawerTab(
                         label = if (a.t.isLive) "实时弹幕" else "弹幕流",
-                        selected = isDanmakuTab || a.t.isLive,
+                        selected = isDanmakuTab,
                         horizontalPad = 8.dp,
                         fontSizeSp = 13.5f,
                     ) {
                         a.leftPanel = "弹幕流"
                         a.touch()
-                    }
-                    if (!a.t.isLive) {
-                        ObsidianDrawerTab(
-                            label = "选集",
-                            selected = a.leftPanel == "选集",
-                            horizontalPad = 8.dp,
-                            fontSizeSp = 13.5f,
-                        ) {
-                            a.leftPanel = "选集"
-                            a.ensureBiliMetaLoaded()
-                            a.touch()
-                        }
                     }
                 }
                 Row(
@@ -211,7 +221,7 @@ fun BiliLeftWing(a: Session, offsets: PlayerAugmentOffsets) {
                         iconSize = 16.dp,
                         subtle = true,
                     ) {
-                        a.leftPanel = ""
+                        a.closeLeftWing()
                     }
                 }
             }
@@ -221,7 +231,7 @@ fun BiliLeftWing(a: Session, offsets: PlayerAugmentOffsets) {
             if (isDanmakuTab) {
                 BiliDanmakuStreamTab(a, Modifier.weight(1f))
             } else {
-                BiliPlaylistRelatedTab(a, Modifier.weight(1f))
+                BiliDetailWingTab(a, Modifier.weight(1f))
             }
         }
     }
@@ -521,24 +531,38 @@ internal fun biliPartScrollIndex(displayParts: List<Entry>, currentCid: String):
     return if (partIndex > 0) partIndex + 1 else 0
 }
 
-@Composable
-private fun BiliPlaylistRelatedTab(a: Session, modifier: Modifier = Modifier) {
-    if (a.biliMetaLoading && !a.biliMetaLoaded) {
-        Box(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                CometSpinner(size = 16.dp)
-                PVText(
-                    "正在加载选集与相关推荐…",
-                    style = PicoTheme.typography.bodySmall.copy(fontSize = 13.sp),
-                    color = PVColors.textTertiary,
-                )
-            }
-        }
-        return
+private fun formatWingPubdate(sec: Long): String {
+    if (sec <= 0L) return ""
+    return SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(sec * 1000L))
+}
+
+private fun formatWingCountLong(n: Long): String =
+    when {
+        n >= 100_000_000L -> String.format(Locale.US, "%.1f亿", n / 100_000_000.0)
+        n >= 10_000L -> String.format(Locale.US, "%.1f万", n / 10_000.0)
+        n > 0L -> "$n"
+        else -> ""
     }
+
+@Composable
+private fun BiliDetailWingTab(a: Session, modifier: Modifier = Modifier) {
+    val ctx = LocalContext.current
+    val navigator = LocalSpatialNavigator.current
+    val hero = a.biliDetailHero ?: a.t.item
+    val meta = a.biliDetailMeta
+    val isBiliUgc = a.t.source.kind == Kind.BILI && !a.t.isLive && a.t.item.id.startsWith("BV")
+    val coverUrl =
+        hero.art.ifBlank { hero.banner }.ifBlank { a.t.item.art }.ifBlank { a.t.item.banner }
+    val title = hero.name.ifBlank { a.t.item.name }
+    val durationMs = a.duration.takeIf { it > 0L } ?: hero.duration.takeIf { it > 0L } ?: a.t.item.duration
+    val upMid = meta?.upMid.orEmpty().ifBlank { a.t.item.authorMid }
+    val upName = meta?.upName.orEmpty().ifBlank { hero.authorName }.ifBlank { a.t.item.authorName }
+    val upAvatar = meta?.upAvatar.orEmpty().ifBlank { hero.authorAvatar }.ifBlank { a.t.item.authorAvatar }
+    val upFansCount = meta?.upFansCount ?: 0L
+    val descText = remember(hero.note, a.t.item.note) {
+        normalizeVideoDescription(hero.note.ifBlank { a.t.item.note })
+    }
+    var descExpanded by remember(a.t.item.id) { mutableStateOf(false) }
 
     var episodesReversed by remember(a.t.item.seriesId, a.t.item.id) { mutableStateOf(false) }
     var partsReversed by remember(a.t.item.id) { mutableStateOf(false) }
@@ -548,15 +572,16 @@ private fun BiliPlaylistRelatedTab(a: Session, modifier: Modifier = Modifier) {
     val displaySeasonEps = remember(a.biliSeasonEpisodes, episodesReversed) {
         if (episodesReversed) a.biliSeasonEpisodes.asReversed() else a.biliSeasonEpisodes
     }
+    val listState = rememberLazyListState()
 
-    val currentPartCid = if (displayParts.size > 1) a.t.item.version else ""
-    val scrollIndex = remember(displayParts, currentPartCid) {
-        biliPartScrollIndex(displayParts, currentPartCid)
-    }
-    val listState = rememberLazyListState(initialFirstVisibleItemIndex = scrollIndex)
-    LaunchedEffect(currentPartCid, scrollIndex, episodesReversed, partsReversed) {
-        listState.scrollToItem(scrollIndex)
-    }
+    val metaPieces =
+        remember(meta, a.t.item) {
+            listOfNotNull(
+                formatWingPubdate(meta?.pubdateSec ?: 0L).takeIf { it.isNotBlank() },
+                meta?.viewCount?.takeIf { it > 0L }?.let { "${formatWingCountLong(it)}播放" },
+                meta?.danmakuCount?.takeIf { it > 0L }?.let { "${formatWingCountLong(it)}弹幕" },
+            )
+        }
 
     LazyColumn(
         state = listState,
@@ -564,85 +589,398 @@ private fun BiliPlaylistRelatedTab(a: Session, modifier: Modifier = Modifier) {
         contentPadding = PaddingValues(bottom = 12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        if (displayParts.size > 1) {
-            item(key = "bili_parts_hdr") {
+        // 1. Compact Side-by-Side Hero Header (16:9 cover thumbnail + title/stats) + inline expandable desc
+        item(key = "wing_detail_header") {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(
                     Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    ObsidianSectionHeader("分 P 选集 (${displayParts.size})")
-                    Pill(
-                        name = if (partsReversed) "倒序" else "正序",
-                        icon = icons.SwapVert,
-                        compact = true,
+                    if (coverUrl.isNotBlank()) {
+                        val coverShape = RoundedCornerShape(10.dp)
+                        Box(
+                            Modifier.width(108.dp)
+                                .aspectRatio(16f / 9f)
+                                .clip(coverShape)
+                                .border(0.65.dp, Color.White.copy(alpha = 0.16f), coverShape)
+                        ) {
+                            Art(a.t.source, coverUrl, Modifier.fillMaxSize(), wideCard = true)
+                            Box(
+                                Modifier.fillMaxWidth()
+                                    .height(24.dp)
+                                    .align(Alignment.BottomCenter)
+                                    .background(
+                                        Brush.verticalGradient(
+                                            listOf(Color.Transparent, Color.Black.copy(alpha = 0.68f))
+                                        )
+                                    )
+                            )
+                            if (durationMs > 0L) {
+                                Box(
+                                    Modifier.align(Alignment.BottomEnd)
+                                        .padding(4.dp)
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(Color(0xC208090B))
+                                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                                ) {
+                                    PVText(
+                                        clock(durationMs),
+                                        style =
+                                            PicoTheme.typography.labelSmall.copy(
+                                                fontSize = 9.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                fontFeatureSettings = "tnum",
+                                            ),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Column(
+                        Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        partsReversed = !partsReversed
-                        a.touch()
+                        Text(
+                            text = title,
+                            color = Color.White,
+                            style =
+                                PicoTheme.typography.titleSmall.copy(
+                                    fontSize = 13.sp,
+                                    lineHeight = 17.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (metaPieces.isNotEmpty()) {
+                            PVText(
+                                metaPieces.joinToString(" · "),
+                                style =
+                                    PicoTheme.typography.labelSmall.copy(
+                                        fontSize = 10.5.sp,
+                                        fontFeatureSettings = "tnum",
+                                    ),
+                                color = PVColors.textTertiary,
+                            )
+                        }
+                    }
+                }
+                if (descText.isNotEmpty()) {
+                    var descHasOverflow by remember(descText, descExpanded) { mutableStateOf(false) }
+                    val canToggleDesc = descExpanded || descHasOverflow
+                    val descGroup = remember { SpatialHoverEffectGroup.obtain() }
+                    val descShape = RoundedCornerShape(8.dp)
+                    Box(
+                        Modifier.fillMaxWidth()
+                            .let {
+                                if (canToggleDesc) {
+                                    it.offset(x = (-6).dp)
+                                        .spatialHoverEffectGroup(descGroup)
+                                        .silentClick(if (descExpanded) "收起简介" else "展开完整简介") {
+                                            descExpanded = !descExpanded
+                                            a.touch()
+                                        }
+                                } else it
+                            }
+                    ) {
+                        if (canToggleDesc) {
+                            Box(
+                                Modifier.matchParentSize()
+                                    .spatialHoverEffect {
+                                        animation(tween(durationMillis = 140, easing = FastOutSlowInEasing)) {
+                                            alpha(if (it.isActive) 1f else 0f)
+                                        }
+                                    }
+                                    .clip(descShape)
+                                    .background(Color.White.copy(alpha = 0.08f))
+                            )
+                        }
+                        Text(
+                            text = descText,
+                            modifier =
+                                Modifier.fillMaxWidth()
+                                    .let { if (canToggleDesc) it.padding(horizontal = 6.dp, vertical = 2.dp) else it },
+                            color = PVColors.textSecondary,
+                            style =
+                                PicoTheme.typography.bodySmall.copy(
+                                    fontSize = 11.sp,
+                                    lineHeight = 15.5.sp,
+                                ),
+                            maxLines = if (descExpanded) Int.MAX_VALUE else 2,
+                            overflow = TextOverflow.Ellipsis,
+                            onTextLayout = { layout ->
+                                if (!descExpanded && layout.hasVisualOverflow != descHasOverflow) {
+                                    descHasOverflow = layout.hasVisualOverflow
+                                }
+                            },
+                        )
                     }
                 }
             }
-            items(displayParts, key = { "part_${it.version}_${it.name}" }) { part ->
-                val isCurrent = part.version == a.t.item.version
-                ObsidianOptionRow(
-                    title = part.name,
-                    leading = if (part.duration > 0L) clock(part.duration) else null,
-                    selected = isCurrent,
-                ) {
-                    if (!isCurrent) a.switchToBiliEntry(part)
-                }
-            }
-            item { HairlineHorizontalDivider(Modifier.padding(vertical = 4.dp)) }
         }
 
-        if (displaySeasonEps.isNotEmpty()) {
-            item(key = "bili_season_hdr") {
+        // 2. Slim UP主 Space Entry + Follow Pill
+        if (upName.isNotBlank()) {
+            item(key = "wing_detail_up") {
                 Row(
                     Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
-                    ObsidianSectionHeader(
-                        a.biliSeasonTitle.ifBlank { "选集" } + " (${displaySeasonEps.size})"
-                    )
-                    if (displaySeasonEps.size > 1) {
-                        Pill(
-                            name = if (episodesReversed) "倒序" else "正序",
-                            icon = icons.SwapVert,
-                            compact = true,
+                    val upGroup = remember { SpatialHoverEffectGroup.obtain() }
+                    val upShape = RoundedCornerShape(11.dp)
+                    Box(
+                        Modifier.weight(1f)
+                            .spatialHoverEffectGroup(upGroup)
+                            .silentClick("进入 UP 主 $upName 空间") {
+                                if (upMid.isNotBlank()) {
+                                    a.l.visit(NavigationNode("up:$upMid", upName, "bili_up"))
+                                    if (a.l.activePlaybackUsesSeparateWindow) {
+                                        val clearance =
+                                            resolveBrowseSummonWingClearance(
+                                                CinemaWindowHub.browsePlacement
+                                            )
+                                        if (clearance.clearRightWing) a.panel = ""
+                                        if (clearance.clearLeftWing) a.leftPanel = ""
+                                        CinemaWindowHub.showBrowseWindow(
+                                            ctx,
+                                            navigator,
+                                            reason = "cinema-up-space",
+                                        )
+                                    } else {
+                                        a.exitCinema()
+                                    }
+                                }
+                            }
+                    ) {
+                        Box(
+                            Modifier.matchParentSize()
+                                .clip(upShape)
+                                .background(Color.White.copy(alpha = 0.06f))
+                                .border(0.6.dp, Color.White.copy(alpha = 0.13f), upShape)
+                        )
+                        Box(
+                            Modifier.matchParentSize()
+                                .spatialHoverEffect {
+                                    animation(tween(durationMillis = 140, easing = FastOutSlowInEasing)) {
+                                        alpha(if (it.isActive) 1f else 0f)
+                                    }
+                                }
+                                .clip(upShape)
+                                .background(Color.White.copy(alpha = 0.12f))
+                                .border(0.8.dp, Color.White.copy(alpha = 0.28f), upShape)
+                        )
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 7.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
                         ) {
-                            episodesReversed = !episodesReversed
-                            a.touch()
+                            Box(
+                                Modifier.size(26.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.White.copy(alpha = 0.08f))
+                                    .border(0.6.dp, Color.White.copy(alpha = 0.20f), CircleShape)
+                            ) {
+                                Art(a.t.source, upAvatar, Modifier.fillMaxSize())
+                            }
+                            Column(
+                                Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(0.5.dp),
+                            ) {
+                                PVText(
+                                    upName,
+                                    style =
+                                        PicoTheme.typography.labelMedium.copy(
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        ),
+                                    color = Color.White,
+                                )
+                                val subText =
+                                    if (upFansCount > 0L) "${formatWingCountLong(upFansCount)}粉丝 · 空间"
+                                    else "UP 主空间"
+                                PVText(
+                                    subText,
+                                    style =
+                                        PicoTheme.typography.labelSmall.copy(
+                                            fontSize = 10.sp,
+                                            fontFeatureSettings = "tnum",
+                                        ),
+                                    color = PVColors.textTertiary,
+                                )
+                            }
+                            Glyph(
+                                icons.KeyboardArrowRight,
+                                color = PVColors.textSecondary,
+                                size = 15.dp,
+                            )
+                        }
+                    }
+
+                    if (upMid.isNotBlank() && upMid != a.t.source.accountScope) {
+                        val following = a.biliInteraction.following
+                        val followGroup = remember { SpatialHoverEffectGroup.obtain() }
+                        Box(
+                            Modifier.height(30.dp)
+                                .spatialHoverEffectGroup(followGroup)
+                                .silentClick(if (following) "取消关注 $upName" else "关注 $upName") {
+                                    a.performBiliFollowCreator(upMid)
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(
+                                Modifier.matchParentSize()
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (following) Color.White.copy(alpha = 0.08f)
+                                        else Color.White.copy(alpha = 0.92f)
+                                    )
+                                    .border(
+                                        0.65.dp,
+                                        if (following) Color.White.copy(alpha = 0.22f)
+                                        else Color.White.copy(alpha = 0.95f),
+                                        CircleShape,
+                                    )
+                            )
+                            Box(
+                                Modifier.matchParentSize()
+                                    .spatialHoverEffect {
+                                        animation(tween(durationMillis = 140, easing = FastOutSlowInEasing)) {
+                                            alpha(if (it.isActive) 1f else 0f)
+                                        }
+                                    }
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (following) Color.White.copy(alpha = 0.14f)
+                                        else Color.Black.copy(alpha = 0.08f)
+                                    )
+                            )
+                            PVText(
+                                if (following) "已关注" else "+ 关注",
+                                modifier = Modifier.padding(horizontal = 9.dp),
+                                style =
+                                    PicoTheme.typography.labelSmall.copy(
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                color = if (following) PVColors.textSecondary else Color(0xFF0A0B0E),
+                            )
                         }
                     }
                 }
             }
-            items(displaySeasonEps, key = { "sep_${it.id}_${it.version}" }) { ep ->
-                val isCurrent = ep.id == a.t.item.id
-                BiliEpisodeCompactRow(
-                    a = a,
-                    ep = ep,
-                    isCurrent = isCurrent,
-                ) {
-                    if (!isCurrent) a.switchToBiliEntry(ep) else a.touch()
-                }
-            }
-            item { HairlineHorizontalDivider(Modifier.padding(vertical = 4.dp)) }
         }
 
-        if (a.biliRelated.isNotEmpty()) {
-            item { ObsidianSectionHeader("相关推荐") }
-            items(a.biliRelated.take(18)) { rel ->
-                RelatedVideoCompactRow(a, rel)
+        // 3. Pure-Icon Like / Coin / Favorite / Triple Action Bar (UGC)
+        if (isBiliUgc) {
+            item(key = "wing_detail_actions") {
+                BiliWingInteractionBar(a = a)
             }
-        } else if (a.biliParts.size <= 1 && a.biliSeasonEpisodes.isEmpty()) {
-            item {
-                PVText(
-                    "暂无更多选集或相关推荐",
-                    style = PicoTheme.typography.bodySmall.copy(fontSize = 13.sp),
-                    color = PVColors.textTertiary,
-                    modifier = Modifier.padding(vertical = 24.dp),
-                )
+        }
+
+        item(key = "wing_detail_sep") {
+            HairlineHorizontalDivider()
+        }
+
+        // 5. Multi-part / Season Episodes & Related Recommendations
+        if (a.biliMetaLoading && !a.biliMetaLoaded && displayParts.isEmpty() && displaySeasonEps.isEmpty() && a.biliRelated.isEmpty()) {
+            item(key = "wing_detail_loading") {
+                Box(Modifier.fillMaxWidth().padding(vertical = 18.dp), contentAlignment = Alignment.Center) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        CometSpinner(size = 15.dp)
+                        PVText(
+                            "正在加载选集与相关推荐…",
+                            style = PicoTheme.typography.bodySmall.copy(fontSize = 12.5.sp),
+                            color = PVColors.textTertiary,
+                        )
+                    }
+                }
+            }
+        } else {
+            if (displayParts.size > 1) {
+                item(key = "bili_parts_hdr") {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        ObsidianSectionHeader("分 P 选集 (${displayParts.size})")
+                        Pill(
+                            name = if (partsReversed) "倒序" else "正序",
+                            icon = icons.SwapVert,
+                            compact = true,
+                        ) {
+                            partsReversed = !partsReversed
+                            a.touch()
+                        }
+                    }
+                }
+                items(displayParts, key = { "part_${it.version}_${it.name}" }) { part ->
+                    val isCurrent = part.version == a.t.item.version
+                    ObsidianOptionRow(
+                        title = part.name,
+                        leading = if (part.duration > 0L) clock(part.duration) else null,
+                        selected = isCurrent,
+                    ) {
+                        if (!isCurrent) a.switchToBiliEntry(part)
+                    }
+                }
+                item { HairlineHorizontalDivider(Modifier.padding(vertical = 4.dp)) }
+            }
+
+            if (displaySeasonEps.isNotEmpty()) {
+                item(key = "bili_season_hdr") {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        ObsidianSectionHeader(
+                            a.biliSeasonTitle.ifBlank { "选集" } + " (${displaySeasonEps.size})"
+                        )
+                        if (displaySeasonEps.size > 1) {
+                            Pill(
+                                name = if (episodesReversed) "倒序" else "正序",
+                                icon = icons.SwapVert,
+                                compact = true,
+                            ) {
+                                episodesReversed = !episodesReversed
+                                a.touch()
+                            }
+                        }
+                    }
+                }
+                items(displaySeasonEps, key = { "sep_${it.id}_${it.version}" }) { ep ->
+                    val isCurrent = ep.id == a.t.item.id
+                    BiliEpisodeCompactRow(
+                        a = a,
+                        ep = ep,
+                        isCurrent = isCurrent,
+                    ) {
+                        if (!isCurrent) a.switchToBiliEntry(ep) else a.touch()
+                    }
+                }
+                item { HairlineHorizontalDivider(Modifier.padding(vertical = 4.dp)) }
+            }
+
+            if (a.biliRelated.isNotEmpty()) {
+                item(key = "bili_related_hdr") { ObsidianSectionHeader("相关推荐") }
+                items(a.biliRelated.take(18)) { rel ->
+                    RelatedVideoCompactRow(a, rel)
+                }
+            } else if (displayParts.size <= 1 && displaySeasonEps.isEmpty()) {
+                item(key = "bili_empty_playlist") {
+                    PVText(
+                        "暂无更多选集或相关推荐",
+                        style = PicoTheme.typography.bodySmall.copy(fontSize = 12.5.sp),
+                        color = PVColors.textTertiary,
+                        modifier = Modifier.padding(vertical = 12.dp),
+                    )
+                }
             }
         }
     }
@@ -948,12 +1286,8 @@ fun BiliQualityContent(a: Session) {
  */
 @Composable
 fun BiliCommentsContent(a: Session, modifier: Modifier = Modifier) {
-    val isBiliUgc = a.t.source.kind == Kind.BILI && !a.t.isLive && a.t.item.id.startsWith("BV")
     LaunchedEffect(a.t.item.aid) {
         a.ensureRepliesLoaded()
-    }
-    LaunchedEffect(a.t.item.id, isBiliUgc) {
-        if (isBiliUgc) a.ensureBiliInteractionLoaded()
     }
     val listState = rememberLazyListState()
 
@@ -973,10 +1307,6 @@ fun BiliCommentsContent(a: Session, modifier: Modifier = Modifier) {
 
     ReplyLikeBurstHostBox(modifier.fillMaxWidth()) {
         Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        if (isBiliUgc) {
-            BiliWingInteractionBar(a = a)
-            HairlineHorizontalDivider()
-        }
         // Header row: Comments count + compact 最热 / 最新 toggle
         Row(
             Modifier.fillMaxWidth(),

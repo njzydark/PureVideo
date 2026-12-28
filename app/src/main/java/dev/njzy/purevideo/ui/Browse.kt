@@ -37,6 +37,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
@@ -94,6 +95,7 @@ import dev.njzy.purevideo.core.model.*
 import dev.njzy.purevideo.core.offline.OfflineDownloadManager
 import dev.njzy.purevideo.core.offline.OfflineStatus
 import dev.njzy.purevideo.core.source.*
+import dev.njzy.purevideo.core.source.bili.*
 import dev.njzy.purevideo.core.update.AppUpdateState
 import dev.njzy.purevideo.core.update.shouldPlayUpdateDiscoveryChime
 import dev.njzy.purevideo.core.update.shouldScheduleSilentUpdateCheck
@@ -1763,22 +1765,41 @@ fun Hero(
                         }
                     }
 
-                    if ((detail || usePortraitCard) && cur.note.isNotBlank()) {
-                        PVText(
-                            cur.note,
-                            style =
-                                PicoTheme.typography.bodyLargeMultiline.copy(
-                                    fontSize = 14.5.sp,
-                                    lineHeight = 22.5.sp,
-                                ),
-                            color = Color.White.copy(alpha = 0.78f),
-                            maxLines =
-                                when {
-                                    !detail -> 2
-                                    fillWindow -> 4
-                                    else -> 3
-                                },
-                        )
+                    val normalizedNote = remember(cur.note) { normalizeVideoDescription(cur.note) }
+                    if ((detail || usePortraitCard) && normalizedNote.isNotEmpty()) {
+                        val noteStyle =
+                            PicoTheme.typography.bodyLargeMultiline.copy(
+                                fontSize = 14.5.sp,
+                                lineHeight = 22.5.sp,
+                            )
+                        if (detail) {
+                            var synopsisSheetOpen by remember(cur.id) { mutableStateOf(false) }
+                            ExpandableDetailDescription(
+                                text = normalizedNote,
+                                maxLines = if (fillWindow) 4 else 3,
+                                style = noteStyle,
+                                color = Color.White.copy(alpha = 0.78f),
+                                expandAccessibilityLabel = "查看完整剧情简介",
+                            ) {
+                                synopsisSheetOpen = true
+                            }
+                            if (synopsisSheetOpen) {
+                                DetailDescriptionSheet(
+                                    sheetTitle = "剧情简介",
+                                    itemTitle = cur.name,
+                                    subtitle = metaLine,
+                                    description = normalizedNote,
+                                    onDismiss = { synopsisSheetOpen = false },
+                                )
+                            }
+                        } else {
+                            PVText(
+                                normalizedNote,
+                                style = noteStyle,
+                                color = Color.White.copy(alpha = 0.78f),
+                                maxLines = 2,
+                            )
+                        }
                     }
 
                     Spacer(Modifier.height(2.dp))
@@ -2948,6 +2969,34 @@ fun Browse(l: Library) {
     val detail = f.detail != null
     val files = l.s.caps.files
     val isBiliFeed = l.s.kind == Kind.BILI && !detail && p.hero == null
+    val isBiliPgcIndex = isBiliFeed && f.node.id.startsWith("pgc_index:")
+    val pgcIndexSeasonType =
+        if (isBiliPgcIndex) f.node.id.removePrefix("pgc_index:").toIntOrNull() ?: 1 else 0
+    val pgcCondition = if (isBiliPgcIndex) p.pgcIndexCondition else null
+    val pgcSelection =
+        remember(isBiliPgcIndex, f.filterId, pgcIndexSeasonType, pgcCondition) {
+            if (isBiliPgcIndex) {
+                decodePgcIndexFilterId(
+                    filterId = f.filterId,
+                    seasonType = pgcIndexSeasonType,
+                    condition = pgcCondition,
+                )
+            } else {
+                BiliPgcIndexSelection()
+            }
+        }
+    val pgcActiveFilterCount =
+        remember(isBiliPgcIndex, pgcSelection, pgcIndexSeasonType, pgcCondition) {
+            if (isBiliPgcIndex) {
+                countActivePgcIndexFilters(
+                    selection = pgcSelection,
+                    seasonType = pgcIndexSeasonType,
+                    condition = pgcCondition,
+                )
+            } else 0
+        }
+    var pgcFilterExpanded by remember(f) { mutableStateOf(true) }
+    var pgcMoreFiltersExpanded by remember(f) { mutableStateOf(false) }
     val isEmbyCategory = l.s.isMediaServer && p.hero == null && !detail
     val showUtilityHeader =
         p.hero == null &&
@@ -3041,7 +3090,11 @@ fun Browse(l: Library) {
 
         val offlineTasks by l.offline.tasks.collectAsState()
         var detailEpisodesReversed by remember(p.hero?.id, p.selectedSeasonId) { mutableStateOf(false) }
-        val isEmptyLoading = l.busy && p.hero == null && p.sections.all { it.entries.isEmpty() }
+        val isEmptyLoading =
+            l.busy &&
+                p.hero == null &&
+                p.pgcIndexCondition == null &&
+                p.sections.all { it.entries.isEmpty() }
         if (isEmptyLoading) {
             BrowseSkeletonContent(l = l, winW = winW, winH = winH)
             return@BoxWithConstraints
@@ -3359,6 +3412,29 @@ fun Browse(l: Library) {
                                     modifier = Modifier.width(236.dp),
                                 )
                             }
+                            if (isBiliPgcIndex && pgcCondition != null) {
+                                if (pgcActiveFilterCount > 0) {
+                                    BiliPgcIndexHeaderPill(
+                                        label = "重置",
+                                        highlighted = false,
+                                        onClick = {
+                                            pgcMoreFiltersExpanded = false
+                                            l.selectFilter("")
+                                        },
+                                    )
+                                }
+                                BiliPgcIndexHeaderPill(
+                                    label =
+                                        if (pgcActiveFilterCount > 0) "筛选 · $pgcActiveFilterCount"
+                                        else "筛选",
+                                    leadingIcon = PVIcons.Sliders,
+                                    trailingIcon =
+                                        if (pgcFilterExpanded) PVIcons.ChevronUp
+                                        else PVIcons.ChevronDown,
+                                    highlighted = pgcActiveFilterCount > 0,
+                                    onClick = { pgcFilterExpanded = !pgcFilterExpanded },
+                                )
+                            }
                         }
                         GlassIconButton(
                             icon = icons.Refresh,
@@ -3369,6 +3445,57 @@ fun Browse(l: Library) {
                         ) {
                             l.refresh()
                         }
+                    }
+                }
+            }
+
+            if (isBiliPgcIndex && pgcCondition != null && pgcFilterExpanded) {
+                item(key = "bili_pgc_index_filter_panel") {
+                    BiliPgcIndexFilterPanel(
+                        condition = pgcCondition,
+                        selection = pgcSelection,
+                        moreExpanded = pgcMoreFiltersExpanded,
+                        onToggleMore = { pgcMoreFiltersExpanded = !pgcMoreFiltersExpanded },
+                        onSelectOrder = { orderField ->
+                            val next = pgcSelection.copy(order = orderField)
+                            l.selectFilter(
+                                encodePgcIndexFilterId(
+                                    selection = next,
+                                    seasonType = pgcIndexSeasonType,
+                                    condition = pgcCondition,
+                                )
+                            )
+                        },
+                        onSelectFilter = { field, keyword ->
+                            val nextMap = LinkedHashMap(pgcSelection.filters)
+                            if (keyword == "-1") nextMap.remove(field) else nextMap[field] = keyword
+                            val next = pgcSelection.copy(filters = nextMap)
+                            l.selectFilter(
+                                encodePgcIndexFilterId(
+                                    selection = next,
+                                    seasonType = pgcIndexSeasonType,
+                                    condition = pgcCondition,
+                                )
+                            )
+                        },
+                    )
+                }
+            }
+
+            if (isBiliPgcIndex && pgcCondition != null && l.busy) {
+                item(key = "bili_pgc_index_filtering_bar") {
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .padding(horizontal = 36.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        CometSpinner(size = 15.dp, strokeWidth = 1.9.dp)
+                        PVText(
+                            "正在更新筛选结果…",
+                            style = PicoTheme.typography.bodySmall.copy(fontSize = 12.5.sp),
+                            color = PVColors.textSecondary,
+                        )
                     }
                 }
             }
@@ -3863,9 +3990,11 @@ fun Browse(l: Library) {
                                         buildStableEntryRowKey(idx, sec.name, row.map { it.second })
                                     },
                                 ) { row ->
+                                    val dimForFilterReload = isBiliPgcIndex && l.busy
                                     Row(
                                         Modifier.fillMaxWidth()
-                                            .padding(horizontal = 32.dp, vertical = 9.dp),
+                                            .padding(horizontal = 32.dp, vertical = 9.dp)
+                                            .let { m -> if (dimForFilterReload) m.alpha(0.45f) else m },
                                         horizontalArrangement = Arrangement.spacedBy(16.dp),
                                     ) {
                                         row.forEach { (entry, slotKey) ->
@@ -3977,6 +4106,221 @@ fun Browse(l: Library) {
                 onDismiss = { l.seasonDownloadSheetOpen = false },
             )
         }
+    }
+}
+
+@Composable
+private fun BiliPgcIndexHeaderPill(
+    label: String,
+    leadingIcon: ImageVector? = null,
+    trailingIcon: ImageVector? = null,
+    highlighted: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val group = remember { SpatialHoverEffectGroup.obtain() }
+    Box(
+        Modifier.height(36.dp)
+            .spatialHoverEffectGroup(group)
+            .silentClick(label, onClick)
+            .spatialHoverEffect {
+                animation(tween(durationMillis = 140, easing = FastOutSlowInEasing)) {
+                    scale(if (it.isActive) 1.03f else 1f)
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier.matchParentSize()
+                .clip(CircleShape)
+                .background(
+                    if (highlighted) PVColors.pillPrimaryBg
+                    else Color.White.copy(alpha = 0.09f)
+                )
+                .border(
+                    0.65.dp,
+                    if (highlighted) Color.White
+                    else Color.White.copy(alpha = 0.16f),
+                    CircleShape,
+                )
+        )
+        if (!highlighted) {
+            Box(
+                Modifier.matchParentSize()
+                    .spatialHoverEffect {
+                        animation(tween(durationMillis = 135, easing = FastOutSlowInEasing)) {
+                            alpha(if (it.isActive) 1f else 0f)
+                        }
+                    }
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.13f))
+                    .border(0.75.dp, Color.White.copy(alpha = 0.28f), CircleShape)
+            )
+        }
+        Row(
+            Modifier.padding(horizontal = 13.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            val fg = if (highlighted) PVColors.pillPrimaryFg else PVColors.textPrimary
+            leadingIcon?.let { Glyph(it, color = fg, size = 15.dp) }
+            PVText(
+                label,
+                style =
+                    PicoTheme.typography.labelLarge.copy(
+                        fontSize = 13.sp,
+                        fontWeight = if (highlighted) FontWeight.SemiBold else FontWeight.Medium,
+                        fontFeatureSettings = "tnum",
+                    ),
+                color = fg,
+            )
+            trailingIcon?.let { Glyph(it, color = fg.copy(alpha = 0.78f), size = 14.dp) }
+        }
+    }
+}
+
+@Composable
+private fun BiliPgcIndexFilterPill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val group = remember { SpatialHoverEffectGroup.obtain() }
+    Box(
+        Modifier.height(34.dp)
+            .spatialHoverEffectGroup(group)
+            .silentClick(label, onClick)
+            .spatialHoverEffect {
+                animation(tween(durationMillis = 140, easing = FastOutSlowInEasing)) {
+                    scale(if (it.isActive) 1.035f else 1f)
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier.matchParentSize()
+                .clip(CircleShape)
+                .background(
+                    if (selected) PVColors.pillPrimaryBg
+                    else Color.White.copy(alpha = 0.068f)
+                )
+                .border(
+                    if (selected) 0.dp else 0.55.dp,
+                    if (selected) Color.Transparent else Color.White.copy(alpha = 0.11f),
+                    CircleShape,
+                )
+        )
+        if (!selected) {
+            Box(
+                Modifier.matchParentSize()
+                    .spatialHoverEffect {
+                        animation(tween(durationMillis = 135, easing = FastOutSlowInEasing)) {
+                            alpha(if (it.isActive) 1f else 0f)
+                        }
+                    }
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.14f))
+                    .border(0.75.dp, Color.White.copy(alpha = 0.28f), CircleShape)
+            )
+        }
+        PVText(
+            label,
+            modifier = Modifier.padding(horizontal = 14.dp),
+            style =
+                PicoTheme.typography.labelLarge.copy(
+                    fontSize = 13.sp,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                ),
+            color = if (selected) PVColors.pillPrimaryFg else Color.White.copy(alpha = 0.84f),
+        )
+    }
+}
+
+@Composable
+private fun BiliPgcIndexFilterPanel(
+    condition: BiliPgcIndexCondition,
+    selection: BiliPgcIndexSelection,
+    moreExpanded: Boolean,
+    onToggleMore: () -> Unit,
+    onSelectOrder: (String) -> Unit,
+    onSelectFilter: (field: String, keyword: String) -> Unit,
+) {
+    val (primaryGroups, extraGroups) =
+        remember(condition.filters) { partitionPgcIndexFilterGroups(condition.filters) }
+    val activeExtraCount =
+        remember(extraGroups, selection.filters) {
+            extraGroups.count { g ->
+                val v = selection.filters[g.field]
+                !v.isNullOrBlank() && v != "-1"
+            }
+        }
+    val visibleGroups =
+        if (moreExpanded && extraGroups.isNotEmpty()) primaryGroups + extraGroups
+        else primaryGroups
+
+    Column(
+        Modifier.fillMaxWidth().padding(bottom = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (condition.orders.isNotEmpty()) {
+            LazyRow(
+                Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 34.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                items(condition.orders, key = { "pgc_order_${it.field}" }) { opt ->
+                    BiliPgcIndexFilterPill(
+                        label = opt.name,
+                        selected = selection.order == opt.field,
+                    ) {
+                        if (selection.order != opt.field) onSelectOrder(opt.field)
+                    }
+                }
+            }
+        }
+
+        visibleGroups.forEach { group ->
+            val currentKeyword = selection.filters[group.field]?.takeIf { it.isNotBlank() } ?: "-1"
+            LazyRow(
+                Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 34.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                items(group.values, key = { "pgc_${group.field}_${it.keyword}" }) { option ->
+                    val label = formatPgcIndexOptionLabel(group.name, option)
+                    val isSelected = currentKeyword == option.keyword
+                    BiliPgcIndexFilterPill(
+                        label = label,
+                        selected = isSelected,
+                    ) {
+                        if (!isSelected) onSelectFilter(group.field, option.keyword)
+                    }
+                }
+            }
+        }
+
+        if (extraGroups.isNotEmpty()) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 34.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val moreLabel =
+                    when {
+                        moreExpanded -> "收起更多筛选"
+                        activeExtraCount > 0 -> "更多筛选 · 已选 $activeExtraCount"
+                        else -> "更多筛选 (${extraGroups.size})"
+                    }
+                BiliPgcIndexHeaderPill(
+                    label = moreLabel,
+                    trailingIcon = if (moreExpanded) PVIcons.ChevronUp else PVIcons.ChevronDown,
+                    highlighted = !moreExpanded && activeExtraCount > 0,
+                    onClick = onToggleMore,
+                )
+            }
+        }
+
+        HairlineHorizontalDivider(Modifier.padding(horizontal = 34.dp, vertical = 2.dp))
     }
 }
 

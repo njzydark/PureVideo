@@ -22,6 +22,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
@@ -142,18 +143,117 @@ internal object BiliSpatialIcons {
 
     val Coin: ImageVector by lazy {
         strokeIcon("BiliCoin") {
-            path(stroke = SolidColor(Color.White), strokeLineWidth = 1.8f, strokeLineCap = StrokeCap.Round) {
-                moveTo(20.5f, 12f); arcTo(8.5f, 8.5f, 0f, true, true, 3.5f, 12f); arcTo(8.5f, 8.5f, 0f, true, true, 20.5f, 12f); close()
-                moveTo(12f, 8f); lineTo(12f, 16f)
-                moveTo(9.5f, 10f); lineTo(14.5f, 10f)
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.75f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(20.9f, 12f)
+                arcTo(8.9f, 8.9f, 0f, true, true, 3.1f, 12f)
+                arcTo(8.9f, 8.9f, 0f, true, true, 20.9f, 12f)
+                close()
+            }
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.55f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                // Iconic Bilibili "币" glyph: crisp top bar + rounded 冂 arch + vertical stem
+                moveTo(8.3f, 8.1f)
+                lineTo(15.7f, 8.1f)
+                moveTo(8.5f, 15.3f)
+                lineTo(8.5f, 11.4f)
+                quadTo(8.5f, 10.7f, 9.2f, 10.7f)
+                lineTo(14.8f, 10.7f)
+                quadTo(15.5f, 10.7f, 15.5f, 11.4f)
+                lineTo(15.5f, 15.3f)
+                moveTo(12.0f, 8.1f)
+                lineTo(12.0f, 16.5f)
             }
         }
     }
 
-    val Bookmark: ImageVector by lazy {
-        strokeIcon("BiliBookmark") {
-            path(stroke = SolidColor(Color.White), strokeLineWidth = 1.8f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
-                moveTo(6.5f, 4.5f); lineTo(17.5f, 4.5f); lineTo(17.5f, 20f); lineTo(12f, 16.2f); lineTo(6.5f, 20f); close()
+    val CoinFilled: ImageVector by lazy {
+        strokeIcon("BiliCoinFilled") {
+            path(fill = SolidColor(Color.White), pathFillType = PathFillType.EvenOdd) {
+                // Solid coin disc
+                moveTo(21.2f, 12f)
+                arcTo(9.2f, 9.2f, 0f, true, true, 2.8f, 12f)
+                arcTo(9.2f, 9.2f, 0f, true, true, 21.2f, 12f)
+                close()
+                // Single non-self-intersecting transparent "币" cutout
+                moveTo(8.2f, 7.4f)
+                lineTo(15.8f, 7.4f)
+                lineTo(15.8f, 8.8f)
+                lineTo(12.7f, 8.8f)
+                lineTo(12.7f, 10.2f)
+                lineTo(14.7f, 10.2f)
+                quadTo(15.6f, 10.2f, 15.6f, 11.1f)
+                lineTo(15.6f, 15.4f)
+                lineTo(14.2f, 15.4f)
+                lineTo(14.2f, 11.6f)
+                lineTo(12.7f, 11.6f)
+                lineTo(12.7f, 16.6f)
+                lineTo(11.3f, 16.6f)
+                lineTo(11.3f, 11.6f)
+                lineTo(9.8f, 11.6f)
+                lineTo(9.8f, 15.4f)
+                lineTo(8.4f, 15.4f)
+                lineTo(8.4f, 11.1f)
+                quadTo(8.4f, 10.2f, 9.3f, 10.2f)
+                lineTo(11.3f, 10.2f)
+                lineTo(11.3f, 8.8f)
+                lineTo(8.2f, 8.8f)
+                close()
+            }
+        }
+    }
+
+    val StarOutline: ImageVector by lazy {
+        strokeIcon("BiliStarOutline") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.8f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(12.0f, 3.2f)
+                lineTo(14.47f, 8.80f)
+                lineTo(20.56f, 9.42f)
+                lineTo(15.99f, 13.50f)
+                lineTo(17.29f, 19.48f)
+                lineTo(12.0f, 16.40f)
+                lineTo(6.71f, 19.48f)
+                lineTo(8.01f, 13.50f)
+                lineTo(3.44f, 9.42f)
+                lineTo(9.53f, 8.80f)
+                close()
+            }
+        }
+    }
+
+    val StarFilled: ImageVector by lazy {
+        strokeIcon("BiliStarFilled") {
+            path(
+                fill = SolidColor(Color.White),
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.25f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(12.0f, 3.4f)
+                lineTo(14.42f, 8.86f)
+                lineTo(20.38f, 9.47f)
+                lineTo(15.91f, 13.47f)
+                lineTo(17.18f, 19.34f)
+                lineTo(12.0f, 16.32f)
+                lineTo(6.82f, 19.34f)
+                lineTo(8.09f, 13.47f)
+                lineTo(3.62f, 9.47f)
+                lineTo(9.58f, 8.86f)
+                close()
             }
         }
     }
@@ -403,6 +503,8 @@ internal object BiliSpatialIcons {
         when (key) {
             "featured" -> PlayTriangle
             "bangumi" -> Sparkle
+            "fav",
+            "bookmark" -> StarOutline
             "anime" -> AnimeTv
             "cinema" -> MonitorPlay
             "movie" -> FilmFrame
@@ -1676,7 +1778,7 @@ private data class PersonalMenuItem(
 private val PERSONAL_MENU_ITEMS =
     listOf(
         PersonalMenuItem("history", "历史记录", BiliSpatialIcons.History),
-        PersonalMenuItem("fav", "收藏与订阅", BiliSpatialIcons.Bookmark),
+        PersonalMenuItem("fav", "收藏与订阅", BiliSpatialIcons.StarOutline),
         PersonalMenuItem("toview", "稍后再看", BiliSpatialIcons.Clock),
         PersonalMenuItem("bangumi", "追番", icons.Tv),
         PersonalMenuItem("cinema", "追剧", icons.Movie),
@@ -1891,11 +1993,14 @@ fun BiliPersonalView(l: Library, winW: Dp) {
             // 5 Large-Hitbox (48dp) Menu Items + Following Shortcut
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 PERSONAL_MENU_ITEMS.forEach { item ->
+                    val isSelected = activeSection == item.id
+                    val resolvedIcon =
+                        if (item.id == "fav" && isSelected) BiliSpatialIcons.StarFilled else item.icon
                     BiliSideRailItem(
                         label = item.label,
-                        selected = activeSection == item.id,
+                        selected = isSelected,
                         height = 48.dp,
-                        icon = item.icon,
+                        icon = resolvedIcon,
                         showArrow = true,
                     ) {
                         l.selectFilter(item.id)

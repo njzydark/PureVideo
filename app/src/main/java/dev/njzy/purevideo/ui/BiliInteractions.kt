@@ -520,7 +520,9 @@ fun BiliInteractionPill(
             SpatialActionBurstLayer(
                 kind = spatialKind,
                 triggerSeq = spatialTriggerSeq,
-                heroIcon = icon,
+                heroIcon =
+                    if (spatialKind == SpatialActionKind.STAR_COLLECT) BiliSpatialIcons.StarFilled
+                    else icon,
                 coinCount = spatialCoinCount,
                 delayMs = spatialDelayMs,
                 playSound = spatialPlaySound,
@@ -603,7 +605,7 @@ fun BiliDetailInteractionPills(
         onClick = onLikeClick,
     )
     BiliInteractionPill(
-        icon = BiliSpatialIcons.Coin,
+        icon = if (state.coined) BiliSpatialIcons.CoinFilled else BiliSpatialIcons.Coin,
         label = if (state.coinCount > 0L) formatBiliCompactCount(state.coinCount) else "投币",
         active = state.coined,
         enabled = !busy,
@@ -615,7 +617,7 @@ fun BiliDetailInteractionPills(
         onClick = onCoinClick,
     )
     BiliInteractionPill(
-        icon = BiliSpatialIcons.Bookmark,
+        icon = if (state.favorited) BiliSpatialIcons.StarFilled else BiliSpatialIcons.StarOutline,
         label = if (state.favCount > 0L) formatBiliCompactCount(state.favCount) else "收藏",
         active = state.favorited,
         enabled = !busy,
@@ -862,7 +864,7 @@ fun BiliWingInteractionBar(
         ) {
             WingInteractionButton(
                 icon = PVIcons.ThumbUpSmall,
-                label = if (state.liked) "已赞" else "赞",
+                label = if (state.liked) "取消点赞" else "点赞",
                 active = state.liked,
                 enabled = !a.biliInteractionBusy,
                 spatialKind = SpatialActionKind.LIKE_THUMB,
@@ -872,8 +874,8 @@ fun BiliWingInteractionBar(
                 onClick = { a.performBiliLike() },
             )
             WingInteractionButton(
-                icon = BiliSpatialIcons.Coin,
-                label = if (state.coins > 0) "币${state.coins}" else "币",
+                icon = if (state.coined) BiliSpatialIcons.CoinFilled else BiliSpatialIcons.Coin,
+                label = if (state.coins > 0) "已投 ${state.coins} 币" else "投币",
                 active = state.coined,
                 enabled = !a.biliInteractionBusy,
                 spatialKind = SpatialActionKind.COIN_GOLD,
@@ -885,8 +887,8 @@ fun BiliWingInteractionBar(
                 onClick = { a.openBiliCoinPicker() },
             )
             WingInteractionButton(
-                icon = BiliSpatialIcons.Bookmark,
-                label = if (state.favorited) "已藏" else "藏",
+                icon = if (state.favorited) BiliSpatialIcons.StarFilled else BiliSpatialIcons.StarOutline,
+                label = if (state.favorited) "管理收藏" else "收藏",
                 active = state.favorited,
                 enabled = !a.biliInteractionBusy,
                 spatialKind = SpatialActionKind.STAR_COLLECT,
@@ -898,7 +900,7 @@ fun BiliWingInteractionBar(
             )
             WingInteractionButton(
                 icon = BiliSpatialIcons.Sparkle,
-                label = if (allTripled) "已三连" else "三连",
+                label = if (allTripled) "已三连" else "一键三连",
                 active = allTripled,
                 enabled = !a.biliInteractionBusy,
                 spatialKind = SpatialActionKind.TRIPLE_COMBO,
@@ -914,12 +916,12 @@ fun BiliWingInteractionBar(
                     .clip(RoundedCornerShape(10.dp))
                     .background(Color.White.copy(alpha = 0.08f))
                     .border(0.6.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(10.dp))
-                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 PVText(
                     a.biliInteractionFeedback,
-                    style = PicoTheme.typography.labelSmall.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
+                    style = PicoTheme.typography.labelSmall.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
                     color = Color.White.copy(alpha = 0.90f),
                 )
             }
@@ -942,7 +944,7 @@ private fun WingInteractionButton(
     onClick: () -> Unit,
 ) {
     val group = remember { SpatialHoverEffectGroup.obtain() }
-    val shape = RoundedCornerShape(12.dp)
+    val shape = RoundedCornerShape(11.dp)
     val activeIconTint =
         when (spatialKind) {
             SpatialActionKind.FAVORITE_HEART,
@@ -953,7 +955,7 @@ private fun WingInteractionButton(
         }
     Box(
         modifier
-            .height(44.dp)
+            .height(36.dp)
             .alpha(if (enabled) 1f else 0.56f)
             .spatialHoverEffectGroup(group)
             .let { base ->
@@ -986,33 +988,20 @@ private fun WingInteractionButton(
                 .background(Color.White.copy(alpha = 0.11f))
                 .border(0.85.dp, Color.White.copy(alpha = 0.28f), shape)
         )
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            SpatialActionIcon(
-                icon = icon,
-                color = if (active) activeIconTint else Color.White.copy(alpha = 0.88f),
-                size = 14.dp,
-                kind = spatialKind,
-                triggerSeq = spatialTriggerSeq,
-                delayMs = spatialDelayMs,
-            )
-            PVText(
-                label,
-                style =
-                    PicoTheme.typography.labelMedium.copy(
-                        fontSize = 12.sp,
-                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                        fontFeatureSettings = "tnum",
-                    ),
-                color = if (active) Color.White else PVColors.textPrimary,
-            )
-        }
+        SpatialActionIcon(
+            icon = icon,
+            color = if (active) activeIconTint else Color.White.copy(alpha = 0.90f),
+            size = 17.dp,
+            kind = spatialKind,
+            triggerSeq = spatialTriggerSeq,
+            delayMs = spatialDelayMs,
+        )
         SpatialActionBurstLayer(
             kind = spatialKind,
             triggerSeq = spatialTriggerSeq,
-            heroIcon = icon,
+            heroIcon =
+                if (spatialKind == SpatialActionKind.STAR_COLLECT) BiliSpatialIcons.StarFilled
+                else icon,
             coinCount = spatialCoinCount,
             delayMs = spatialDelayMs,
             compact = true,

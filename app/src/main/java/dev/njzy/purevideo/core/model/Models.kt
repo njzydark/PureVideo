@@ -400,6 +400,149 @@ data class BiliLiveParentArea(
     val subAreas: List<BiliLiveSubArea> = emptyList(),
 )
 
+data class BiliPgcIndexOrderOption(
+    val field: String,
+    val name: String,
+    val sort: String = "0",
+)
+
+data class BiliPgcIndexFilterValue(
+    val keyword: String,
+    val name: String,
+)
+
+data class BiliPgcIndexFilterGroup(
+    val field: String,
+    val name: String,
+    val values: List<BiliPgcIndexFilterValue> = emptyList(),
+)
+
+data class BiliPgcIndexCondition(
+    val seasonType: Int,
+    val orders: List<BiliPgcIndexOrderOption> = emptyList(),
+    val filters: List<BiliPgcIndexFilterGroup> = emptyList(),
+)
+
+data class BiliPgcIndexSelection(
+    val order: String = "",
+    val filters: Map<String, String> = emptyMap(),
+)
+
+/**
+ * Per-source Emby / Jellyfin library menu customization persisted in `Vault` (`emby_views_pref:<id>`).
+ * - `order`: preferred display order of library IDs (newly added server views auto-append at tail).
+ * - `hiddenIds`: library IDs hidden from both TopNavBar and Home "最近添加 · XX" sections.
+ */
+data class EmbyLibraryDisplayPref(
+    val order: List<String> = emptyList(),
+    val hiddenIds: Set<String> = emptySet(),
+) {
+    val isDefault: Boolean
+        get() = order.isEmpty() && hiddenIds.isEmpty()
+}
+
+fun sanitizeEmbyLibraryDisplayPref(pref: EmbyLibraryDisplayPref): EmbyLibraryDisplayPref {
+    val cleanOrder =
+        pref.order
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+    val cleanHidden =
+        pref.hiddenIds
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toCollection(LinkedHashSet())
+    return EmbyLibraryDisplayPref(order = cleanOrder, hiddenIds = cleanHidden)
+}
+
+fun parseEmbyLibraryDisplayPref(raw: String?): EmbyLibraryDisplayPref {
+    if (raw.isNullOrBlank()) return EmbyLibraryDisplayPref()
+    return runCatching {
+        val elem = com.google.gson.JsonParser.parseString(raw)
+        if (!elem.isJsonObject) return EmbyLibraryDisplayPref()
+        val obj = elem.asJsonObject
+        val order =
+            obj.get("order")
+                ?.takeIf { it.isJsonArray }
+                ?.asJsonArray
+                ?.mapNotNull { e ->
+                    if (e != null && e.isJsonPrimitive && e.asJsonPrimitive.isString) {
+                        e.asString.trim().takeIf { it.isNotEmpty() }
+                    } else null
+                }
+                ?.distinct()
+                .orEmpty()
+        val hidden =
+            obj.get("hiddenIds")
+                ?.takeIf { it.isJsonArray }
+                ?.asJsonArray
+                ?.mapNotNull { e ->
+                    if (e != null && e.isJsonPrimitive && e.asJsonPrimitive.isString) {
+                        e.asString.trim().takeIf { it.isNotEmpty() }
+                    } else null
+                }
+                ?.toCollection(LinkedHashSet())
+                ?: emptySet()
+        EmbyLibraryDisplayPref(order = order, hiddenIds = hidden)
+    }.getOrDefault(EmbyLibraryDisplayPref())
+}
+
+fun encodeEmbyLibraryDisplayPref(pref: EmbyLibraryDisplayPref): String {
+    val clean = sanitizeEmbyLibraryDisplayPref(pref)
+    if (clean.isDefault) return ""
+    val root = com.google.gson.JsonObject()
+    val orderArr = com.google.gson.JsonArray()
+    clean.order.forEach { orderArr.add(it) }
+    val hiddenArr = com.google.gson.JsonArray()
+    clean.hiddenIds.forEach { hiddenArr.add(it) }
+    root.add("order", orderArr)
+    root.add("hiddenIds", hiddenArr)
+    return root.toString()
+}
+
+/**
+ * Orders all server-reported Emby / Jellyfin views for the management sheet:
+ * retains every view (including hidden ones), honors `pref.order`, and appends newly added
+ * server views at the tail in their original server order.
+ */
+fun orderEmbyViewsForManagement(
+    rawViews: List<NavigationNode>,
+    pref: EmbyLibraryDisplayPref,
+): List<NavigationNode> {
+    if (rawViews.isEmpty()) return emptyList()
+    val byId = LinkedHashMap<String, NavigationNode>(rawViews.size)
+    rawViews.forEach { node ->
+        if (node.id.isNotBlank() && !byId.containsKey(node.id)) {
+            byId[node.id] = node
+        }
+    }
+    if (byId.isEmpty()) return emptyList()
+    val out = ArrayList<NavigationNode>(byId.size)
+    val placed = HashSet<String>(byId.size)
+    pref.order.forEach { id ->
+        val node = byId[id]
+        if (node != null && placed.add(id)) {
+            out += node
+        }
+    }
+    byId.values.forEach { node ->
+        if (placed.add(node.id)) {
+            out += node
+        }
+    }
+    return out
+}
+
+/**
+ * Applies user-customized order & visibility to Emby / Jellyfin views for both TopNavBar and
+ * Home "最近添加 · XX" sections. Newly added server views auto-append at the tail and default visible.
+ */
+fun applyEmbyViewPreferences(
+    rawViews: List<NavigationNode>,
+    pref: EmbyLibraryDisplayPref,
+): List<NavigationNode> =
+    orderEmbyViewsForManagement(rawViews, pref).filterNot { it.id in pref.hiddenIds }
+
 data class BiliVideoDetailMeta(
     val bvid: String = "",
     val aid: String = "",
@@ -505,6 +648,8 @@ data class Page(
     val liveAreas: List<BiliLiveParentArea> = emptyList(),
     val selectedLiveParentAreaId: Int = 0,
     val selectedLiveSubAreaId: Int = 0,
+    val pgcIndexCondition: BiliPgcIndexCondition? = null,
+    val rawViews: List<NavigationNode> = emptyList(),
 )
 
 data class BiliCodecVariant(
@@ -805,6 +950,8 @@ data class Prefs(
     val separateCinemaWindow: Boolean = true,
     // Default spatial placement for Browse window when summoned during independent Cinema playback
     val browseWindowPlacement: String = DEFAULT_BROWSE_WINDOW_PLACEMENT,
+    // Bilibili VOD one-tap dual-wing mode (Left = Detail/Playlist, Right = Comments; Tier 3 persisted across videos)
+    val biliDualWings: Boolean = false,
 )
 
 const val DEFAULT_COLOR_MAP_PREF = 2 // ColorMappingMode.PASSTHROUGH.prefValue
@@ -1075,6 +1222,7 @@ data class GlobalCinemaPrefs(
     val aiStereoStrength: Float = 0.50f,
     val separateCinemaWindow: Boolean = true,
     val browseWindowPlacement: String = DEFAULT_BROWSE_WINDOW_PLACEMENT,
+    val biliDualWings: Boolean = false,
 )
 
 /**
@@ -1152,6 +1300,10 @@ fun parseGlobalCinemaPrefsJson(
                 if (jsonObj.has("browseWindowPlacement") && !jsonObj.get("browseWindowPlacement").isJsonNull)
                     sanitizeBrowseWindowPlacement(parsed.browseWindowPlacement)
                 else DEFAULT_BROWSE_WINDOW_PLACEMENT,
+            biliDualWings =
+                if (jsonObj.has("biliDualWings") && !jsonObj.get("biliDualWings").isJsonNull)
+                    parsed.biliDualWings
+                else false,
         )
     return sanitizeGlobalCinemaPrefs(resolved)
 }
@@ -1197,6 +1349,7 @@ fun sanitizeGlobalCinemaPrefs(g: GlobalCinemaPrefs): GlobalCinemaPrefs =
         aiStereoStrength = clampFinite(g.aiStereoStrength, 0.50f, 0.10f, 1.0f),
         separateCinemaWindow = g.separateCinemaWindow,
         browseWindowPlacement = sanitizeBrowseWindowPlacement(g.browseWindowPlacement),
+        biliDualWings = g.biliDualWings,
     )
 
 fun extractGlobalCinemaPrefs(
@@ -1204,6 +1357,7 @@ fun extractGlobalCinemaPrefs(
     isBili: Boolean = false,
     previousBiliArea: Float? = null,
     previousBiliDm: Boolean? = null,
+    previousBiliDualWings: Boolean = false,
 ): GlobalCinemaPrefs =
     sanitizeGlobalCinemaPrefs(
         GlobalCinemaPrefs(
@@ -1241,6 +1395,7 @@ fun extractGlobalCinemaPrefs(
             aiStereoStrength = p.aiStereoStrength,
             separateCinemaWindow = p.separateCinemaWindow,
             browseWindowPlacement = sanitizeBrowseWindowPlacement(p.browseWindowPlacement),
+            biliDualWings = if (isBili) p.biliDualWings else previousBiliDualWings,
         )
     )
 
@@ -1310,8 +1465,37 @@ fun applyGlobalCinemaPrefs(
         autoPauseOnDoff = g.autoPauseOnDoff,
         separateCinemaWindow = g.separateCinemaWindow,
         browseWindowPlacement = g.browseWindowPlacement,
+        biliDualWings = if (isBili) g.biliDualWings else false,
     )
 }
+
+/** Returns true when a newly opened video should immediately auto-open Bilibili dual wings. */
+fun shouldAutoOpenBiliDualWings(
+    isBili: Boolean,
+    isLive: Boolean,
+    biliDualWingsPref: Boolean,
+): Boolean = isBili && !isLive && biliDualWingsPref
+
+/**
+ * Pure toggle resolver for the single bottom-left Bilibili Dual Wings button:
+ * - When both wings are currently open -> collapses both wings and persists `biliDualWings = false`.
+ * - Otherwise -> opens Left Wing (`"详情"`) + Right Wing (`"评论"`) and persists `biliDualWings = true`.
+ */
+fun resolveBiliDualWingsToggle(
+    currentLeftPanel: String,
+    currentRightPanel: String,
+): Triple<String, String, Boolean> =
+    if (currentLeftPanel.isNotEmpty() && currentRightPanel.isNotEmpty()) {
+        Triple("", "", false)
+    } else {
+        Triple("详情", "评论", true)
+    }
+
+/** Clears persisted Bilibili dual-wing preference when the user manually closes both wings. */
+fun shouldClearBiliDualWingsOnWingClose(
+    remainingLeftPanel: String,
+    remainingRightPanel: String,
+): Boolean = remainingLeftPanel.isEmpty() && remainingRightPanel.isEmpty()
 
 /**
  * Pure JVM 3-tier opener invoked by `Vault.read()` so every open guarantees:

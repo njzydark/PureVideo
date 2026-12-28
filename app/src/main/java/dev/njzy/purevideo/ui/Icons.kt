@@ -179,6 +179,48 @@ object PVIcons {
             .build()
     }
 
+    /** Crisp 3-panel spatial cinema dual-wing glyph (left detail wing | main screen | right comments wing). */
+    val DualWings: ImageVector by lazy {
+        ImageVector.Builder("DualWings", 24.dp, 24.dp, 24f, 24f)
+            .apply {
+                // Center cinema frame
+                path(
+                    stroke = SolidColor(Color.White),
+                    strokeLineWidth = 1.85f,
+                    strokeLineCap = StrokeCap.Round,
+                    strokeLineJoin = StrokeJoin.Round,
+                ) {
+                    moveTo(8.5f, 6.2f)
+                    lineTo(15.5f, 6.2f)
+                    quadTo(17.1f, 6.2f, 17.1f, 7.8f)
+                    lineTo(17.1f, 16.2f)
+                    quadTo(17.1f, 17.8f, 15.5f, 17.8f)
+                    lineTo(8.5f, 17.8f)
+                    quadTo(6.9f, 17.8f, 6.9f, 16.2f)
+                    lineTo(6.9f, 7.8f)
+                    quadTo(6.9f, 6.2f, 8.5f, 6.2f)
+                    close()
+                }
+                // Left & right angled spatial wings flanking the cinema screen
+                path(
+                    stroke = SolidColor(Color.White),
+                    strokeLineWidth = 1.85f,
+                    strokeLineCap = StrokeCap.Round,
+                    strokeLineJoin = StrokeJoin.Round,
+                ) {
+                    moveTo(4.6f, 6.2f)
+                    lineTo(3.2f, 7.4f)
+                    lineTo(3.2f, 16.6f)
+                    lineTo(4.6f, 17.8f)
+                    moveTo(19.4f, 6.2f)
+                    lineTo(20.8f, 7.4f)
+                    lineTo(20.8f, 16.6f)
+                    lineTo(19.4f, 17.8f)
+                }
+            }
+            .build()
+    }
+
     val Comments: ImageVector by lazy {
         ImageVector.Builder("Comments", 24.dp, 24.dp, 24f, 24f)
             .apply {

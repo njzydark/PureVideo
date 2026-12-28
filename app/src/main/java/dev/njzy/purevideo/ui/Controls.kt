@@ -166,6 +166,7 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
             activePopover == BottomPopover.NONE &&
             a.panel.isEmpty() &&
             a.leftPanel != "选集" &&
+            a.leftPanel != "详情" &&
             a.candidate == null &&
             tapPreviewMs == null &&
             !(dualWindow && libraryButtonHovered)
@@ -204,15 +205,15 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                     .padding(horizontal = 22.dp, vertical = 11.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                // Row 1: Ultra-minimal header — mirror-symmetric exit (left) & library recall (right in dual-window) + title + cinema-grade micro-badges
+                // Row 1: Ultra-minimal header — mirror-symmetric back (left) & library recall (right in dual-window) + title + cinema-grade micro-badges
                 Row(
                     Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     GlassIconButton(
-                        icon = if (dualWindow) icons.Close else icons.ArrowBack,
-                        label = if (dualWindow) "关闭播放" else "返回",
+                        icon = icons.ArrowBack,
+                        label = "返回",
                         size = 32.dp,
                         iconSize = 17.dp,
                     ) {
@@ -572,60 +573,28 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                         horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.Start),
                     ) {
                         if (a.t.source.caps.comments) {
-                            GlassIconButton(
-                                icon = PVIcons.SidePanel,
-                                label = if (a.t.isLive) "实时弹幕流" else "选集与侧边弹幕",
-                                size = 38.dp,
-                                iconSize = 19.dp,
-                                active = a.leftPanel.isNotEmpty(),
-                                subtle = a.leftPanel.isEmpty(),
-                            ) {
-                                a.activePopover = BottomPopover.NONE
-                                a.leftWing(if (a.leftPanel.isEmpty()) "弹幕流" else "")
-                            }
-                            if (!a.t.isLive) {
+                            if (a.t.isLive) {
                                 GlassIconButton(
-                                    icon = PVIcons.Comments,
-                                    label = "评论",
+                                    icon = PVIcons.SidePanel,
+                                    label = "实时弹幕流",
                                     size = 38.dp,
                                     iconSize = 19.dp,
-                                    active = a.panel == "评论",
-                                    subtle = a.panel != "评论",
+                                    active = a.leftPanel.isNotEmpty(),
+                                    subtle = a.leftPanel.isEmpty(),
                                 ) {
-                                    a.activePopover = BottomPopover.NONE
-                                    a.panel("评论")
+                                    a.toggleBiliDualWings()
                                 }
-                            }
-                            GlassIconButton(
-                                icon = PVIcons.Danmaku,
-                                label = if (a.p.dm) "关闭弹幕" else "开启弹幕",
-                                size = 38.dp,
-                                iconSize = 19.dp,
-                                active = a.p.dm,
-                                subtle = !a.p.dm,
-                            ) {
-                                val nextDm = !a.p.dm
-                                a.p = a.p.copy(dm = nextDm)
-                                if (
-                                    nextDm &&
-                                        DanmakuDisplayMode.fromPref(a.p.dmMode) ==
-                                            DanmakuDisplayMode.SIDEBAR
-                                ) {
-                                    a.leftPanel = "弹幕流"
-                                }
-                                a.touch()
-                            }
-                            if (!a.t.isLive && a.t.externalSubs.isNotEmpty()) {
+                            } else {
+                                val dualWingsActive = a.leftPanel.isNotEmpty() && a.panel.isNotEmpty()
                                 GlassIconButton(
-                                    icon = icons.Subtitles,
-                                    label = "字幕",
+                                    icon = PVIcons.DualWings,
+                                    label = if (dualWingsActive) "收起双翼" else "展开双翼",
                                     size = 38.dp,
                                     iconSize = 19.dp,
-                                    active = a.panel == "字幕",
-                                    subtle = a.panel != "字幕",
+                                    active = dualWingsActive,
+                                    subtle = !dualWingsActive,
                                 ) {
-                                    a.activePopover = BottomPopover.NONE
-                                    a.panel("字幕")
+                                    a.toggleBiliDualWings()
                                 }
                             }
                         } else {
@@ -793,16 +762,23 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                             a.locked = true
                             a.panel = ""
                         }
+                        val biliDualCommentsActive =
+                            a.t.source.caps.comments && !a.t.isLive && a.panel == "评论" && a.leftPanel.isNotEmpty()
+                        val moreSettingsActive = a.panel.isNotEmpty() && !biliDualCommentsActive
                         GlassIconButton(
                             icon = PVIcons.Sliders,
                             label = "更多设置",
                             size = 38.dp,
                             iconSize = 19.dp,
-                            active = a.panel.isNotEmpty(),
-                            subtle = a.panel.isEmpty(),
+                            active = moreSettingsActive,
+                            subtle = !moreSettingsActive,
                         ) {
                             a.activePopover = BottomPopover.NONE
-                            a.panel(if (a.panel.isEmpty()) "银幕" else "")
+                            if (a.panel.isEmpty() || biliDualCommentsActive) {
+                                a.panel("银幕")
+                            } else {
+                                a.closeRightPanel()
+                            }
                         }
                     }
                 }
@@ -1217,8 +1193,9 @@ fun Adjust(a: Session, offsets: PlayerAugmentOffsets) {
         }
     val drawerWidth = if (tabs.size >= 7) 424.dp else 396.dp
 
-    // Concave theater wrap: spacious 396dp drawer hinged at adaptive -sideWingYawDegrees (flattens
-    // smoothly on narrow portrait screens, preserves -16° on widescreen) at z=28dp for eye-gaze comfort
+    // Concave theater wrap: spacious 396dp drawer hinged at its inner left edge (`pivot=(0,0.5,0)`)
+    // with adaptive -sideWingYawDegrees (`~-12.2°` on narrow portrait, `~-25.9°` on 1600 dp cinema
+    // widescreen, softly capped at `-28°`) at z=28dp for natural sightline wrap and zero screen clip
     Augment(
         anchor = NormalizedPoint3D(1f, 0.5f, 0f),
         alignment = AugmentContentAlignment.CenterLeft,
@@ -1279,8 +1256,7 @@ fun Adjust(a: Session, offsets: PlayerAugmentOffsets) {
                     iconSize = 16.dp,
                     subtle = true,
                 ) {
-                    a.panel = ""
-                    a.touch()
+                    a.closeRightPanel()
                 }
             }
 

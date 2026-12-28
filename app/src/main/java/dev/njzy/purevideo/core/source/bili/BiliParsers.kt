@@ -5,6 +5,8 @@ import dev.njzy.purevideo.core.source.Failure
 import dev.njzy.purevideo.core.source.child
 import dev.njzy.purevideo.core.source.rows
 import dev.njzy.purevideo.core.source.safe
+import java.net.URLDecoder
+import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -727,6 +729,245 @@ fun parseBiliDynamicPortal(data: JSONObject): List<BiliUpBrief> =
             hasUpdate = u.optBoolean("has_update", false),
         )
     }
+
+/**
+ * Pure JVM parser for `pgc/season/index/condition` (sort orders + multi-dimensional filter metadata).
+ */
+fun parseBiliPgcIndexCondition(
+    data: JSONObject,
+    seasonType: Int = 0,
+): BiliPgcIndexCondition {
+    val orders =
+        data.rows("order").mapNotNull { item ->
+            val field = item.optString("field").trim()
+            val name = item.optString("name").trim()
+            if (field.isBlank() || name.isBlank()) null
+            else BiliPgcIndexOrderOption(
+                field = field,
+                name = name,
+                sort = item.optString("sort").trim().ifBlank { "0" },
+            )
+        }
+    val filters =
+        data.rows("filter").mapNotNull { group ->
+            val field = group.optString("field").trim()
+            val name = group.optString("name").trim()
+            val values =
+                group.rows("values").mapNotNull { v ->
+                    val keyword = v.optString("keyword").trim()
+                    val vName = v.optString("name").trim()
+                    if (keyword.isBlank() || vName.isBlank()) null
+                    else BiliPgcIndexFilterValue(keyword = keyword, name = vName)
+                }
+            if (field.isBlank() || name.isBlank() || values.isEmpty()) null
+            else BiliPgcIndexFilterGroup(field = field, name = name, values = values)
+        }
+    return BiliPgcIndexCondition(
+        seasonType = seasonType,
+        orders = orders,
+        filters = filters,
+    )
+}
+
+/**
+ * Resolves the canonical default `order` field for a PGC index `season_type`:
+ * prefers the first official order returned by `pgc/season/index/condition`, falling back to
+ * `"3"` (追番人数) for Bangumi(1)/Guochuang(4) and `"2"` (播放数量) for Movie(2)/Doc(3)/TV(5).
+ */
+fun resolveDefaultPgcIndexOrder(
+    seasonType: Int,
+    condition: BiliPgcIndexCondition? = null,
+): String =
+    condition?.orders?.firstOrNull()?.field?.takeIf { it.isNotBlank() }
+        ?: if (seasonType in setOf(1, 4)) "3" else "2"
+
+private fun isPgcIndexDefaultFilterValue(keyword: String?): Boolean =
+    keyword.isNullOrBlank() || keyword.trim() == "-1"
+
+/**
+ * Canonicalizes & encodes [BiliPgcIndexSelection] into `Frame.filterId` so `Library.selectFilter`,
+ * `refresh()`, and `load(more = true)` pagination keep multi-dimensional filters seamlessly intact.
+ * Returns `""` when every order & filter matches the default state.
+ */
+fun encodePgcIndexFilterId(
+    selection: BiliPgcIndexSelection,
+    seasonType: Int,
+    condition: BiliPgcIndexCondition? = null,
+): String {
+    val defaultOrder = resolveDefaultPgcIndexOrder(seasonType, condition)
+    val allowedOrders = condition?.orders?.map { it.field }?.toSet().orEmpty()
+    val rawOrder = selection.order.trim()
+    val effectiveOrder =
+        when {
+            rawOrder.isBlank() -> defaultOrder
+            allowedOrders.isNotEmpty() && rawOrder !in allowedOrders -> defaultOrder
+            else -> rawOrder
+        }
+    val allowedFields = condition?.filters?.map { it.field }?.toSet().orEmpty()
+    val cleanFilters =
+        selection.filters
+            .entries
+            .mapNotNull { (rawKey, rawVal) ->
+                val k = rawKey.trim()
+                val v = rawVal.trim()
+                if (k.isBlank() || k == "order" || isPgcIndexDefaultFilterValue(v)) return@mapNotNull null
+                if (allowedFields.isNotEmpty() && k !in allowedFields) return@mapNotNull null
+                k to v
+            }
+            .sortedBy { it.first }
+
+    if (effectiveOrder == defaultOrder && cleanFilters.isEmpty()) return ""
+    val parts = ArrayList<String>(cleanFilters.size + 1)
+    if (effectiveOrder != defaultOrder) {
+        parts += "order=${URLEncoder.encode(effectiveOrder, "UTF-8")}"
+    }
+    cleanFilters.forEach { (k, v) ->
+        parts += "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
+    }
+    return parts.joinToString("&")
+}
+
+/** Decodes `Frame.filterId` back into a sanitized [BiliPgcIndexSelection]. */
+fun decodePgcIndexFilterId(
+    filterId: String,
+    seasonType: Int,
+    condition: BiliPgcIndexCondition? = null,
+): BiliPgcIndexSelection {
+    val defaultOrder = resolveDefaultPgcIndexOrder(seasonType, condition)
+    if (filterId.isBlank()) {
+        return BiliPgcIndexSelection(order = defaultOrder, filters = emptyMap())
+    }
+    val allowedOrders = condition?.orders?.map { it.field }?.toSet().orEmpty()
+    val allowedFields = condition?.filters?.map { it.field }?.toSet().orEmpty()
+    var parsedOrder = defaultOrder
+    val parsedFilters = LinkedHashMap<String, String>()
+    filterId.split('&').forEach { token ->
+        val eq = token.indexOf('=')
+        if (eq <= 0) return@forEach
+        val k = runCatching { URLDecoder.decode(token.substring(0, eq), "UTF-8") }.getOrDefault("").trim()
+        val v = runCatching { URLDecoder.decode(token.substring(eq + 1), "UTF-8") }.getOrDefault("").trim()
+        if (k.isBlank() || v.isBlank()) return@forEach
+        if (k == "order") {
+            if (allowedOrders.isEmpty() || v in allowedOrders) parsedOrder = v
+        } else if (!isPgcIndexDefaultFilterValue(v)) {
+            if (allowedFields.isEmpty() || k in allowedFields) parsedFilters[k] = v
+        }
+    }
+    return BiliPgcIndexSelection(order = parsedOrder, filters = parsedFilters)
+}
+
+/** Counts active non-default sort/filter selections (used for the `筛选 · N` badge and `重置` visibility). */
+fun countActivePgcIndexFilters(
+    selection: BiliPgcIndexSelection,
+    seasonType: Int,
+    condition: BiliPgcIndexCondition? = null,
+): Int {
+    val defaultOrder = resolveDefaultPgcIndexOrder(seasonType, condition)
+    val orderActive =
+        selection.order.trim().let { it.isNotBlank() && it != defaultOrder }
+    val allowedFields = condition?.filters?.map { it.field }?.toSet().orEmpty()
+    val filterCount =
+        selection.filters.count { (k, v) ->
+            val key = k.trim()
+            val value = v.trim()
+            key.isNotBlank() &&
+                !isPgcIndexDefaultFilterValue(value) &&
+                (allowedFields.isEmpty() || key in allowedFields)
+        }
+    return filterCount + if (orderActive) 1 else 0
+}
+
+/**
+ * Builds the exact query map sent to `pgc/season/index/result` (via `BiliClient.pgcRaw` / OkHttp
+ * `addQueryParameter`, which safely percent-encodes brackets, spaces, commas, and colons in
+ * `release_date` and `year` range tokens).
+ */
+fun buildBiliPgcIndexResultParams(
+    seasonType: Int,
+    page: Int,
+    selection: BiliPgcIndexSelection = BiliPgcIndexSelection(),
+    condition: BiliPgcIndexCondition? = null,
+    pageSize: Int = 20,
+): Map<String, Any> {
+    val defaultOrder = resolveDefaultPgcIndexOrder(seasonType, condition)
+    val allowedOrders = condition?.orders?.map { it.field }?.toSet().orEmpty()
+    val rawOrder = selection.order.trim()
+    val order =
+        when {
+            rawOrder.isBlank() -> defaultOrder
+            allowedOrders.isNotEmpty() && rawOrder !in allowedOrders -> defaultOrder
+            else -> rawOrder
+        }
+    val params = LinkedHashMap<String, Any>()
+    params["st"] = seasonType
+    params["season_type"] = seasonType
+    params["type"] = 1
+    params["order"] = order
+    params["sort"] = 0
+    if (condition != null && condition.filters.isNotEmpty()) {
+        condition.filters.forEach { group ->
+            val selected = selection.filters[group.field]?.trim().takeIf { !it.isNullOrBlank() } ?: "-1"
+            params[group.field] = selected
+        }
+    }
+    selection.filters.forEach { (k, v) ->
+        val key = k.trim()
+        val value = v.trim()
+        if (key.isNotBlank() && key !in params && !isPgcIndexDefaultFilterValue(value)) {
+            params[key] = value
+        }
+    }
+    params["page"] = page.coerceAtLeast(1)
+    params["pagesize"] = pageSize.coerceIn(1, 50)
+    return params
+}
+
+/**
+ * Formats an index option label so each dimension's default `-1` ("全部") pill reads clearly as
+ * `"全部地区"` / `"全部风格"` / `"全部年份"` / `"全部付费"` when stacked vertically without row titles.
+ */
+fun formatPgcIndexOptionLabel(
+    groupName: String,
+    value: BiliPgcIndexFilterValue,
+): String {
+    val cleanGroup = groupName.trim()
+    val cleanName = value.name.trim()
+    return if (value.keyword.trim() == "-1" && (cleanName.isBlank() || cleanName == "全部") && cleanGroup.isNotBlank()) {
+        "全部$cleanGroup"
+    } else {
+        cleanName.ifBlank { value.keyword }
+    }
+}
+
+private val PGC_INDEX_CORE_FILTER_FIELDS =
+    listOf("area", "style_id", "release_date", "year", "season_status")
+
+/**
+ * Splits PGC index filter dimensions into primary (always shown when panel expanded) and secondary
+ * (collapsed behind `更多筛选` when a category exposes >5 dimensions such as Bangumi's 9 dims).
+ */
+fun partitionPgcIndexFilterGroups(
+    filters: List<BiliPgcIndexFilterGroup>,
+): Pair<List<BiliPgcIndexFilterGroup>, List<BiliPgcIndexFilterGroup>> {
+    if (filters.size <= 5) return filters to emptyList()
+    val primary = ArrayList<BiliPgcIndexFilterGroup>(4)
+    val used = HashSet<String>(4)
+    PGC_INDEX_CORE_FILTER_FIELDS.forEach { field ->
+        if (primary.size < 4) {
+            val match = filters.firstOrNull { it.field == field }
+            if (match != null && used.add(match.field)) {
+                primary += match
+            }
+        }
+    }
+    filters.forEach { g ->
+        if (primary.size < 4 && used.add(g.field)) {
+            primary += g
+        }
+    }
+    val extra = filters.filterNot { it.field in used }
+    return primary to extra
+}
 
 /**
  * Pure JVM parser for `pgc/season/index/result` (Discovery Index vertical poster wall).

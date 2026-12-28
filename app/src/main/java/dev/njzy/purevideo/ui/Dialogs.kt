@@ -27,6 +27,8 @@ import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -37,6 +39,8 @@ import androidx.compose.ui.unit.sp
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.MultiFormatWriter
 import com.pico.spatial.ui.design.PicoTheme
+import com.pico.spatial.ui.design.Switch
+import com.pico.spatial.ui.design.SwitchDefaults
 import com.pico.spatial.ui.foundation.hover.SpatialHoverEffectGroup
 import com.pico.spatial.ui.foundation.hover.spatialHoverEffect
 import com.pico.spatial.ui.foundation.hover.spatialHoverEffectGroup
@@ -398,7 +402,12 @@ fun Dialogs(l: Library, local: () -> Unit) {
     ObsidianSheet(
         title = what.ifBlank { "无法加载" },
         onDismissRequest = { l.cancel() },
-        width = if (what == "检查更新") 512.dp else 468.dp,
+        width =
+            when (what) {
+                "检查更新" -> 512.dp
+                "媒体库管理" -> 520.dp
+                else -> 468.dp
+            },
         onBack = if (l.canPopModal) ({ l.popModal() }) else null,
         headerContent =
             if (what == "设置") {
@@ -659,6 +668,25 @@ fun Dialogs(l: Library, local: () -> Unit) {
                                     l.openAddSourcePortal()
                                 }
                                 if (l.s.isMediaServer) {
+                                    val viewPref = l.shelf.embyViewsPref
+                                    val hiddenCount = viewPref.hiddenIds.size
+                                    val viewSubtitle =
+                                        when {
+                                            hiddenCount > 0 ->
+                                                "自定义 ${l.s.name} 顶栏与首页菜单 · 已隐藏 $hiddenCount 个"
+                                            !viewPref.isDefault ->
+                                                "自定义 ${l.s.name} 顶栏与首页菜单 · 已自定义顺序"
+                                            else ->
+                                                "自定义 ${l.s.name} 顶栏与首页菜单顺序、显示或隐藏"
+                                        }
+                                    SheetRowItem(
+                                        "媒体库顺序与显示",
+                                        viewSubtitle,
+                                        PVIcons.Sliders,
+                                        showTopDivider = true,
+                                    ) {
+                                        l.pushModal("媒体库管理")
+                                    }
                                     SheetRowItem(
                                         "编辑当前来源",
                                         "修改 ${l.s.name} 地址、凭据或客户端标识（${l.s.identitySummaryLabel()}）",
@@ -873,6 +901,10 @@ fun Dialogs(l: Library, local: () -> Unit) {
                                 }
                             }
                         }
+                    }
+
+                    "媒体库管理" -> {
+                        EmbyLibraryManagerSheetContent(l)
                     }
 
                     "移除来源" -> {
@@ -1472,5 +1504,227 @@ private fun IdentityPresetChip(
             ),
             color = if (selected) PVColors.pillPrimaryFg else PVColors.textPrimary.copy(alpha = 0.90f),
         )
+    }
+}
+
+internal fun embyCollectionTypeLabel(collectionType: String): String =
+    when (collectionType.trim().lowercase()) {
+        "movies" -> "电影"
+        "tvshows" -> "剧集"
+        "boxsets" -> "合集"
+        "homevideos" -> "家庭视频"
+        "musicvideos" -> "音乐视频"
+        else -> "混合"
+    }
+
+@Composable
+private fun EmbyLibraryManagerSheetContent(l: Library) {
+    var loading by remember(l.s.id) { mutableStateOf(l.shelf.rawViews.isEmpty()) }
+    var loadError by remember(l.s.id) { mutableStateOf("") }
+    var retrySeq by remember(l.s.id) { mutableIntStateOf(0) }
+
+    LaunchedEffect(l.s.id, retrySeq) {
+        l.ensureEmbyRawViewsLoaded { isLoading, err ->
+            loading = isLoading
+            loadError = err
+        }
+    }
+
+    val rawViews = l.shelf.rawViews
+    val pref = l.shelf.embyViewsPref
+    val orderedViews = remember(rawViews, pref) { orderEmbyViewsForManagement(rawViews, pref) }
+
+    PVText(
+        "首页与收藏始终保留，调整将同步作用于顶栏菜单与首页分组",
+        style = PicoTheme.typography.bodySmall.copy(fontSize = 12.5.sp, lineHeight = 18.sp),
+        color = PVColors.textSecondary,
+        maxLines = 2,
+    )
+
+    when {
+        loading && orderedViews.isEmpty() -> {
+            Row(
+                Modifier.fillMaxWidth().padding(vertical = 32.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+            ) {
+                CometSpinner(size = 18.dp, strokeWidth = 2.dp)
+                PVText(
+                    "正在读取媒体库列表…",
+                    style = PicoTheme.typography.bodyMedium.copy(fontSize = 13.5.sp),
+                    color = PVColors.textSecondary,
+                )
+            }
+        }
+        loadError.isNotBlank() && orderedViews.isEmpty() -> {
+            Column(
+                Modifier.fillMaxWidth().padding(vertical = 22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                PVText(
+                    loadError,
+                    style = PicoTheme.typography.bodyMedium.copy(fontSize = 13.5.sp),
+                    color = PVColors.gold,
+                    maxLines = 2,
+                )
+                Pill("重试", icons.Refresh, compact = true) {
+                    retrySeq++
+                }
+            }
+        }
+        orderedViews.isEmpty() -> {
+            PVText(
+                "当前媒体服务器未返回可配置的视频媒体库",
+                style = PicoTheme.typography.bodyMedium.copy(fontSize = 13.5.sp),
+                color = PVColors.textSecondary,
+                modifier = Modifier.padding(vertical = 22.dp),
+            )
+        }
+        else -> {
+            Column(Modifier.fillMaxWidth()) {
+                orderedViews.forEachIndexed { idx, view ->
+                    val isVisible = view.id !in pref.hiddenIds
+                    if (idx > 0) {
+                        HairlineHorizontalDivider(Modifier.padding(horizontal = 4.dp))
+                    }
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .padding(horizontal = 4.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Column(
+                            Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                PVText(
+                                    view.name.ifBlank { view.id },
+                                    modifier = Modifier.weight(1f, fill = false),
+                                    style =
+                                        PicoTheme.typography.titleSmall.copy(
+                                            fontSize = 14.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        ),
+                                    color =
+                                        if (isVisible) PVColors.textPrimary
+                                        else Color.White.copy(alpha = 0.42f),
+                                )
+                                Box(
+                                    Modifier.clip(RoundedCornerShape(5.dp))
+                                        .background(
+                                            Color.White.copy(alpha = if (isVisible) 0.08f else 0.04f)
+                                        )
+                                        .border(
+                                            0.5.dp,
+                                            Color.White.copy(alpha = if (isVisible) 0.16f else 0.08f),
+                                            RoundedCornerShape(5.dp),
+                                        )
+                                        .padding(horizontal = 6.dp, vertical = 1.5.dp)
+                                ) {
+                                    PVText(
+                                        embyCollectionTypeLabel(view.type),
+                                        style =
+                                            PicoTheme.typography.labelSmall.copy(
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                            ),
+                                        color =
+                                            if (isVisible) PVColors.textSecondary
+                                            else Color.White.copy(alpha = 0.34f),
+                                    )
+                                }
+                            }
+                            if (!isVisible) {
+                                PVText(
+                                    "已隐藏 · 顶栏与首页不显示",
+                                    style = PicoTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                                    color = Color.White.copy(alpha = 0.36f),
+                                )
+                            }
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            GlassIconButton(
+                                icon = icons.KeyboardArrowUp,
+                                label = "上移 ${view.name}",
+                                size = 34.dp,
+                                iconSize = 18.dp,
+                                subtle = true,
+                                enabled = idx > 0,
+                            ) {
+                                val ids = orderedViews.map { it.id }.toMutableList()
+                                if (idx > 0) {
+                                    val tmp = ids[idx - 1]
+                                    ids[idx - 1] = ids[idx]
+                                    ids[idx] = tmp
+                                    l.updateEmbyLibraryDisplayPref(pref.copy(order = ids))
+                                }
+                            }
+                            GlassIconButton(
+                                icon = icons.KeyboardArrowDown,
+                                label = "下移 ${view.name}",
+                                size = 34.dp,
+                                iconSize = 18.dp,
+                                subtle = true,
+                                enabled = idx < orderedViews.lastIndex,
+                            ) {
+                                val ids = orderedViews.map { it.id }.toMutableList()
+                                if (idx < ids.lastIndex) {
+                                    val tmp = ids[idx + 1]
+                                    ids[idx + 1] = ids[idx]
+                                    ids[idx] = tmp
+                                    l.updateEmbyLibraryDisplayPref(pref.copy(order = ids))
+                                }
+                            }
+                            Spacer(Modifier.width(4.dp))
+                            Switch(
+                                checked = isVisible,
+                                onCheckedChange = { checked ->
+                                    val nextHidden = LinkedHashSet(pref.hiddenIds)
+                                    if (checked) nextHidden.remove(view.id) else nextHidden.add(view.id)
+                                    l.updateEmbyLibraryDisplayPref(pref.copy(hiddenIds = nextHidden))
+                                },
+                                modifier = Modifier.semantics { contentDescription = "显示 ${view.name}" },
+                                colors =
+                                    SwitchDefaults.switchColors(
+                                        checkedThumbColor = Color.White,
+                                        checkedTrackColor = Color(0xFF3E9EE8),
+                                        uncheckedThumbColor = Color.White.copy(alpha = 0.88f),
+                                        uncheckedTrackColor = Color.White.copy(alpha = 0.16f),
+                                    ),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Spacer(Modifier.height(4.dp))
+    HairlineHorizontalDivider()
+    Row(
+        Modifier.fillMaxWidth().padding(top = 2.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (!pref.isDefault) {
+            Pill("恢复默认", icons.Refresh, compact = true) {
+                l.updateEmbyLibraryDisplayPref(EmbyLibraryDisplayPref())
+            }
+        } else {
+            Spacer(Modifier.width(1.dp))
+        }
+        Pill("完成", icons.Check, white = true, compact = true) {
+            l.cancel()
+        }
     }
 }

@@ -2,9 +2,12 @@ package dev.njzy.purevideo.ui
 
 import dev.njzy.purevideo.core.source.Dan
 import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.atan
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.tanh
 
 /**
  * Exact fitted video screen rectangle centered inside the available playback window.
@@ -177,28 +180,46 @@ fun computeFittedVideoRect(
 
 /**
  * Computes the concave Y-axis inward yaw angle (degrees, non-negative) for the left (`+yaw`) and
- * right (`-yaw`) spatial wings based on the actual fitted video width (`dp`).
+ * right (`-yaw`) spatial wings based on real viewing-distance geometry (`~1.76 m` sightline to the
+ * side wing center outside the fitted video edge) with a `C¹`-smooth ergonomic shoulder capping
+ * ultrawide screens softly at `28°`:
  *
- * - Widescreen (`>= 1450 dp`): preserves the full `16°` theater wrap since screen edges sit far
- *   from the center of gaze.
- * - Square / 4:3 (`950..1100 dp`): transitions smoothly through `~8.4°..10.7°`.
- * - Narrow portrait (`<= 650 dp`): flattens to `<= 3.8°` (`<= 520 dp` approaches `0°..1.8°`) so
- *   wings stay nearly front-facing instead of folding inward like book covers.
+ * - Non-positive / `NaN` / `-∞`: safely returns `0°`.
+ * - Narrow portrait (`500..650 dp`): stays gently wrapped at **`12.2°..14.5°`** (never flat).
+ * - 4:3 / squarish (`~960 dp`): wraps naturally at **`~19.1°`**.
+ * - Standard 16:9 (`1280 dp`): wraps at **`~23.3°`**.
+ * - Default cinema 16:9 (`1600 dp`): wraps at **`~25.9°`**.
+ * - Ultrawide (`>= 1900 dp` / `+∞`): softly approaches and caps at **`28°`**.
  */
 fun computeSideWingYawDegrees(videoWidthDp: Float): Float {
     if (videoWidthDp.isNaN() || videoWidthDp <= 0f) return 0f
-    if (videoWidthDp == Float.POSITIVE_INFINITY) return 16f
-    val t = ((videoWidthDp - 400f) / (1450f - 400f)).coerceIn(0f, 1f)
-    return t * 16f
+    if (videoWidthDp == Float.POSITIVE_INFINITY) return 28f
+    val wingCenterOffsetDp = videoWidthDp * 0.5f + 130f
+    val viewDistanceDp = 1760f
+    val rawDeg = (atan(wingCenterOffsetDp.toDouble() / viewDistanceDp.toDouble()) * (180.0 / PI)).toFloat()
+    val kneeDeg = 19.5f
+    val maxDeg = 28f
+    val shaped =
+        if (rawDeg <= kneeDeg) {
+            rawDeg
+        } else {
+            val span = (maxDeg - kneeDeg).toDouble()
+            (kneeDeg + span * tanh((rawDeg - kneeDeg).toDouble() / span)).toFloat()
+        }
+    return shaped.coerceIn(12f, maxDeg)
 }
 
 /**
- * Computes the shared height (dp) for left and right spatial wings so both wings remain visually
- * matched in height:
- * - Widescreen (`videoWidthDp >= 760 dp`, e.g. 16:9 / 2.39:1 / 4:3): exact `[440, 580] dp` clamp.
- * - Narrow / portrait (`videoWidthDp < 760 dp`): smoothly caps max height to `540 dp` and reserves
- *   vertical clearance inside the video bottom edge (`>= 24 dp`, floored at `320 dp`) so wings
- *   never tower past the comfortable gaze band or collide with the wider `600 dp` bottom bar.
+ * Computes the shared dynamic height (dp) for left and right spatial wings so both wings scale
+ * naturally in proportion with the current cinema screen height instead of looking stubby on large
+ * screens:
+ * - Widescreen (`videoWidthDp >= 760 dp`): tracks **`84%`** of `videoHeightDp`, clamped gently to
+ *   `[440, 840] dp` (e.g. `1280×720` -> `605 dp`, `1600×900` -> `756 dp`, `1600×670` (2.39:1) ->
+ *   `563 dp`, `1920×1080` -> `840 dp`), leaving graceful symmetric top/bottom breathing margin.
+ * - Narrow / portrait (`videoWidthDp < 760 dp`): smoothly blends height ratio (`84% -> 74%`),
+ *   ceiling (`840 -> 680 dp`), and floor (`440 -> 320 dp`) while always reserving `>= 24 dp`
+ *   vertical clearance inside the video bottom edge so wings never collide with the wider
+ *   `600..640 dp` bottom control bar.
  */
 fun computeSideWingHeightDp(
     videoHeightDp: Float,
@@ -212,12 +233,14 @@ fun computeSideWingHeightDp(
             else -> videoWidthDp
         }
     val narrowFactor = ((760f - safeW) / (760f - 650f)).coerceIn(0f, 1f)
-    val maxHeight = 580f - 40f * narrowFactor
+    val heightFraction = 0.84f - 0.10f * narrowFactor
+    val maxHeight = 840f - 160f * narrowFactor
     val minHeight = 440f - 120f * narrowFactor
-    val clearanceInset = 48f * narrowFactor
+    val clearanceInset = 44f + 4f * narrowFactor
     val clearanceCap = (videoHeightDp - clearanceInset).coerceAtLeast(minHeight)
     val effectiveMax = min(maxHeight, clearanceCap)
-    return videoHeightDp.coerceIn(minHeight, effectiveMax)
+    val target = videoHeightDp * heightFraction
+    return target.coerceIn(minHeight, effectiveMax)
 }
 
 /**
@@ -252,7 +275,7 @@ data class PlayerAugmentOffsets(
     val rightDrawerOffsetX: Float,
     val leftWingOffsetX: Float,
     val sidePanelHeight: Float,
-    val sideWingYawDegrees: Float = 16f,
+    val sideWingYawDegrees: Float = 26f,
 )
 
 fun computePlayerAugmentOffsets(

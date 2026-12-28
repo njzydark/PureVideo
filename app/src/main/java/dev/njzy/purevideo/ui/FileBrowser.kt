@@ -2,6 +2,9 @@ package dev.njzy.purevideo.ui
 
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween as composeTween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -16,15 +19,23 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -37,6 +48,7 @@ import com.pico.spatial.ui.foundation.hover.SpatialHoverEffectGroup
 import com.pico.spatial.ui.foundation.hover.spatialHoverEffect
 import com.pico.spatial.ui.foundation.hover.spatialHoverEffectGroup
 import com.pico.spatial.ui.foundation.hover.tween
+import com.pico.spatial.ui.foundation.layout.zOffset
 import dev.njzy.purevideo.core.model.Entry
 import dev.njzy.purevideo.core.model.FileViewMode
 import dev.njzy.purevideo.core.offline.OfflineTask
@@ -119,6 +131,62 @@ internal fun shouldTriggerAutoLoadMore(
 internal fun computePullIndicatorProgress(pullPx: Float, triggerPx: Float): Float {
     if (!pullPx.isFinite() || !triggerPx.isFinite() || triggerPx <= 1f) return 0f
     return (pullPx / triggerPx).coerceIn(0f, 1f)
+}
+
+/**
+ * Pure JVM rubber-band damping displacement (dp) for the content wall during spatial overscroll:
+ * smoothly yields downward with increasing resistance and hard-caps at [maxOffsetDp] (`34 dp`)
+ * so cards never clip or collide with the top navigation islands.
+ */
+internal fun computePullRubberBandOffsetDp(
+    pullPx: Float,
+    maxPullPx: Float,
+    maxOffsetDp: Float = 34f,
+): Float {
+    if (!pullPx.isFinite() || !maxPullPx.isFinite() || !maxOffsetDp.isFinite()) return 0f
+    if (pullPx <= 0f || maxPullPx <= 1f || maxOffsetDp <= 0f) return 0f
+    val u = (pullPx / maxPullPx).coerceIn(0f, 1f)
+    return maxOffsetDp * ((1.55f * u) / (1f + 0.55f * u))
+}
+
+/**
+ * Pure JVM subtle spatial depth-retreat scale (`1.000 -> 0.990`) for the content wall as the
+ * foreground optical glass orb emerges along `+Z`.
+ */
+internal fun computePullContentRetreatScale(
+    progress: Float,
+    minScale: Float = 0.990f,
+): Float {
+    if (!progress.isFinite() || !minScale.isFinite()) return 1f
+    val p = progress.coerceIn(0f, 1f)
+    val clampedMin = minScale.coerceIn(0.95f, 1f)
+    val eased = 1f - (1f - p) * (1f - p)
+    return 1f - (1f - clampedMin) * eased
+}
+
+/**
+ * Pure JVM stereoscopic `+Z` elevation (dp) for the floating `44×44 dp` optical refresh orb:
+ * - Pulling: rises smoothly along `+Z` from `0 dp` to `+28 dp` as progress approaches trigger.
+ * - Refreshing: hovers steadily in foreground depth at `+24 dp`.
+ */
+internal fun computePullOrbZOffsetDp(
+    progress: Float,
+    isRefreshing: Boolean,
+): Float {
+    if (isRefreshing) return 24f
+    if (!progress.isFinite() || progress <= 0f) return 0f
+    val p = progress.coerceIn(0f, 1f)
+    val eased = 1f - (1f - p) * (1f - p)
+    return 28f * eased
+}
+
+/** Pure JVM physical icon rotation (degrees) driven continuously by pull displacement. */
+internal fun computePullOrbIconRotationDeg(
+    pullPx: Float,
+    triggerPx: Float,
+): Float {
+    if (!pullPx.isFinite() || !triggerPx.isFinite() || pullPx <= 0f || triggerPx <= 1f) return 0f
+    return ((pullPx / triggerPx).coerceIn(0f, 1.5f) * 210f)
 }
 
 /** Compact smoked-glass List / Grid segmented icon toggle for SMB / WebDAV / SAF file browsers. */
@@ -515,46 +583,97 @@ internal fun FileGridCard(
 }
 
 /**
- * Spatial overscroll pull-to-refresh container using Compose NestedScrollConnection:
- * - Zero dependency on Material3; zero conflict with TopNavBar or LazyColumn scrolling.
- * - Pull down at top of Bilibili feed to reveal a floating Neutral Smoked Glass orb with smooth
- *   progress arc; release past threshold to refresh (and fetch a fresh recommendation batch).
+ * Spatial overscroll pull-to-refresh container built for PICO Space Pro stereoscopic depth:
+ * - Pure-icon `44×44 dp` neutral smoked optical glass orb emerging smoothly along `+Z` (`0 -> +28 dp`),
+ *   zero mobile-style text banners or capsules.
+ * - Physically rotating minimalist refresh icon + high-precision optical progress arc inside the orb,
+ *   single restrained elastic pop (`1.0 -> 1.12 -> 1.0`) + crisp spatial detent tick upon crossing trigger.
+ * - Smooth rubber-band content wall damping (max `34 dp`) + subtle depth-retreat scale (`1.0 -> 0.990`),
+ *   settling cleanly with a zero-overshoot spring (`Spring.DampingRatioNoBouncy`) and zero conflict
+ *   with `LazyColumn` scrolling or `TopNavBar` hover rays.
  */
 @Composable
 internal fun SpatialPullToRefreshBox(
     enabled: Boolean,
     isRefreshing: Boolean,
-    refreshLabel: String,
+    refreshLabel: String = "",
     onRefresh: () -> Unit,
     modifier: Modifier = Modifier,
     content: @Composable BoxScope.() -> Unit,
 ) {
+    val ctx = LocalContext.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val triggerPx = with(density) { 82.dp.toPx() }
-    val maxPullPx = with(density) { 126.dp.toPx() }
-    val restPx = with(density) { 56.dp.toPx() }
+    val maxPullPx = with(density) { 128.dp.toPx() }
     val pullAnim = remember { Animatable(0f) }
+    val popScaleAnim = remember { Animatable(1f) }
+    var thresholdCrossed by remember { mutableStateOf(false) }
+
     val liveEnabled by rememberUpdatedState(enabled)
     val liveRefreshing by rememberUpdatedState(isRefreshing)
     val liveOnRefresh by rememberUpdatedState(onRefresh)
 
-    LaunchedEffect(isRefreshing) {
-        if (isRefreshing) {
-            pullAnim.animateTo(restPx, composeTween(180, easing = FastOutSlowInEasing))
-        } else {
-            pullAnim.animateTo(0f, composeTween(220, easing = FastOutSlowInEasing))
+    val refreshingPresence by
+        animateFloatAsState(
+            targetValue = if (enabled && isRefreshing) 1f else 0f,
+            animationSpec =
+                spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessMediumLow,
+                ),
+            label = "pullOrbRefreshingPresence",
+        )
+
+    // Smoothly rebound pull displacement whenever refreshing toggles or pull feature disables
+    LaunchedEffect(isRefreshing, enabled) {
+        if (!enabled || isRefreshing) {
+            thresholdCrossed = false
+            if (pullAnim.value > 0.5f) {
+                pullAnim.animateTo(
+                    0f,
+                    spring(
+                        dampingRatio = Spring.DampingRatioNoBouncy,
+                        stiffness = Spring.StiffnessMediumLow,
+                    ),
+                )
+            }
+        }
+    }
+
+    val pullPx = pullAnim.value
+    val progress = computePullIndicatorProgress(pullPx, triggerPx)
+
+    // Trigger one restrained elastic pop (1.0 -> 1.12 -> 1.0) and crisp spatial detent tick when crossing threshold
+    LaunchedEffect(progress, enabled, isRefreshing) {
+        if (!enabled || isRefreshing) {
+            thresholdCrossed = false
+            return@LaunchedEffect
+        }
+        if (progress >= 0.99f && !thresholdCrossed) {
+            thresholdCrossed = true
+            SpatialSoundEngine.play(ctx, SpatialSoundKind.PORTAL_FOCUS_TICK)
+            popScaleAnim.snapTo(1f)
+            popScaleAnim.animateTo(1.12f, composeTween(110, easing = FastOutSlowInEasing))
+            popScaleAnim.animateTo(
+                1f,
+                spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessMedium,
+                ),
+            )
+        } else if (progress < 0.72f && thresholdCrossed) {
+            thresholdCrossed = false
         }
     }
 
     val nestedConnection =
-        remember(triggerPx, maxPullPx, restPx) {
+        remember(triggerPx, maxPullPx) {
             object : NestedScrollConnection {
                 override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                     if (!liveEnabled || liveRefreshing || source != NestedScrollSource.UserInput) {
                         return Offset.Zero
                     }
-                    // Consume upward scroll back toward 0 while indicator is currently pulled open
                     if (available.y < 0f && pullAnim.value > 0.5f) {
                         val next = (pullAnim.value + available.y * 0.55f).coerceAtLeast(0f)
                         val consumedY = (next - pullAnim.value) / 0.55f
@@ -581,15 +700,26 @@ internal fun SpatialPullToRefreshBox(
                 }
 
                 override suspend fun onPreFling(available: Velocity): Velocity {
-                    if (!liveEnabled) return Velocity.Zero
-                    if (liveRefreshing) return Velocity.Zero
+                    if (!liveEnabled || liveRefreshing) return Velocity.Zero
                     val cur = pullAnim.value
                     if (cur >= triggerPx) {
                         liveOnRefresh()
-                        pullAnim.animateTo(restPx, composeTween(180, easing = FastOutSlowInEasing))
+                        pullAnim.animateTo(
+                            0f,
+                            spring(
+                                dampingRatio = Spring.DampingRatioNoBouncy,
+                                stiffness = Spring.StiffnessMediumLow,
+                            ),
+                        )
                         return Velocity(0f, available.y)
                     } else if (cur > 0.5f) {
-                        pullAnim.animateTo(0f, composeTween(200, easing = FastOutSlowInEasing))
+                        pullAnim.animateTo(
+                            0f,
+                            spring(
+                                dampingRatio = Spring.DampingRatioNoBouncy,
+                                stiffness = Spring.StiffnessMediumLow,
+                            ),
+                        )
                         return Velocity(0f, available.y)
                     }
                     return Velocity.Zero
@@ -597,55 +727,189 @@ internal fun SpatialPullToRefreshBox(
             }
         }
 
+    val contentOffsetDp =
+        if (enabled && pullPx > 0.5f) computePullRubberBandOffsetDp(pullPx, maxPullPx, maxOffsetDp = 34f)
+        else 0f
+    val contentScale =
+        if (enabled && pullPx > 0.5f) computePullContentRetreatScale(progress, minScale = 0.990f)
+        else 1f
+
     Box(modifier.nestedScroll(nestedConnection)) {
-        content()
-        val pullPx = pullAnim.value
-        if (enabled && (isRefreshing || pullPx > 4f)) {
-            val progress = computePullIndicatorProgress(pullPx, triggerPx)
-            val offsetYDp = with(density) { (pullPx * 0.62f).coerceIn(6f, 68f).toDp() }
-            val readyToRelease = progress >= 0.98f
-            val hintText =
-                when {
-                    isRefreshing -> "正在刷新…"
-                    readyToRelease -> "松手$refreshLabel"
-                    else -> "下拉$refreshLabel"
-                }
-            Row(
+        Box(
+            Modifier.fillMaxSize().graphicsLayer {
+                translationY = with(density) { contentOffsetDp.dp.toPx() }
+                scaleX = contentScale
+                scaleY = contentScale
+                transformOrigin = TransformOrigin(0.5f, 0f)
+            }
+        ) {
+            content()
+        }
+
+        val showOrb = enabled && (pullPx > 2f || refreshingPresence > 0.01f)
+        if (showOrb) {
+            val pullAlpha = (progress * 1.45f).coerceIn(0f, 1f)
+            val orbAlpha = maxOf(pullAlpha, refreshingPresence).coerceIn(0f, 1f)
+            val pullZDp = computePullOrbZOffsetDp(progress, isRefreshing = false)
+            val orbZDp = maxOf(pullZDp, 24f * refreshingPresence)
+            val orbTopDp =
+                maxOf(
+                    (6f + contentOffsetDp * 0.52f).coerceIn(6f, 24f),
+                    16f * refreshingPresence,
+                ).dp
+            val baseScale =
+                maxOf(
+                    0.78f + 0.22f * progress,
+                    0.82f + 0.18f * refreshingPresence,
+                )
+            val finalScale = baseScale * popScaleAnim.value
+            val iconRotationDeg = computePullOrbIconRotationDeg(pullPx, triggerPx)
+            val ready = !isRefreshing && progress >= 0.98f
+            val orbA11y = refreshLabel.ifBlank { "刷新" }
+
+            // 72x72 outer zOffset layer reserves >=11dp padding around the 44dp orb so the subtle
+            // ambient depth shadow and 1.12x elastic threshold pop are never clipped by PICO zOffset.
+            Box(
                 Modifier.align(Alignment.TopCenter)
-                    .padding(top = offsetYDp)
-                    .graphicsLayer { alpha = if (isRefreshing) 1f else (progress * 1.4f).coerceIn(0f, 1f) }
-                    .obsidianGlass(CircleShape, PVColors.hudCapsuleGradient)
-                    .padding(start = 10.dp, end = 14.dp, top = 7.dp, bottom = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    .padding(top = orbTopDp)
+                    .size(72.dp)
+                    .zOffset { orbZDp.dp.toPx() }
+                    .semantics { contentDescription = orbA11y },
+                contentAlignment = Alignment.Center,
             ) {
-                if (isRefreshing) {
-                    CometSpinner(size = 18.dp, strokeWidth = 2.dp)
-                } else {
-                    Canvas(Modifier.size(18.dp)) {
-                        val strokePx = 2.dp.toPx()
-                        drawCircle(
-                            color = Color.White.copy(alpha = 0.16f),
-                            style = Stroke(width = strokePx),
-                        )
-                        drawArc(
-                            color = if (readyToRelease) PVColors.accent else Color.White.copy(alpha = 0.90f),
-                            startAngle = -90f,
-                            sweepAngle = 360f * progress,
-                            useCenter = false,
-                            style = Stroke(width = strokePx, cap = StrokeCap.Round),
+                // Soft neutral ambient depth shadow & subtle silver mist (zero garish neon ring)
+                Canvas(
+                    Modifier.size(64.dp).graphicsLayer {
+                        alpha = orbAlpha * (if (ready || isRefreshing) 0.86f else 0.54f)
+                        scaleX = finalScale
+                        scaleY = finalScale
+                    }
+                ) {
+                    drawCircle(
+                        brush =
+                            Brush.radialGradient(
+                                0.00f to Color.Black.copy(alpha = 0.28f),
+                                0.62f to Color.White.copy(alpha = if (ready) 0.14f else 0.07f),
+                                1.00f to Color.Transparent,
+                            )
+                    )
+                }
+
+                // 44x44 deep-space neutral smoked crystal optical glass orb
+                val orbRim =
+                    remember(ready) {
+                        Brush.verticalGradient(
+                            0.0f to Color.White.copy(alpha = if (ready) 0.56f else 0.36f),
+                            0.42f to Color.White.copy(alpha = if (ready) 0.22f else 0.13f),
+                            1.0f to Color.White.copy(alpha = 0.06f),
                         )
                     }
+                val orbFill =
+                    remember {
+                        Brush.verticalGradient(
+                            0.0f to Color(0xDC111319),
+                            1.0f to Color(0xEB07080C),
+                        )
+                    }
+                Box(
+                    Modifier.size(44.dp)
+                        .graphicsLayer {
+                            alpha = orbAlpha
+                            scaleX = finalScale
+                            scaleY = finalScale
+                        }
+                        .clip(CircleShape)
+                        .background(orbFill)
+                        .border(0.75.dp, orbRim, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (isRefreshing || (refreshingPresence > 0.25f && pullPx <= 2f)) {
+                        CometSpinner(size = 20.dp, strokeWidth = 2.05.dp)
+                    } else {
+                        // Single unified monochrome luminous comet refresh arc (20dp, matching CometSpinner
+                        // 1:1 on handoff) + precision tangent chevron tip — zero competing double rings.
+                        Canvas(Modifier.size(28.dp)) {
+                            val strokePx = 2.05.dp.toPx()
+                            val arcDia = 20.dp.toPx()
+                            val radius = arcDia * 0.5f
+                            val topLeft = Offset((size.width - arcDia) * 0.5f, (size.height - arcDia) * 0.5f)
+                            val arcSize = Size(arcDia, arcDia)
+                            val cx = size.width * 0.5f
+                            val cy = size.height * 0.5f
+
+                            // Whisper-soft circular glass groove
+                            drawCircle(
+                                color = Color.White.copy(alpha = 0.11f),
+                                radius = radius,
+                                center = Offset(cx, cy),
+                                style = Stroke(width = strokePx * 0.85f),
+                            )
+
+                            val sweepDeg = (268f * progress).coerceIn(0f, 268f)
+                            if (sweepDeg > 4f) {
+                                val headBrightness = if (ready) 0.98f else (0.64f + 0.32f * progress)
+                                // Rotate the entire comet sweep smoothly with pull displacement
+                                rotate(degrees = -90f + iconRotationDeg * 0.72f, pivot = Offset(cx, cy)) {
+                                    val sweepFrac = (sweepDeg / 360f).coerceIn(0.02f, 0.98f)
+                                    drawArc(
+                                        brush =
+                                            Brush.sweepGradient(
+                                                0.00f to Color.White.copy(alpha = 0.05f),
+                                                (sweepFrac * 0.45f) to Color.White.copy(alpha = headBrightness * 0.38f),
+                                                sweepFrac to Color.White.copy(alpha = headBrightness),
+                                                1.00f to Color.Transparent,
+                                                center = Offset(cx, cy),
+                                            ),
+                                        startAngle = 0f,
+                                        sweepAngle = sweepDeg,
+                                        useCenter = false,
+                                        topLeft = topLeft,
+                                        size = arcSize,
+                                        style = Stroke(width = strokePx, cap = StrokeCap.Round),
+                                    )
+
+                                    // Crisp tangent chevron tip mounted cleanly on the leading head of the arc
+                                    val endRad = Math.toRadians(sweepDeg.toDouble())
+                                    val hx = cx + (radius * kotlin.math.cos(endRad)).toFloat()
+                                    val hy = cy + (radius * kotlin.math.sin(endRad)).toFloat()
+                                    val tx = (-kotlin.math.sin(endRad)).toFloat()
+                                    val ty = kotlin.math.cos(endRad).toFloat()
+                                    val nx = kotlin.math.cos(endRad).toFloat()
+                                    val ny = kotlin.math.sin(endRad).toFloat()
+                                    val armLen = 3.5.dp.toPx()
+                                    val tip = Offset(hx + tx * (armLen * 0.26f), hy + ty * (armLen * 0.26f))
+                                    val wingOuter =
+                                        Offset(
+                                            hx - tx * armLen + nx * (armLen * 0.68f),
+                                            hy - ty * armLen + ny * (armLen * 0.68f),
+                                        )
+                                    val wingInner =
+                                        Offset(
+                                            hx - tx * armLen - nx * (armLen * 0.68f),
+                                            hy - ty * armLen - ny * (armLen * 0.68f),
+                                        )
+                                    val tipAlpha = (progress * 1.6f).coerceIn(0f, 1f) * headBrightness
+                                    val chevronPath =
+                                        Path().apply {
+                                            moveTo(wingOuter.x, wingOuter.y)
+                                            lineTo(tip.x, tip.y)
+                                            lineTo(wingInner.x, wingInner.y)
+                                        }
+                                    drawPath(
+                                        path = chevronPath,
+                                        color = Color.White.copy(alpha = tipAlpha),
+                                        style =
+                                            Stroke(
+                                                width = strokePx * 0.90f,
+                                                cap = StrokeCap.Round,
+                                                join = StrokeJoin.Round,
+                                            ),
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
-                PVText(
-                    hintText,
-                    style =
-                        PicoTheme.typography.labelMedium.copy(
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                        ),
-                    color = if (readyToRelease && !isRefreshing) PVColors.accent else Color.White.copy(alpha = 0.90f),
-                )
             }
         }
     }

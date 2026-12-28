@@ -71,7 +71,15 @@ import dev.njzy.purevideo.core.source.bili.parseBiliLiveAreaList
 import dev.njzy.purevideo.core.source.bili.parseBiliLiveDanmuInfo
 import dev.njzy.purevideo.core.source.bili.parseBiliLivePlayInfo
 import dev.njzy.purevideo.core.source.bili.parseBiliLiveRoomList
+import dev.njzy.purevideo.core.source.bili.buildBiliPgcIndexResultParams
+import dev.njzy.purevideo.core.source.bili.countActivePgcIndexFilters
+import dev.njzy.purevideo.core.source.bili.decodePgcIndexFilterId
+import dev.njzy.purevideo.core.source.bili.encodePgcIndexFilterId
+import dev.njzy.purevideo.core.source.bili.formatPgcIndexOptionLabel
+import dev.njzy.purevideo.core.source.bili.parseBiliPgcIndexCondition
 import dev.njzy.purevideo.core.source.bili.parseBiliPgcIndexResult
+import dev.njzy.purevideo.core.source.bili.partitionPgcIndexFilterGroups
+import dev.njzy.purevideo.core.source.bili.resolveDefaultPgcIndexOrder
 import dev.njzy.purevideo.core.source.bili.parseBiliPopularList
 import dev.njzy.purevideo.core.source.bili.parseBiliProfileHeader
 import dev.njzy.purevideo.core.source.bili.parseBiliSearchAllV2
@@ -241,7 +249,12 @@ import dev.njzy.purevideo.ui.foldDanmakuStream
 import dev.njzy.purevideo.ui.addSearchHistoryTerm
 import dev.njzy.purevideo.ui.computeEffectiveVolumeStep
 import dev.njzy.purevideo.ui.computeFileGridColumns
+import dev.njzy.purevideo.ui.computePullContentRetreatScale
 import dev.njzy.purevideo.ui.computePullIndicatorProgress
+import dev.njzy.purevideo.ui.computePullOrbIconRotationDeg
+import dev.njzy.purevideo.ui.computePullOrbZOffsetDp
+import dev.njzy.purevideo.ui.computePullRubberBandOffsetDp
+import dev.njzy.purevideo.ui.normalizeVideoDescription
 import dev.njzy.purevideo.ui.detectActiveSkipSegment
 import dev.njzy.purevideo.ui.detectFileBadges
 import dev.njzy.purevideo.ui.formatDisplayFileName
@@ -10251,5 +10264,257 @@ class CoreTest {
         assertEquals(512f, dev.njzy.purevideo.ui.resolveBiliCommentsSheetWidthDp(600f), 0.01f)
         assertEquals(460f, dev.njzy.purevideo.ui.resolveBiliCommentsSheetWidthDp(480f), 0.01f)
         assertEquals(360f, dev.njzy.purevideo.ui.resolveBiliCommentsSheetContentHeightDp(480f), 0.01f)
+    }
+
+    @Test
+    fun spatialPullToRefreshOrbPhysicsRubberBandScaleAndZDepth() {
+        // Rubber-band content wall displacement: monotonic, capped at 34dp, safe on invalid inputs
+        assertEquals(0f, computePullRubberBandOffsetDp(0f, 128f), 1e-5f)
+        assertEquals(0f, computePullRubberBandOffsetDp(-20f, 128f), 1e-5f)
+        assertEquals(0f, computePullRubberBandOffsetDp(Float.NaN, 128f), 1e-5f)
+        val midOffset = computePullRubberBandOffsetDp(64f, 128f, maxOffsetDp = 34f)
+        val maxOffset = computePullRubberBandOffsetDp(128f, 128f, maxOffsetDp = 34f)
+        val overOffset = computePullRubberBandOffsetDp(300f, 128f, maxOffsetDp = 34f)
+        assertTrue("Mid rubber-band offset should yield faster than linear half ($midOffset)", midOffset > 17f && midOffset < 26f)
+        assertEquals(34f, maxOffset, 0.01f)
+        assertEquals(34f, overOffset, 0.01f)
+
+        // Subtle content depth-retreat scale: 1.000 -> 0.990
+        assertEquals(1f, computePullContentRetreatScale(0f), 1e-5f)
+        assertEquals(1f, computePullContentRetreatScale(Float.NaN), 1e-5f)
+        assertEquals(0.990f, computePullContentRetreatScale(1f), 1e-5f)
+        val midScale = computePullContentRetreatScale(0.5f)
+        assertTrue("Mid retreat scale should stay in (0.990, 1.000), got $midScale", midScale in 0.990f..0.999f)
+
+        // Stereoscopic +Z orb emergence: 0 -> +28dp pulling, steady +24dp while refreshing
+        assertEquals(0f, computePullOrbZOffsetDp(0f, isRefreshing = false), 1e-5f)
+        assertEquals(0f, computePullOrbZOffsetDp(Float.NaN, isRefreshing = false), 1e-5f)
+        assertEquals(28f, computePullOrbZOffsetDp(1f, isRefreshing = false), 1e-4f)
+        assertEquals(24f, computePullOrbZOffsetDp(0f, isRefreshing = true), 1e-4f)
+        assertEquals(24f, computePullOrbZOffsetDp(0.5f, isRefreshing = true), 1e-4f)
+
+        // Continuous physical icon rotation
+        assertEquals(0f, computePullOrbIconRotationDeg(0f, 82f), 1e-5f)
+        assertEquals(0f, computePullOrbIconRotationDeg(Float.NaN, 82f), 1e-5f)
+        assertEquals(210f, computePullOrbIconRotationDeg(82f, 82f), 0.01f)
+        assertTrue(computePullOrbIconRotationDeg(123f, 82f) > 210f)
+    }
+
+    @Test
+    fun biliPgcIndexConditionParsingParamBuildingAndMultiFilterCodec() {
+        val movieCondJson =
+            JSONObject(
+                """{
+                    "order": [
+                        {"field": "2", "name": "播放数量", "sort": "0,1"},
+                        {"field": "0", "name": "更新时间", "sort": "0,1"},
+                        {"field": "4", "name": "最高评分", "sort": "0"}
+                    ],
+                    "filter": [
+                        {"field": "area", "name": "地区", "values": [{"keyword": "-1", "name": "全部"}, {"keyword": "1", "name": "中国大陆"}, {"keyword": "3", "name": "美国"}]},
+                        {"field": "style_id", "name": "风格", "values": [{"keyword": "-1", "name": "全部"}, {"keyword": "10050", "name": "剧情"}]},
+                        {"field": "release_date", "name": "年份", "values": [{"keyword": "-1", "name": "全部"}, {"keyword": "[2025-01-01 00:00:00,2026-01-01 00:00:00)", "name": "2025"}]},
+                        {"field": "season_status", "name": "付费", "values": [{"keyword": "-1", "name": "全部"}, {"keyword": "1", "name": "免费"}, {"keyword": "4,6", "name": "大会员"}]}
+                    ]
+                }"""
+            )
+        val movieCond = parseBiliPgcIndexCondition(movieCondJson, seasonType = 2)
+        assertEquals(3, movieCond.orders.size)
+        assertEquals(4, movieCond.filters.size)
+        assertEquals("2", resolveDefaultPgcIndexOrder(2, movieCond))
+        assertEquals("3", resolveDefaultPgcIndexOrder(1, null))
+        assertEquals("3", resolveDefaultPgcIndexOrder(4, null))
+        assertEquals("2", resolveDefaultPgcIndexOrder(2, null))
+        assertEquals("2", resolveDefaultPgcIndexOrder(3, null))
+        assertEquals("2", resolveDefaultPgcIndexOrder(5, null))
+
+        // Option labels turn "-1"/"全部" into dimension-qualified titles ("全部地区", "全部年份", etc.)
+        assertEquals("全部地区", formatPgcIndexOptionLabel("地区", BiliPgcIndexFilterValue("-1", "全部")))
+        assertEquals("中国大陆", formatPgcIndexOptionLabel("地区", BiliPgcIndexFilterValue("1", "中国大陆")))
+
+        // <=5 dimensions keep all rows primary with zero overflow
+        val (moviePrimary, movieExtra) = partitionPgcIndexFilterGroups(movieCond.filters)
+        assertEquals(4, moviePrimary.size)
+        assertTrue(movieExtra.isEmpty())
+
+        // >5 dimensions (e.g. Bangumi 9 dims) prioritize 4 core dimensions & fold the rest into extra
+        val bangumiGroups =
+            listOf(
+                BiliPgcIndexFilterGroup("season_version", "类型", listOf(BiliPgcIndexFilterValue("-1", "全部"))),
+                BiliPgcIndexFilterGroup("spoken_language_type", "配音", listOf(BiliPgcIndexFilterValue("-1", "全部"))),
+                BiliPgcIndexFilterGroup("area", "地区", listOf(BiliPgcIndexFilterValue("-1", "全部"))),
+                BiliPgcIndexFilterGroup("is_finish", "状态", listOf(BiliPgcIndexFilterValue("-1", "全部"))),
+                BiliPgcIndexFilterGroup("copyright", "版权", listOf(BiliPgcIndexFilterValue("-1", "全部"))),
+                BiliPgcIndexFilterGroup("season_status", "付费", listOf(BiliPgcIndexFilterValue("-1", "全部"))),
+                BiliPgcIndexFilterGroup("season_month", "季度", listOf(BiliPgcIndexFilterValue("-1", "全部"))),
+                BiliPgcIndexFilterGroup("year", "年份", listOf(BiliPgcIndexFilterValue("-1", "全部"))),
+                BiliPgcIndexFilterGroup("style_id", "风格", listOf(BiliPgcIndexFilterValue("-1", "全部"))),
+            )
+        val (bgmPrimary, bgmExtra) = partitionPgcIndexFilterGroups(bangumiGroups)
+        assertEquals(listOf("area", "style_id", "year", "season_status"), bgmPrimary.map { it.field })
+        assertEquals(5, bgmExtra.size)
+
+        // Multi-condition encode / decode round-trip including bracket/space release_date & reset
+        val sel =
+            BiliPgcIndexSelection(
+                order = "4",
+                filters =
+                    mapOf(
+                        "area" to "1",
+                        "release_date" to "[2025-01-01 00:00:00,2026-01-01 00:00:00)",
+                        "style_id" to "-1",
+                    ),
+            )
+        assertEquals(3, countActivePgcIndexFilters(sel, 2, movieCond))
+        val encoded = encodePgcIndexFilterId(sel, 2, movieCond)
+        assertTrue(encoded.isNotBlank())
+        val decoded = decodePgcIndexFilterId(encoded, 2, movieCond)
+        assertEquals("4", decoded.order)
+        assertEquals("1", decoded.filters["area"])
+        assertEquals("[2025-01-01 00:00:00,2026-01-01 00:00:00)", decoded.filters["release_date"])
+        assertNull(decoded.filters["style_id"])
+
+        // Default selection encodes to empty string (clean reset state)
+        val defaultSel = decodePgcIndexFilterId("", 2, movieCond)
+        assertEquals("2", defaultSel.order)
+        assertTrue(defaultSel.filters.isEmpty())
+        assertEquals(0, countActivePgcIndexFilters(defaultSel, 2, movieCond))
+        assertEquals("", encodePgcIndexFilterId(defaultSel, 2, movieCond))
+
+        // Query param map + OkHttp url() percent-encoding for release_date range
+        val params = buildBiliPgcIndexResultParams(2, page = 2, selection = decoded, condition = movieCond, pageSize = 20)
+        assertEquals(2, params["st"])
+        assertEquals(2, params["season_type"])
+        assertEquals("4", params["order"])
+        assertEquals("1", params["area"])
+        assertEquals("-1", params["style_id"])
+        assertEquals("[2025-01-01 00:00:00,2026-01-01 00:00:00)", params["release_date"])
+        assertEquals("-1", params["season_status"])
+        assertEquals(2, params["page"])
+        val fullUrl = url("https://api.bilibili.com/pgc/season/index/result", *params.toList().toTypedArray())
+        assertTrue("Encoded URL must safely encode release_date brackets/spaces: $fullUrl", "%5B2025-01-01" in fullUrl)
+        assertTrue("Encoded URL must carry order=4: $fullUrl", "order=4" in fullUrl)
+    }
+
+    @Test
+    fun biliStarIconsAndDetailDescriptionNormalization() {
+        // Task 5: Star & Coin outline/filled icons exist distinctly and zone mappings route fav/bookmark to StarOutline
+        assertTrue(BiliSpatialIcons.StarOutline !== BiliSpatialIcons.StarFilled)
+        assertTrue(BiliSpatialIcons.Coin !== BiliSpatialIcons.CoinFilled)
+        assertEquals(BiliSpatialIcons.StarOutline, BiliSpatialIcons.iconForZone("fav"))
+        assertEquals(BiliSpatialIcons.StarOutline, BiliSpatialIcons.iconForZone("bookmark"))
+
+        // Task 6: Empty, whitespace, and Bilibili "-" placeholder collapse cleanly to ""
+        assertEquals("", normalizeVideoDescription(null))
+        assertEquals("", normalizeVideoDescription(""))
+        assertEquals("", normalizeVideoDescription("   \n\t  "))
+        assertEquals("", normalizeVideoDescription("-"))
+        assertEquals("", normalizeVideoDescription("  - \r\n "))
+        assertEquals("第一行\n第二行", normalizeVideoDescription("  第一行\r\n第二行  "))
+        assertEquals("- 开头说明", normalizeVideoDescription(" - 开头说明 "))
+    }
+
+    @Test
+    fun embyLibraryDisplayPrefCodecOrderingHidingNewViewsAndReset() {
+        val rawViews =
+            listOf(
+                NavigationNode("v_mov", "电影", "movies"),
+                NavigationNode("v_tv", "剧集", "tvshows"),
+                NavigationNode("v_anime", "动漫", "tvshows"),
+                NavigationNode("v_doc", "纪录片", "movies"),
+                NavigationNode("v_box", "合集", "boxsets"),
+            )
+
+        // Default & malformed JSON tolerance
+        assertEquals(EmbyLibraryDisplayPref(), parseEmbyLibraryDisplayPref(""))
+        assertEquals(EmbyLibraryDisplayPref(), parseEmbyLibraryDisplayPref("not-json"))
+        assertEquals(EmbyLibraryDisplayPref(), parseEmbyLibraryDisplayPref("[]"))
+        assertEquals("", encodeEmbyLibraryDisplayPref(EmbyLibraryDisplayPref()))
+
+        // Custom order + hidden libraries + round-trip JSON codec
+        val customPref =
+            EmbyLibraryDisplayPref(
+                order = listOf("v_anime", "v_mov", "v_tv", "v_doc", "v_box", "v_anime", "  "),
+                hiddenIds = setOf("v_box", "v_doc", " "),
+            )
+        val encoded = encodeEmbyLibraryDisplayPref(customPref)
+        assertTrue(encoded.isNotBlank())
+        val decoded = parseEmbyLibraryDisplayPref(encoded)
+        assertEquals(listOf("v_anime", "v_mov", "v_tv", "v_doc", "v_box"), decoded.order)
+        assertEquals(setOf("v_box", "v_doc"), decoded.hiddenIds)
+
+        // Management list keeps ALL libraries in custom order; server-added new library auto-appends at tail
+        val rawWithNewServerView = rawViews + NavigationNode("v_4k", "4K 精选", "movies")
+        val managed = orderEmbyViewsForManagement(rawWithNewServerView, decoded)
+        assertEquals(
+            listOf("v_anime", "v_mov", "v_tv", "v_doc", "v_box", "v_4k"),
+            managed.map { it.id },
+        )
+
+        // Visible list applies custom order, filters hidden IDs, and keeps new server views visible at tail
+        val visible = applyEmbyViewPreferences(rawWithNewServerView, decoded)
+        assertEquals(listOf("v_anime", "v_mov", "v_tv", "v_4k"), visible.map { it.id })
+
+        // Hiding every library leaves TopNavBar safely retaining 首页 & 收藏
+        val hideAllPref = EmbyLibraryDisplayPref(hiddenIds = rawViews.map { it.id }.toSet())
+        val visibleWhenAllHidden = applyEmbyViewPreferences(rawViews, hideAllPref)
+        assertTrue(visibleWhenAllHidden.isEmpty())
+        val embySrc = SourceInstance(Kind.EMBY, "HomeEmby", "http://emby.local:8096", id = "e1")
+        val navTabsWhenAllHidden = dev.njzy.purevideo.ui.buildAllBrowseNavTabs(embySrc, visibleWhenAllHidden)
+        assertEquals(listOf("home", "fav"), navTabsWhenAllHidden.map { it.id })
+
+        // Resetting to default restores exact server view order and shows every view
+        val resetPref = EmbyLibraryDisplayPref()
+        assertTrue(resetPref.isDefault)
+        assertEquals(rawViews, applyEmbyViewPreferences(rawViews, resetPref))
+    }
+
+    @Test
+    fun biliDualWingsPersistenceAndLiveCompatibilityWorkCleanly() {
+        // Legacy JSON without biliDualWings defaults safely to false
+        val legacy = parseGlobalCinemaPrefsJson("""{"size":34,"biliDm":true}""")!!
+        assertFalse(legacy.biliDualWings)
+        val nullField = parseGlobalCinemaPrefsJson("""{"biliDualWings":null}""")!!
+        assertFalse(nullField.biliDualWings)
+
+        // Round-trip persistence when enabled on Bilibili, isolated from non-Bilibili sources
+        val savedFromBili = extractGlobalCinemaPrefs(Prefs(biliDualWings = true), isBili = true)
+        assertTrue(savedFromBili.biliDualWings)
+        val gson = com.google.gson.Gson()
+        val parsed = parseGlobalCinemaPrefsJson(gson.toJson(savedFromBili), gson)!!
+        assertTrue(parsed.biliDualWings)
+
+        // Applying onto Bilibili restores true; applying onto Emby/Local keeps false
+        val biliApplied = applyGlobalCinemaPrefs(Prefs(), parsed, isBili = true)
+        assertTrue(biliApplied.biliDualWings)
+        val embyApplied = applyGlobalCinemaPrefs(Prefs(), parsed, isBili = false)
+        assertFalse(embyApplied.biliDualWings)
+
+        // Editing prefs inside Emby preserves prior Bilibili biliDualWings flag
+        val savedFromEmby =
+            extractGlobalCinemaPrefs(
+                p = embyApplied.copy(envDim = 0.5f),
+                isBili = false,
+                previousBiliDualWings = parsed.biliDualWings,
+            )
+        assertTrue(savedFromEmby.biliDualWings)
+
+        // Auto-open applies strictly to Bilibili VOD (never Bilibili Live, never Emby)
+        assertTrue(shouldAutoOpenBiliDualWings(isBili = true, isLive = false, biliDualWingsPref = true))
+        assertFalse(shouldAutoOpenBiliDualWings(isBili = true, isLive = true, biliDualWingsPref = true))
+        assertFalse(shouldAutoOpenBiliDualWings(isBili = false, isLive = false, biliDualWingsPref = true))
+        assertFalse(shouldAutoOpenBiliDualWings(isBili = true, isLive = false, biliDualWingsPref = false))
+
+        // Single bottom-left toggle opens Left=详情 + Right=评论 & persists true; toggling again closes both & persists false
+        assertEquals(Triple("详情", "评论", true), resolveBiliDualWingsToggle("", ""))
+        assertEquals(Triple("详情", "评论", true), resolveBiliDualWingsToggle("", "银幕"))
+        assertEquals(Triple("详情", "评论", true), resolveBiliDualWingsToggle("弹幕流", ""))
+        assertEquals(Triple("", "", false), resolveBiliDualWingsToggle("详情", "评论"))
+        assertEquals(Triple("", "", false), resolveBiliDualWingsToggle("弹幕流", "银幕"))
+
+        // Manual wing close clears persistence only once both wings are dismissed
+        assertFalse(shouldClearBiliDualWingsOnWingClose("详情", ""))
+        assertFalse(shouldClearBiliDualWingsOnWingClose("", "评论"))
+        assertTrue(shouldClearBiliDualWingsOnWingClose("", ""))
     }
 }

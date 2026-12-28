@@ -5,6 +5,7 @@ import dev.njzy.purevideo.core.source.Failure
 import dev.njzy.purevideo.core.source.child
 import dev.njzy.purevideo.core.source.rows
 import dev.njzy.purevideo.core.source.url
+import java.util.concurrent.ConcurrentHashMap
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -101,10 +102,29 @@ class BiliFeed(
 ) {
     @Volatile private var cachedFavFolders: List<NavigationNode>? = null
     @Volatile private var cachedWeeklyNumber: Int = 0
+    private val pgcIndexConditionCache = ConcurrentHashMap<Int, BiliPgcIndexCondition>()
 
     fun clearFavCache() {
         cachedFavFolders = null
         personal.clearCaches()
+    }
+
+    private fun fetchPgcIndexCondition(st: Int): BiliPgcIndexCondition? {
+        pgcIndexConditionCache[st]?.let { return it }
+        return runCatching {
+            val raw =
+                client.pgcRaw(
+                    "season/index/condition",
+                    mapOf("season_type" to st, "type" to 1),
+                    "${BILI_HOME}anime/index/",
+                )
+            val data = raw.optJSONObject("data") ?: raw.optJSONObject("result") ?: JSONObject()
+            parseBiliPgcIndexCondition(data, seasonType = st).also { cond ->
+                if (cond.orders.isNotEmpty() || cond.filters.isNotEmpty()) {
+                    pgcIndexConditionCache[st] = cond
+                }
+            }
+        }.getOrNull()
     }
 
     private fun fetchLatestWeeklyNumber(): Int {
@@ -150,28 +170,35 @@ class BiliFeed(
             )
         }
 
-        // 3. Discover -> PGC Index Wall (`pgc_index:<season_type>`)
+        // 3. Discover -> PGC Index Wall (`pgc_index:<season_type>`) with dynamic multi-dimensional filters
         if (n.startsWith("pgc_index:")) {
             val st = n.removePrefix("pgc_index:").toIntOrNull() ?: 1
+            val condition = fetchPgcIndexCondition(st)
+            val selection = decodePgcIndexFilterId(filterId, seasonType = st, condition = condition)
+            val params =
+                buildBiliPgcIndexResultParams(
+                    seasonType = st,
+                    page = page,
+                    selection = selection,
+                    condition = condition,
+                    pageSize = 20,
+                )
             val raw =
                 client.pgcRaw(
                     "season/index/result",
-                    mapOf(
-                        "st" to st,
-                        "season_type" to st,
-                        "type" to 1,
-                        "order" to 3,
-                        "sort" to 0,
-                        "page" to page,
-                        "pagesize" to 20,
-                    ),
+                    params,
                     "${BILI_HOME}anime/index/",
                 )
             val data = raw.optJSONObject("data") ?: raw.optJSONObject("result") ?: JSONObject()
             val (entries, hasNext) = parseBiliPgcIndexResult(data)
+            val totalCount = data.optInt("total", 0)
+            val canonicalFilterId = encodePgcIndexFilterId(selection, seasonType = st, condition = condition)
             return Page(
                 sections = listOf(Section("", entries, wide = false, action = "detail", grid = true)),
                 next = hasNext,
+                total = totalCount,
+                selectedFilterId = canonicalFilterId,
+                pgcIndexCondition = condition,
             )
         }
 

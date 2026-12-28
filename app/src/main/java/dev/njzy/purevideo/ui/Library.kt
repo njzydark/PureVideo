@@ -138,6 +138,7 @@ class Frame(val node: NavigationNode, val detail: Entry? = null) {
 class Shelf(
     val source: SourceInstance,
     onCredentialsUpdated: ((String) -> Unit)? = null,
+    initialEmbyViewsPref: EmbyLibraryDisplayPref = EmbyLibraryDisplayPref(),
 ) {
     val frames =
         mutableStateListOf(
@@ -154,6 +155,8 @@ class Shelf(
             )
         )
     var nodes by mutableStateOf(listOf<NavigationNode>())
+    var rawViews by mutableStateOf(listOf<NavigationNode>())
+    var embyViewsPref by mutableStateOf(initialEmbyViewsPref)
     var sort by mutableIntStateOf(0)
     val bili by lazy { Bili(source, onCredentialsUpdated) }
 }
@@ -172,7 +175,13 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         Shelf(
             source = src,
             onCredentialsUpdated = { newSecret -> updateSourceSecret(src.id, newSecret) },
+            initialEmbyViewsPref =
+                if (src.isMediaServer) vault.readEmbyLibraryDisplayPref(src.id)
+                else EmbyLibraryDisplayPref(),
         )
+
+    private var embyHomeRefreshPending by mutableStateOf(false)
+    private var embyViewsFetchJob: Job? = null
 
     private val shelves = mutableMapOf<String, Shelf>()
     var shelf by mutableStateOf(createShelf(sources.find { it.id == vault.get("last") } ?: guest))
@@ -586,6 +595,7 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
     var retry: (() -> Unit)? = null
 
     fun cancel() {
+        val leavingViewManager = "媒体库管理" in modalStack
         val stalePrewarm = pending?.prewarmToken.orEmpty()
         job?.cancel()
         generation.next()
@@ -607,6 +617,9 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         pendingPlaySpeed = null
         if (stalePrewarm.isNotBlank()) {
             PrewarmedMvcRegistry.release(stalePrewarm)
+        }
+        if (leavingViewManager) {
+            flushPendingEmbyHomeRefresh()
         }
     }
 
@@ -679,6 +692,7 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
     }
 
     fun popModal() {
+        val leavingViewManager = sheet == "媒体库管理"
         if (!canPopModal) {
             cancel()
             return
@@ -689,6 +703,74 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         error = ""
         retry = null
         modalStack = popModalStack(modalStack)
+        if (leavingViewManager) {
+            flushPendingEmbyHomeRefresh()
+        }
+    }
+
+    fun ensureEmbyRawViewsLoaded(
+        onState: (loading: Boolean, error: String) -> Unit,
+    ) {
+        val sh = shelf
+        val src = sh.source
+        if (!src.isMediaServer) {
+            onState(false, "")
+            return
+        }
+        if (sh.rawViews.isNotEmpty()) {
+            onState(false, "")
+            return
+        }
+        embyViewsFetchJob?.cancel()
+        onState(true, "")
+        embyViewsFetchJob =
+            scope.launch {
+                try {
+                    val fetched = withContext(Dispatchers.IO) { Emby(src).views() }
+                    if (shelf === sh) {
+                        sh.rawViews = fetched
+                        sh.nodes = applyEmbyViewPreferences(fetched, sh.embyViewsPref)
+                        onState(false, "")
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (shelf === sh) {
+                        onState(false, formatTaskError(e))
+                    }
+                }
+            }
+    }
+
+    fun updateEmbyLibraryDisplayPref(nextRaw: EmbyLibraryDisplayPref) {
+        val sh = shelf
+        val src = sh.source
+        if (!src.isMediaServer) return
+        val next = sanitizeEmbyLibraryDisplayPref(nextRaw)
+        if (sh.embyViewsPref == next) return
+        sh.embyViewsPref = next
+        vault.writeEmbyLibraryDisplayPref(src.id, next)
+        if (sh.rawViews.isNotEmpty()) {
+            sh.nodes = applyEmbyViewPreferences(sh.rawViews, next)
+        }
+        embyHomeRefreshPending = true
+        // If user just hid the library they are currently viewing, pivot cleanly back to Home
+        val currentId = sh.frames.lastOrNull()?.node?.id.orEmpty()
+        if (currentId.isNotBlank() && currentId != "home" && currentId != "fav" && currentId in next.hiddenIds) {
+            sh.frames.clear()
+            sh.frames.add(Frame(NavigationNode("home", "首页")))
+        }
+    }
+
+    fun flushPendingEmbyHomeRefresh() {
+        if (!embyHomeRefreshPending) return
+        embyHomeRefreshPending = false
+        val sh = shelf
+        if (!sh.source.isMediaServer) return
+        val f = sh.frames.lastOrNull() ?: return
+        if (f.node.id == "home" && f.detail == null) {
+            if (f.page.sections.isEmpty()) load() else refresh()
+        }
     }
 
     fun dismissOrPopModal() {
@@ -945,7 +1027,7 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
                                 Kind.EMBY,
                                 Kind.JELLYFIN ->
                                     f.detail?.let { Emby(src).detail(it, f.seasonId) }
-                                        ?: Emby(src).page(id, 1, f.node.type, sortSnapshot)
+                                        ?: Emby(src).page(id, 1, f.node.type, sortSnapshot, sh.embyViewsPref)
                                 else -> {
                                     val dir = if (id == "home") src.root else id
                                     files(
@@ -960,12 +1042,23 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
                             }
                         }
                     if (frame === f && f.requestGate.isPrimaryCurrent(reqSeq)) {
-                        if (page.nodes.isNotEmpty()) sh.nodes = page.nodes
+                        if (src.isMediaServer && id == "home" && f.detail == null) {
+                            if (page.rawViews.isNotEmpty()) {
+                                sh.rawViews = page.rawViews
+                                sh.nodes = applyEmbyViewPreferences(page.rawViews, sh.embyViewsPref)
+                            } else {
+                                sh.nodes = page.nodes
+                            }
+                        } else if (page.nodes.isNotEmpty()) {
+                            sh.nodes = page.nodes
+                        }
                         f.number = 1
                         f.cursor = page.cursor
                         f.loadError = ""
                         if (page.selectedSeasonId.isNotBlank()) f.seasonId = page.selectedSeasonId
-                        if (page.selectedFilterId.isNotBlank()) f.filterId = page.selectedFilterId
+                        if (page.selectedFilterId.isNotBlank() || id.startsWith("pgc_index:")) {
+                            f.filterId = page.selectedFilterId
+                        }
                         f.page = page
                         resetFrameScrollToTop(f)
                     }
@@ -1051,6 +1144,8 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
                                     profileHeader = page.profileHeader ?: f.page.profileHeader,
                                     upList = page.upList.ifEmpty { f.page.upList },
                                     liveAreas = page.liveAreas.ifEmpty { f.page.liveAreas },
+                                    pgcIndexCondition = page.pgcIndexCondition ?: f.page.pgcIndexCondition,
+                                    rawViews = page.rawViews.ifEmpty { f.page.rawViews },
                                 )
                         }
                     } catch (e: CancellationException) {
@@ -1097,7 +1192,7 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
                     Kind.EMBY,
                     Kind.JELLYFIN ->
                         f.detail?.let { Emby(src).detail(it, f.seasonId) }
-                            ?: Emby(src).page(id, 1, f.node.type, sortSnapshot)
+                            ?: Emby(src).page(id, 1, f.node.type, sortSnapshot, sh.embyViewsPref)
                     else -> {
                         val dir = if (id == "home") src.root else id
                         files(
@@ -1124,15 +1219,29 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
             },
         ) { page ->
             if (frame !== f || !f.requestGate.isPrimaryCurrent(reqSeq)) return@task
-            if (page.nodes.isNotEmpty()) sh.nodes = page.nodes
+            if (src.isMediaServer && id == "home" && f.detail == null) {
+                if (page.rawViews.isNotEmpty()) {
+                    sh.rawViews = page.rawViews
+                    sh.nodes = applyEmbyViewPreferences(page.rawViews, sh.embyViewsPref)
+                } else {
+                    sh.nodes = page.nodes
+                }
+            } else if (page.nodes.isNotEmpty()) {
+                sh.nodes = page.nodes
+            }
             f.number = 1
             f.cursor = page.cursor
             f.loadError = ""
             if (page.selectedSeasonId.isNotBlank()) f.seasonId = page.selectedSeasonId
-            if (page.selectedFilterId.isNotBlank()) f.filterId = page.selectedFilterId
+            if (page.selectedFilterId.isNotBlank() || id.startsWith("pgc_index:")) {
+                f.filterId = page.selectedFilterId
+            }
             val nextIds = page.sections.firstOrNull()?.entries.orEmpty().map { it.id }
             f.page = page
-            if (scrollToTop || (prevIds.isNotEmpty() && prevIds != nextIds)) {
+            val shouldResetScroll =
+                if (id.startsWith("pgc_index:")) scrollToTop
+                else scrollToTop || (prevIds.isNotEmpty() && prevIds != nextIds)
+            if (shouldResetScroll) {
                 resetFrameScrollToTop(f)
             }
         }
@@ -1151,7 +1260,10 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         f.filterId = filterId
         f.cursor = ""
         f.number = 1
-        load(scrollToTop = true)
+        val shouldScrollTop =
+            if (f.node.id.startsWith("pgc_index:")) f.scroll.firstVisibleItemIndex > 1
+            else true
+        load(scrollToTop = shouldScrollTop)
     }
 
     fun visit(n: NavigationNode, entry: Entry? = null, root: Boolean = false) {

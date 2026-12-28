@@ -192,8 +192,14 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
     var barIdle by mutableStateOf(false)
     var autoNextCountdownSec by mutableIntStateOf(0)
     var locked by mutableStateOf(false)
-    var panel by mutableStateOf("")
-    var leftPanel by mutableStateOf("")
+    private val initialBiliDualWings =
+        shouldAutoOpenBiliDualWings(
+            isBili = initialTarget.source.kind == Kind.BILI,
+            isLive = initialTarget.isLive,
+            biliDualWingsPref = p.biliDualWings,
+        )
+    var panel by mutableStateOf(if (initialBiliDualWings) "评论" else "")
+    var leftPanel by mutableStateOf(if (initialBiliDualWings) "详情" else "")
     var error by mutableStateOf("")
     var loading by mutableStateOf(true)
     var retrying by mutableStateOf(false)
@@ -220,6 +226,8 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
     val subReplyHasMore = mutableStateMapOf<Long, Boolean>()
     val subReplyPage = mutableStateMapOf<Long, Int>()
     val subReplyLoading = mutableStateMapOf<Long, Boolean>()
+    var biliDetailHero by mutableStateOf<Entry?>(null)
+    var biliDetailMeta by mutableStateOf<BiliVideoDetailMeta?>(null)
     var biliParts by mutableStateOf(listOf<Entry>())
     var biliSeasonTitle by mutableStateOf("")
     var biliSeasonEpisodes by mutableStateOf(listOf<Entry>())
@@ -700,8 +708,14 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
     fun onScreenTap(nowMs: Long = elapsedRealtime()) {
         if (!shouldAcceptScreenTap(nowMs, lastScreenTapAtMs)) return
         lastScreenTapAtMs = nowMs
+        val keepPersistentBiliDualWings =
+            t.source.kind == Kind.BILI &&
+                !t.isLive &&
+                p.biliDualWings &&
+                panel == "评论" &&
+                leftPanel.isNotEmpty()
         when {
-            panel.isNotEmpty() -> {
+            panel.isNotEmpty() && !keepPersistentBiliDualWings -> {
                 panel = ""
                 touch()
             }
@@ -709,6 +723,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                 leftPanel = ""
                 touch()
             }
+            keepPersistentBiliDualWings -> touch()
             locked -> touch()
             // If barIdle already let PICO compositor auto-fade the capsule after gaze left, a screen tap summons it in 1 click
             visible && barIdle && (nowMs - last) >= 5_800L -> touch()
@@ -807,18 +822,94 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         )
     }
 
-    fun panel(name: String) {
-        panel = if (panel == name && name.isNotEmpty()) "" else name
-        if (panel == "评论" && t.source.kind == Kind.BILI) {
+    fun persistBiliDualWings(enabled: Boolean) {
+        if (t.source.kind != Kind.BILI || t.isLive) return
+        if (p.biliDualWings != enabled) {
+            p = p.copy(biliDualWings = enabled)
+        }
+        val existing = l.vault.readGlobalCinemaPrefs() ?: GlobalCinemaPrefs()
+        if (existing.biliDualWings != enabled) {
+            l.vault.writeGlobalCinemaPrefs(existing.copy(biliDualWings = enabled))
+        }
+    }
+
+    fun toggleBiliDualWings() {
+        if (t.source.kind != Kind.BILI) return
+        activePopover = BottomPopover.NONE
+        if (t.isLive) {
+            leftWing(if (leftPanel.isEmpty()) "弹幕流" else "")
+            return
+        }
+        val (nextLeft, nextRight, nextPersist) = resolveBiliDualWingsToggle(leftPanel, panel)
+        leftPanel = nextLeft
+        panel = nextRight
+        persistBiliDualWings(nextPersist)
+        if (nextLeft == "详情") {
+            ensureBiliMetaLoaded()
+            ensureBiliInteractionLoaded()
+        }
+        if (nextRight == "评论") {
             ensureRepliesLoaded()
             ensureBiliInteractionLoaded()
         }
         touch()
     }
 
+    fun closeLeftWing() {
+        leftPanel = ""
+        if (
+            t.source.kind == Kind.BILI &&
+                !t.isLive &&
+                shouldClearBiliDualWingsOnWingClose(leftPanel, panel)
+        ) {
+            persistBiliDualWings(false)
+        }
+        touch()
+    }
+
+    fun closeRightPanel() {
+        panel = ""
+        if (
+            t.source.kind == Kind.BILI &&
+                !t.isLive &&
+                shouldClearBiliDualWingsOnWingClose(leftPanel, panel)
+        ) {
+            persistBiliDualWings(false)
+        }
+        touch()
+    }
+
+    fun panel(name: String) {
+        panel = if (panel == name && name.isNotEmpty()) "" else name
+        if (panel == "评论" && t.source.kind == Kind.BILI) {
+            ensureRepliesLoaded()
+            ensureBiliInteractionLoaded()
+        }
+        if (
+            panel.isEmpty() &&
+                t.source.kind == Kind.BILI &&
+                !t.isLive &&
+                shouldClearBiliDualWingsOnWingClose(leftPanel, panel)
+        ) {
+            persistBiliDualWings(false)
+        }
+        touch()
+    }
+
     fun leftWing(tab: String) {
         leftPanel = if (leftPanel == tab && tab.isNotEmpty()) "" else tab
-        if (leftPanel == "选集" && t.source.kind == Kind.BILI) ensureBiliMetaLoaded()
+        if ((leftPanel == "详情" || leftPanel == "选集") && t.source.kind == Kind.BILI) {
+            ensureBiliMetaLoaded()
+            ensureBiliInteractionLoaded()
+        }
+        if (
+            leftPanel.isEmpty() &&
+                t.source.kind == Kind.BILI &&
+                !t.isLive &&
+                shouldClearBiliDualWingsOnWingClose(leftPanel, panel)
+        ) {
+            persistBiliDualWings(false)
+        }
         touch()
     }
 
@@ -1178,6 +1269,35 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         }
     }
 
+    fun performBiliFollowCreator(mid: String) {
+        if (mid.isBlank() || !requireBiliLoggedInForInteraction() || biliInteractionBusy) return
+        val nextFollow = !biliInteraction.following
+        val action =
+            if (nextFollow) InteractionAction.FOLLOW_CREATOR
+            else InteractionAction.UNFOLLOW_CREATOR
+        val prev = biliInteraction
+        val optimistic = applyOptimisticInteraction(prev, action)
+        biliInteractionGen++
+        biliInteractionActionSeq++
+        biliInteraction = optimistic
+        biliInteractionBusy = true
+        touch()
+        l.scope.launch {
+            val res = withContext(Dispatchers.IO) { activeBili().modifyRelation(mid, nextFollow) }
+            val resolved = resolveInteractionOutcome(prev, optimistic, res, action)
+            biliInteraction = resolved
+            if (res.ok) {
+                l.updateCachedBiliInteraction(t.source.id, t.item.id, resolved)
+            }
+            emitBiliInteractionFeedback(
+                res.message.ifBlank {
+                    if (res.ok) (if (nextFollow) "已关注 UP 主" else "已取消关注") else "关注操作失败"
+                }
+            )
+            biliInteractionBusy = false
+        }
+    }
+
     fun toggleReplyLike(target: BiliReply, rootRpidForSub: Long? = null) {
         if (!requireBiliLoggedInForInteraction()) return
         if (!replyLikeInFlight.add(target.rpid)) return
@@ -1207,17 +1327,12 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
 
     fun ensureBiliMetaLoaded() {
         if (t.source.kind != Kind.BILI || biliMetaLoaded || biliMetaLoading) return
-        // PGC episodes already carry full season episodeQueue in PlaybackTarget
-        if (
+        val isPgcEp =
             (t.item.itemType == "bili_pgc_ep" || t.item.id.startsWith("ep:")) &&
                 t.episodeQueue.isNotEmpty()
-        ) {
-            biliParts = emptyList()
+        if (isPgcEp && biliSeasonEpisodes.isEmpty()) {
             biliSeasonTitle = "正片选集"
             biliSeasonEpisodes = t.episodeQueue
-            biliRelated = emptyList()
-            biliMetaLoaded = true
-            return
         }
         biliMetaLoading = true
         val item = t.item
@@ -1229,19 +1344,49 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                         withContext(Dispatchers.IO) {
                             val b = activeBili()
                             val d = runCatching { b.detail(item) }.getOrNull()
-                            val rel = runCatching { b.related(item.id) }.getOrDefault(emptyList())
+                            val embeddedRelated = d?.biliDetailMeta?.related.orEmpty()
+                            val rel =
+                                when {
+                                    embeddedRelated.isNotEmpty() -> embeddedRelated
+                                    isPgcEp -> emptyList()
+                                    else -> runCatching { b.related(item.id) }.getOrDefault(emptyList())
+                                }
                             d to rel
                         }
                     if (t.item.id == item.id) {
-                        biliParts =
-                            detailPage?.sections?.firstOrNull { it.name == "分 P" }?.entries.orEmpty()
-                        val seasonSec =
-                            detailPage?.sections?.firstOrNull {
-                                it.name != "分 P" && it.name != "UP 主" && it.entries.isNotEmpty()
+                        biliDetailHero = detailPage?.hero
+                        biliDetailMeta = detailPage?.biliDetailMeta
+                        detailPage?.biliDetailMeta?.let { dm ->
+                            val cached = l.cachedBiliInteraction(t.source.id, item.id)
+                            biliInteraction =
+                                biliInteraction.copy(
+                                    likeCount = dm.likeCount.takeIf { it > 0L } ?: biliInteraction.likeCount,
+                                    coinCount = dm.coinCount.takeIf { it > 0L } ?: biliInteraction.coinCount,
+                                    favCount = dm.favCount.takeIf { it > 0L } ?: biliInteraction.favCount,
+                                    liked = cached?.liked ?: if (biliInteractionLoadedBvid == item.id) biliInteraction.liked else dm.liked,
+                                    coins = cached?.coins ?: if (biliInteractionLoadedBvid == item.id) biliInteraction.coins else dm.coins.coerceIn(0, 2),
+                                    favorited = cached?.favorited ?: if (biliInteractionLoadedBvid == item.id) biliInteraction.favorited else dm.favorited,
+                                    following = cached?.following ?: if (biliInteractionLoadedBvid == item.id) biliInteraction.following else dm.following,
+                                )
+                        }
+                        if (isPgcEp) {
+                            biliParts = emptyList()
+                            if (biliSeasonEpisodes.isEmpty()) {
+                                biliSeasonTitle = "正片选集"
+                                biliSeasonEpisodes = t.episodeQueue
                             }
-                        biliSeasonTitle = seasonSec?.name.orEmpty()
-                        biliSeasonEpisodes = seasonSec?.entries.orEmpty()
-                        biliRelated = relList.filter { it.id != item.id }
+                            biliRelated = emptyList()
+                        } else {
+                            biliParts =
+                                detailPage?.sections?.firstOrNull { it.name == "分 P" }?.entries.orEmpty()
+                            val seasonSec =
+                                detailPage?.sections?.firstOrNull {
+                                    it.name != "分 P" && it.name != "UP 主" && it.entries.isNotEmpty()
+                                }
+                            biliSeasonTitle = seasonSec?.name.orEmpty()
+                            biliSeasonEpisodes = seasonSec?.entries.orEmpty()
+                            biliRelated = relList.filter { it.id != item.id }
+                        }
                         biliMetaLoaded = true
                     }
                 } catch (e: CancellationException) {
@@ -2180,8 +2325,21 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                 isBili = isBiliSource,
                 previousBiliArea = existingGlobal?.biliArea,
                 previousBiliDm = existingGlobal?.biliDm,
+                previousBiliDualWings = existingGlobal?.biliDualWings ?: false,
             )
         }
+    LaunchedEffect(a.t.session) {
+        if (a.t.source.kind == Kind.BILI && !a.t.isLive) {
+            if (a.leftPanel == "详情" || a.leftPanel == "选集") {
+                a.ensureBiliMetaLoaded()
+                a.ensureBiliInteractionLoaded()
+            }
+            if (a.panel == "评论") {
+                a.ensureRepliesLoaded()
+                a.ensureBiliInteractionLoaded()
+            }
+        }
+    }
     var hasSyncedInitialGlobalPrefs by remember { mutableStateOf(false) }
     LaunchedEffect(globalProjection) {
         if (!hasSyncedInitialGlobalPrefs) {
@@ -2429,6 +2587,7 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                         activePlaying &&
                         a.panel.isEmpty() &&
                         a.leftPanel != "选集" &&
+                        a.leftPanel != "详情" &&
                         a.candidate == null &&
                         !a.hasBottomPopoverOpen &&
                         a.autoNextCountdownSec <= 0 &&
@@ -2984,7 +3143,7 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                 }
             }
         }
-        if (a.visible || a.panel.isNotBlank() || a.leftPanel == "选集") {
+        if (a.visible || a.panel.isNotBlank() || a.leftPanel == "选集" || a.leftPanel == "详情") {
             Controls(a, windowW, augmentOffsets)
         }
         val showAboveScreenDanmaku =
@@ -3093,7 +3252,7 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                     Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Pill(if (l.activePlaybackUsesSeparateWindow) "退出播放" else "返回", icons.ArrowBack, compact = true) {
+                    Pill("返回", icons.ArrowBack, compact = true) {
                         a.cancelRetry()
                         a.exitCinema()
                     }

@@ -40,8 +40,10 @@ class Vault(ctx: Context) {
         prefs.edit().putString("server." + s.id, Base64.getEncoder().encodeToString(data)).apply()
     }
 
+    private fun embyViewsPrefKey(sourceId: String) = "emby_views_pref:$sourceId"
+
     fun remove(id: String) {
-        prefs.edit().remove("server." + id).remove("history." + id).apply()
+        prefs.edit().remove("server." + id).remove("history." + id).remove(embyViewsPrefKey(id)).apply()
         keys.deleteEntry("pure.$id")
     }
 
@@ -68,6 +70,21 @@ class Vault(ctx: Context) {
     fun get(k: String) = prefs.getString(k, "").orEmpty()
 
     fun set(k: String, v: String) = prefs.edit().putString(k, v).apply()
+
+    fun readEmbyLibraryDisplayPref(sourceId: String): EmbyLibraryDisplayPref {
+        if (sourceId.isBlank()) return EmbyLibraryDisplayPref()
+        return parseEmbyLibraryDisplayPref(get(embyViewsPrefKey(sourceId)))
+    }
+
+    fun writeEmbyLibraryDisplayPref(sourceId: String, pref: EmbyLibraryDisplayPref) {
+        if (sourceId.isBlank()) return
+        val encoded = encodeEmbyLibraryDisplayPref(pref)
+        if (encoded.isEmpty()) {
+            prefs.edit().remove(embyViewsPrefKey(sourceId)).apply()
+        } else {
+            set(embyViewsPrefKey(sourceId), encoded)
+        }
+    }
 
     fun isOnboardingDismissed(): Boolean = get("onboarding.dismissed") == "1"
 

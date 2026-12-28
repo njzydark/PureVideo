@@ -1611,11 +1611,20 @@ class Emby(val s: SourceInstance) {
 
     private fun getArray(path: String) = jsonArray(path, s.auth())
 
-    fun page(n: String, p: Int, collectionType: String = "", sort: Int = 0): Page {
+    fun views(): List<NavigationNode> = parseEmbyViews(get("$u/Views"))
+
+    fun page(
+        n: String,
+        p: Int,
+        collectionType: String = "",
+        sort: Int = 0,
+        viewPref: EmbyLibraryDisplayPref = EmbyLibraryDisplayPref(),
+    ): Page {
         fun list(path: String) = get(path).rows("Items").map { parseEmbyEntry(b, it) }
 
         if (n == "home") {
-            val views = parseEmbyViews(get("$u/Views"))
+            val rawViews = parseEmbyViews(get("$u/Views"))
+            val visibleViews = applyEmbyViewPreferences(rawViews, viewPref)
             val resume =
                 list(
                     "$u/Items/Resume?Limit=15&MediaTypes=Video&Fields=$EMBY_FIELDS&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb,Logo"
@@ -1627,7 +1636,7 @@ class Emby(val s: SourceInstance) {
             }
 
             val latestByView = mutableListOf<Pair<NavigationNode, List<Entry>>>()
-            views
+            visibleViews
                 .filter { it.type != "boxsets" }
                 .forEach { view ->
                     val items =
@@ -1662,7 +1671,8 @@ class Emby(val s: SourceInstance) {
                 sections = sections,
                 hero = heroes.firstOrNull(),
                 heroes = heroes,
-                nodes = views,
+                nodes = visibleViews,
+                rawViews = rawViews,
             )
         }
 

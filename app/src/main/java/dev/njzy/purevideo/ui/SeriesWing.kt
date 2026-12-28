@@ -35,9 +35,9 @@ import com.pico.spatial.ui.foundation.window.Augment
 import com.pico.spatial.ui.foundation.window.AugmentContentAlignment
 
 /**
- * Dedicated Left Concave Floating Episode Picker Wing (`+offsets.sideWingYawDegrees`, flattening
- * smoothly on narrow portrait screens and preserving `+16°` on widescreen) for Emby / Jellyfin
- * series playback:
+ * Dedicated Left Concave Floating Episode Picker Wing (`+offsets.sideWingYawDegrees`, calibrated
+ * along natural viewing-distance geometry from `~12.2°` on narrow portrait to `~25.9°` on default
+ * 1600 dp widescreen, softly capped at `+28°`) for Emby / Jellyfin series playback:
  * - Decouples episode switching cleanly from the right technical settings drawer.
  * - Supports in-player multi-season switching, 16:9 episode thumbnails with monochrome
  *   episode/duration micro-pills, watched progress, auto-scroll to active episode, and auto-play-next.

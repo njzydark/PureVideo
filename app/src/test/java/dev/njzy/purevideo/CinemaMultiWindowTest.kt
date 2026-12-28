@@ -496,52 +496,53 @@ class CinemaMultiWindowTest {
 
     @Test
     fun sideWingYawAdaptsSmoothlyAcrossPortraitSquareAndWidescreenAndGuardsInvalidInputs() {
-        // Invalid / extreme inputs always produce finite non-negative yaw in [0, 16]
+        // Invalid / extreme inputs always produce finite non-negative yaw in [0, 28]
         assertEquals(0f, computeSideWingYawDegrees(Float.NaN), 0.0001f)
         assertEquals(0f, computeSideWingYawDegrees(Float.NEGATIVE_INFINITY), 0.0001f)
         assertEquals(0f, computeSideWingYawDegrees(-250f), 0.0001f)
         assertEquals(0f, computeSideWingYawDegrees(0f), 0.0001f)
-        assertEquals(16f, computeSideWingYawDegrees(Float.POSITIVE_INFINITY), 0.0001f)
+        assertEquals(28f, computeSideWingYawDegrees(Float.POSITIVE_INFINITY), 0.0001f)
 
-        // Narrow portrait widths flatten nearly front-facing to eliminate book-cover skew
-        val w420 = computeSideWingYawDegrees(420f)
+        // Narrow portrait widths (500..650dp) maintain mild concave wrap in [12, 14.5] (never flat)
+        val w500 = computeSideWingYawDegrees(500f)
         val w506 = computeSideWingYawDegrees(506f) // default 9:16 portrait at 1600x900 baseline
-        val w520 = computeSideWingYawDegrees(520f)
-        val w540 = computeSideWingYawDegrees(540f)
         val w650 = computeSideWingYawDegrees(650f)
-        assertTrue("420dp portrait yaw should stay near flat (0..3), got $w420", w420 in 0f..3f)
-        assertTrue("506dp portrait yaw should stay near flat (0..3), got $w506", w506 in 0f..3f)
-        assertTrue("520dp portrait yaw should stay near flat (0..3), got $w520", w520 in 0f..3f)
-        assertTrue("540dp portrait yaw should be in 2..4, got $w540", w540 in 2f..4f)
-        assertTrue("650dp portrait yaw should be in 2..4, got $w650", w650 in 2f..4f)
+        assertTrue("500dp portrait yaw should stay in 12..14.5, got $w500", w500 in 12f..14.5f)
+        assertTrue("506dp portrait yaw should stay in 12..14.5, got $w506", w506 in 12f..14.5f)
+        assertTrue("650dp portrait yaw should stay in 12..14.5, got $w650", w650 in 12f..14.5f)
 
-        // Square / 4:3 intermediate widths transition smoothly around 8..11 degrees
-        val w950 = computeSideWingYawDegrees(950f)
-        val w1000 = computeSideWingYawDegrees(1000f)
-        val w1100 = computeSideWingYawDegrees(1100f)
-        assertTrue("950dp square yaw should be in 8..11, got $w950", w950 in 8f..11f)
-        assertTrue("1000dp square yaw should be in 8..11, got $w1000", w1000 in 8f..11f)
-        assertTrue("1100dp 4:3 yaw should be in 8..11, got $w1100", w1100 in 8f..11f)
+        // 4:3 / squarish (~960dp) transitions smoothly through 19..20.5 degrees
+        val w960 = computeSideWingYawDegrees(960f)
+        assertTrue("960dp 4:3 yaw should be in 19..20.5, got $w960", w960 in 19f..20.5f)
 
-        // Widescreen (>= 1450dp) preserves exact 16-degree theater wrap
-        val w1450 = computeSideWingYawDegrees(1450f)
+        // Standard 16:9 (1280dp) wraps cleanly in 22.5..23.5 degrees
+        val w1280 = computeSideWingYawDegrees(1280f)
+        assertTrue("1280dp 16:9 yaw should be in 22.5..23.5, got $w1280", w1280 in 22.5f..23.5f)
+
+        // Default cinema 16:9 (1600dp) wraps cleanly in 25.5..26 degrees
         val w1600 = computeSideWingYawDegrees(1600f)
-        val w2000 = computeSideWingYawDegrees(2000f)
-        assertEquals(16f, w1450, 0.001f)
-        assertEquals(16f, w1600, 0.001f)
-        assertEquals(16f, w2000, 0.001f)
+        assertTrue("1600dp cinema yaw should be in 25.5..26.0, got $w1600", w1600 in 25.5f..26.0f)
+
+        // Ultrawide (>= 1900dp) softly approaches and caps at 28 degrees
+        val w1900 = computeSideWingYawDegrees(1900f)
+        val w2400 = computeSideWingYawDegrees(2400f)
+        assertTrue("1900dp ultrawide yaw should be in 26.5..28.0, got $w1900", w1900 in 26.5f..28.0f)
+        assertTrue("2400dp ultrawide yaw should be in 27.0..28.0, got $w2400", w2400 in 27.0f..28.0f)
 
         // Strictly monotonic non-decreasing across all widths
-        val samples = listOf(0f, 300f, 400f, 420f, 506f, 520f, 540f, 650f, 800f, 950f, 1000f, 1100f, 1280f, 1450f, 1600f, 2000f)
+        val samples = listOf(0f, 300f, 400f, 420f, 500f, 506f, 540f, 650f, 800f, 960f, 1100f, 1280f, 1450f, 1600f, 1900f, 2400f)
         val yaws = samples.map { computeSideWingYawDegrees(it) }
         for (i in 1 until yaws.size) {
             assertTrue(
                 "Yaw must be monotonically non-decreasing: w=${samples[i - 1]} (${yaws[i - 1]}) -> w=${samples[i]} (${yaws[i]})",
                 yaws[i] >= yaws[i - 1],
             )
-            assertTrue("Yaw must remain finite and within [0, 16]", yaws[i].isFinite() && yaws[i] in 0f..16f)
+            assertTrue("Yaw must remain finite and within [0, 28]", yaws[i].isFinite() && yaws[i] in 0f..28f)
         }
-        assertTrue("Ramp should strictly increase from 420dp to 1450dp", w420 < w540 && w540 < w650 && w650 < w1000 && w1000 < w1450)
+        assertTrue(
+            "Optical ramp should strictly increase from 500dp through 2400dp",
+            w500 < w650 && w650 < w960 && w960 < w1280 && w1280 < w1600 && w1600 < w1900 && w1900 < w2400,
+        )
     }
 
     @Test
@@ -551,21 +552,29 @@ class CinemaMultiWindowTest {
         assertEquals(440f, computeSideWingHeightDp(-100f, 506f), 0.001f)
         assertEquals(440f, computeSideWingHeightDp(0f, 506f), 0.001f)
 
-        // Widescreen 16:9 / 2.39:1 preserves exact [440, 580] behavior (zero regression)
-        assertEquals(580f, computeSideWingHeightDp(videoHeightDp = 900f, videoWidthDp = 1600f), 0.001f)
-        assertEquals(580f, computeSideWingHeightDp(videoHeightDp = 669f, videoWidthDp = 1600f), 0.001f)
-        assertEquals(535.56f, computeSideWingHeightDp(videoHeightDp = 535.56f, videoWidthDp = 1280f), 0.01f)
+        // Widescreen 16:9 / 2.39:1 scales dynamically with video height (~84%) inside [440, 840]dp
+        val h540 = computeSideWingHeightDp(videoHeightDp = 540f, videoWidthDp = 960f)
+        val h670 = computeSideWingHeightDp(videoHeightDp = 670f, videoWidthDp = 1600f)
+        val h720 = computeSideWingHeightDp(videoHeightDp = 720f, videoWidthDp = 1280f)
+        val h900 = computeSideWingHeightDp(videoHeightDp = 900f, videoWidthDp = 1600f)
+        val h1080 = computeSideWingHeightDp(videoHeightDp = 1080f, videoWidthDp = 1920f)
+        assertEquals(453.6f, h540, 0.1f)
+        assertEquals(562.8f, h670, 0.1f)
+        assertEquals(604.8f, h720, 0.1f)
+        assertEquals(756f, h900, 0.1f)
+        assertEquals(840f, h1080, 0.1f)
         assertEquals(440f, computeSideWingHeightDp(videoHeightDp = 420f, videoWidthDp = 960f), 0.001f)
+        assertTrue("Wings scale monotonically with cinema height", h540 < h670 && h670 < h720 && h720 < h900 && h900 < h1080)
 
-        // Tall portrait videos clamp comfortably to 540dp ceiling
-        assertEquals(540f, computeSideWingHeightDp(videoHeightDp = 900f, videoWidthDp = 506f), 0.001f)
-        assertEquals(540f, computeSideWingHeightDp(videoHeightDp = 1125f, videoWidthDp = 633f), 0.001f)
-        assertEquals(540f, computeSideWingHeightDp(videoHeightDp = 1400f, videoWidthDp = 650f), 0.001f)
+        // Tall portrait videos scale cleanly (~74%) and cap comfortably at 680dp ceiling
+        assertEquals(666f, computeSideWingHeightDp(videoHeightDp = 900f, videoWidthDp = 506f), 0.1f)
+        assertEquals(680f, computeSideWingHeightDp(videoHeightDp = 1125f, videoWidthDp = 633f), 0.1f)
+        assertEquals(680f, computeSideWingHeightDp(videoHeightDp = 1400f, videoWidthDp = 650f), 0.1f)
 
         // Compact / small portrait windows reserve >=24dp vertical clearance inside video bottom edge
         // so wings never collide with the wider 600dp bottom control capsule
         val smallPortraitH = computeSideWingHeightDp(videoHeightDp = 540f, videoWidthDp = 304f)
-        assertEquals(492f, smallPortraitH, 0.01f)
+        assertEquals(399.6f, smallPortraitH, 0.1f)
         assertTrue("Small portrait wing must leave >=24dp inset below", (540f - smallPortraitH) * 0.5f >= 24f - 0.01f)
 
         val minPortraitH = computeSideWingHeightDp(videoHeightDp = 360f, videoWidthDp = 202f)
@@ -575,13 +584,13 @@ class CinemaMultiWindowTest {
         // End-to-end integration via computePlayerAugmentOffsets
         val portraitFitted = computeFittedVideoRect(windowW = 506f, windowH = 900f, rawRatio = 9f / 16f)
         val portraitOffsets = computePlayerAugmentOffsets(windowW = 506f, windowH = 900f, fittedRect = portraitFitted)
-        assertTrue("9:16 portrait yaw should flatten near 0..3deg, got ${portraitOffsets.sideWingYawDegrees}", portraitOffsets.sideWingYawDegrees in 0f..3f)
-        assertEquals(540f, portraitOffsets.sidePanelHeight, 0.01f)
+        assertTrue("9:16 portrait yaw should maintain gentle 12..14.5deg concave wrap, got ${portraitOffsets.sideWingYawDegrees}", portraitOffsets.sideWingYawDegrees in 12f..14.5f)
+        assertEquals(portraitFitted.height * 0.74f, portraitOffsets.sidePanelHeight, 0.1f)
 
         val landscapeFitted = computeFittedVideoRect(windowW = 1600f, windowH = 900f, rawRatio = 16f / 9f)
         val landscapeOffsets = computePlayerAugmentOffsets(windowW = 1600f, windowH = 900f, fittedRect = landscapeFitted)
-        assertEquals(16f, landscapeOffsets.sideWingYawDegrees, 0.001f)
-        assertEquals(580f, landscapeOffsets.sidePanelHeight, 0.01f)
+        assertTrue("1600dp landscape yaw should wrap in 25.5..26.0deg, got ${landscapeOffsets.sideWingYawDegrees}", landscapeOffsets.sideWingYawDegrees in 25.5f..26.0f)
+        assertEquals(756f, landscapeOffsets.sidePanelHeight, 0.1f)
     }
 
     @Test
