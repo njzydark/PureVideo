@@ -15,7 +15,6 @@ import androidx.media3.extractor.ts.*
 import dev.njzy.purevideo.core.model.*
 import dev.njzy.purevideo.core.source.*
 import java.io.ByteArrayOutputStream
-import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import okhttp3.Call
 import okhttp3.Request
@@ -311,24 +310,19 @@ fun media(
             }
         } else emptyMap()
 
-    fun createCancellableHttp(): CancellableHttpDataSource {
-        val callFactory = CancellableCallFactory(scoped)
-        val dsInstance =
-            OkHttpDataSource.Factory(callFactory)
-                .setDefaultRequestProperties(effectiveHeaders)
-                .apply { if (transferListener != null) setTransferListener(transferListener) }
-                .createDataSource()
-        return CancellableHttpDataSource(dsInstance) { callFactory.cancelActive() }
-    }
-
     val rawFactory: DataSource.Factory =
         when {
             isLocalFile -> DefaultDataSource.Factory(ctx, http)
             useResilientChunked ->
                 DataSource.Factory {
-                    val mainHttp = createCancellableHttp()
+                    val callFactory = CancellableCallFactory(scoped)
+                    val upstreamDs =
+                        OkHttpDataSource.Factory(callFactory)
+                            .setDefaultRequestProperties(effectiveHeaders)
+                            .apply { if (transferListener != null) setTransferListener(transferListener) }
+                            .createDataSource()
                     ResilientChunkedDataSource(
-                        upstream = mainHttp.dataSource,
+                        upstream = upstreamDs,
                         trackStateResolver = { uri ->
                             val key = uri.toString()
                             trackStates[key]
@@ -337,8 +331,7 @@ fun media(
                                     policy = videoPolicy,
                                 )
                         },
-                        upstreamAbort = mainHttp.cancelActive,
-                        prefetchHttpFactory = { createCancellableHttp() },
+                        upstreamAbort = { callFactory.cancelActive() },
                     )
                 }
             t.source.kind == Kind.SMB ->
@@ -500,65 +493,24 @@ private class CancellableCallFactory(
     }
 }
 
-data class CancellableHttpDataSource(
-    val dataSource: HttpDataSource,
-    val cancelActive: () -> Unit = {},
-)
-
-private fun createHttpChunkAdapter(
-    httpDs: HttpDataSource,
-    abortFn: (() -> Unit)?,
-    specProvider: () -> DataSpec,
-): ChunkStreamUpstream =
-    object : ChunkStreamUpstream {
-        override fun open(url: String, position: Long, length: Long): ChunkOpenResult {
-            val spec = specProvider()
-            val chunkSpec =
-                spec.buildUpon()
-                    .setUri(Uri.parse(url))
-                    .setPosition(position)
-                    .setLength(length)
-                    .build()
-            val resolved = httpDs.open(chunkSpec)
-            return ChunkOpenResult(resolved, httpDs.responseHeaders)
-        }
-
-        override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
-            httpDs.read(buffer, offset, length)
-
-        override fun close() {
-            httpDs.close()
-        }
-
-        override fun abort() {
-            abortFn?.invoke()
-        }
-    }
-
 /**
- * Protocol-agnostic Media3 DataSource supporting adaptive Range chunking, bounded ahead prefetch
- * on an isolated upstream HttpDataSource, HTTP 200 total-size fallback, and seamless error/slow-node
- * `backup_url` hot failover.
+ * Protocol-agnostic Media3 DataSource supporting continuous multi-CDN hot failover, HTTP 200
+ * total-size fallback, immediate seek/close call cancellation, and slow-node circuit breaking.
  */
 class ResilientChunkedDataSource(
     private val upstream: HttpDataSource,
     private val candidateResolver: (Uri) -> Pair<List<String>, AtomicInteger> = { uri ->
         listOf(uri.toString()) to AtomicInteger(0)
     },
-    private val chunkSizeBytes: Long = VIDEO_REGULAR_CHUNK_BYTES,
+    private val chunkSizeBytes: Long = C.LENGTH_UNSET.toLong(),
     private val trackStateResolver: ((Uri) -> ChunkTrackState)? = null,
     private val upstreamAbort: (() -> Unit)? = null,
-    private val prefetchHttpFactory: (() -> CancellableHttpDataSource)? = null,
 ) : DataSource {
-    private val extraTransferListeners = CopyOnWriteArrayList<TransferListener>()
     private var baseSpec: DataSpec? = null
     private var currentUri: Uri? = null
     private var engine: ResilientChunkedStreamEngine? = null
 
     override fun addTransferListener(transferListener: TransferListener) {
-        if (transferListener !in extraTransferListeners) {
-            extraTransferListeners.add(transferListener)
-        }
         upstream.addTransferListener(transferListener)
     }
 
@@ -569,7 +521,6 @@ class ResilientChunkedDataSource(
         val state =
             trackStateResolver?.invoke(dataSpec.uri)
                 ?: candidateResolver(dataSpec.uri).let { (candidates, activeIdxHolder) ->
-                    val safeChunk = chunkSizeBytes.coerceAtLeast(1L)
                     ChunkTrackState(
                         urls = candidates,
                         activeIndexHolder = activeIdxHolder,
@@ -577,51 +528,44 @@ class ResilientChunkedDataSource(
                             resolveChunkStreamTrackPolicy(
                                 isAudioTrack = false,
                                 targetBitrateBps = 0L,
-                            ).copy(
-                                chunkSizeBytes = safeChunk,
-                                prefetchEnabled = prefetchHttpFactory != null,
-                                maxPrefetchBytes =
-                                    if (prefetchHttpFactory != null) {
-                                        minOf(safeChunk, MAX_VIDEO_PREFETCH_BYTES)
-                                    } else {
-                                        0L
-                                    },
-                            ),
+                            ).copy(chunkSizeBytes = chunkSizeBytes),
                     )
                 }
 
-        val mainAdapter =
-            createHttpChunkAdapter(
-                httpDs = upstream,
-                abortFn = upstreamAbort,
-                specProvider = { baseSpec ?: dataSpec },
-            )
-        val prefetchFactory: (() -> ChunkStreamUpstream)? =
-            if (prefetchHttpFactory != null && state.policy.prefetchEnabled) {
-                {
-                    val created = prefetchHttpFactory.invoke()
-                    for (listener in extraTransferListeners) {
-                        created.dataSource.addTransferListener(listener)
-                    }
-                    createHttpChunkAdapter(
-                        httpDs = created.dataSource,
-                        abortFn = created.cancelActive,
-                        specProvider = { baseSpec ?: dataSpec },
-                    )
+        val adapter =
+            object : ChunkStreamUpstream {
+                override fun open(url: String, position: Long, length: Long): ChunkOpenResult {
+                    val spec = baseSpec ?: dataSpec
+                    val chunkSpec =
+                        spec.buildUpon()
+                            .setUri(Uri.parse(url))
+                            .setPosition(position)
+                            .setLength(length)
+                            .build()
+                    val resolved = upstream.open(chunkSpec)
+                    return ChunkOpenResult(resolved, upstream.responseHeaders)
                 }
-            } else {
-                null
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+                    upstream.read(buffer, offset, length)
+
+                override fun close() {
+                    upstream.close()
+                }
+
+                override fun abort() {
+                    upstreamAbort?.invoke()
+                }
             }
 
         val eng =
             ResilientChunkedStreamEngine(
-                upstream = mainAdapter,
+                upstream = adapter,
                 candidateUrls = state.urls,
                 chunkSizeBytes = state.policy.chunkSizeBytes,
                 activeIndexHolder = state.activeIndexHolder,
                 trackPolicy = state.policy,
                 nodeHealthTracker = state.healthTracker,
-                prefetchUpstreamFactory = prefetchFactory,
             )
         engine = eng
         return eng.open(dataSpec.uri.toString(), dataSpec.position, dataSpec.length)
