@@ -104,6 +104,44 @@ fun OkHttpClient.Builder.enableMediaStreamRedirects(): OkHttpClient.Builder {
     return this
 }
 
+const val DEFAULT_STREAM_CONNECT_TIMEOUT_SEC = 15L
+const val DEFAULT_STREAM_READ_TIMEOUT_SEC = 30L
+const val AGILE_MULTI_CDN_CONNECT_TIMEOUT_SEC = 8L
+const val AGILE_MULTI_CDN_READ_TIMEOUT_SEC = 10L
+
+data class ScopedStreamTimeouts(
+    val connectTimeoutSec: Long,
+    val readTimeoutSec: Long,
+    val agileFailover: Boolean,
+)
+
+/**
+ * Pure JVM timeout policy isolating agile multi-CDN/Bilibili failover timeouts (8s connect / 10s read)
+ * from Emby / Jellyfin / WebDAV single-origin streams (strictly preserved at 15s connect / 30s read).
+ */
+fun resolveScopedStreamTimeouts(
+    source: SourceInstance?,
+    hasMultiCandidates: Boolean,
+    isLive: Boolean = false,
+): ScopedStreamTimeouts {
+    val useAgile =
+        !isLive &&
+            (source?.kind == Kind.BILI || hasMultiCandidates)
+    return if (useAgile) {
+        ScopedStreamTimeouts(
+            connectTimeoutSec = AGILE_MULTI_CDN_CONNECT_TIMEOUT_SEC,
+            readTimeoutSec = AGILE_MULTI_CDN_READ_TIMEOUT_SEC,
+            agileFailover = true,
+        )
+    } else {
+        ScopedStreamTimeouts(
+            connectTimeoutSec = DEFAULT_STREAM_CONNECT_TIMEOUT_SEC,
+            readTimeoutSec = DEFAULT_STREAM_READ_TIMEOUT_SEC,
+            agileFailover = false,
+        )
+    }
+}
+
 /**
  * Shared OkHttpClient builder for streaming players (ExoPlayer / DetailThemeAudioPlayer) that
  * enforces cross-origin credential stripping while always preserving `User-Agent`, and injects
@@ -116,6 +154,8 @@ fun buildScopedSourceHttpClient(
     allowedOriginUrls: List<HttpUrl>,
     hasInitialAuthHeaders: Boolean,
     appVersion: String = pureVideoAppVersion,
+    connectTimeoutSec: Long? = null,
+    readTimeoutSec: Long? = null,
 ): OkHttpClient {
     val rootHttp =
         source?.root?.takeIf { it.isNotBlank() }?.let { runCatching { safe(it) }.getOrNull() }
@@ -127,6 +167,14 @@ fun buildScopedSourceHttpClient(
         }
     return base
         .newBuilder()
+        .apply {
+            if (connectTimeoutSec != null && connectTimeoutSec > 0L) {
+                connectTimeout(connectTimeoutSec, TimeUnit.SECONDS)
+            }
+            if (readTimeoutSec != null && readTimeoutSec > 0L) {
+                readTimeout(readTimeoutSec, TimeUnit.SECONDS)
+            }
+        }
         .enableMediaStreamRedirects()
         .addNetworkInterceptor { chain ->
             val req = chain.request()
@@ -160,6 +208,32 @@ fun buildScopedSourceHttpClient(
             chain.proceed(b.build())
         }
         .build()
+}
+
+fun buildPlaybackScopedHttpClient(
+    base: OkHttpClient,
+    source: SourceInstance?,
+    allowedOriginUrls: List<HttpUrl>,
+    hasInitialAuthHeaders: Boolean,
+    hasMultiCandidates: Boolean,
+    isLive: Boolean = false,
+    appVersion: String = pureVideoAppVersion,
+): OkHttpClient {
+    val timeouts =
+        resolveScopedStreamTimeouts(
+            source = source,
+            hasMultiCandidates = hasMultiCandidates,
+            isLive = isLive,
+        )
+    return buildScopedSourceHttpClient(
+        base = base,
+        source = source,
+        allowedOriginUrls = allowedOriginUrls,
+        hasInitialAuthHeaders = hasInitialAuthHeaders,
+        appVersion = appVersion,
+        connectTimeoutSec = if (timeouts.agileFailover) timeouts.connectTimeoutSec else null,
+        readTimeoutSec = if (timeouts.agileFailover) timeouts.readTimeoutSec else null,
+    )
 }
 
 val client =

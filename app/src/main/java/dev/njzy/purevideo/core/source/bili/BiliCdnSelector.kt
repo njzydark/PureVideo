@@ -7,6 +7,7 @@ import org.json.JSONObject
 
 private val IPV4_HOST_REGEX = Regex("""^(\d{1,3}\.){3}\d{1,3}$""")
 private val XY_MCDN_REGEX = Regex("""^xy\d+\.mcdn\.""")
+private val XY_PCDN_QUAD_REGEX = Regex("""^xy\d+x\d+x\d+x\d+xy\.""")
 
 private val TIER1_UPOS_PREFIXES =
     listOf(
@@ -32,6 +33,8 @@ private val TIER4_OVERSEAS_TOKENS =
 private val TIER5_PCDN_TOKENS =
     listOf(
         "mcdn.bilivideo",
+        "edge.mountaintoys.cn",
+        "mountaintoys.cn",
         "szbdyd.com",
         "pcdn",
         "bcache",
@@ -62,7 +65,7 @@ fun extractUrlHost(rawUrl: String): String {
  * - Tier 2 (+70): Other domestic UPOS mirrors
  * - Tier 3 (+40): Standard *.bilivideo.com / *.bilivideo.cn
  * - Tier 4 (+10): Overseas / Akamai nodes (high packet loss or strict 403 in CN; keep as fallback)
- * - Tier 5 (-100): Home-broadband PCDN (mcdn / szbdyd / pcdn / bcache / raw IPv4 or IPv6 literal)
+ * - Tier 5 (-100): Home-broadband PCDN / edge nodes (mcdn / mountaintoys.cn / szbdyd / pcdn / bcache / xy*x*x*x*xy.* / raw IP literal)
  */
 fun scoreCdnUrl(rawUrl: String): Int {
     val host = extractUrlHost(rawUrl)
@@ -70,7 +73,12 @@ fun scoreCdnUrl(rawUrl: String): Int {
     val bareHost = host.removePrefix("[").removeSuffix("]")
 
     val isLiteralIp = IPV4_HOST_REGEX.matches(bareHost) || ':' in bareHost
-    if (isLiteralIp || XY_MCDN_REGEX.containsMatchIn(bareHost) || TIER5_PCDN_TOKENS.any { it in bareHost }) {
+    if (
+        isLiteralIp ||
+            XY_MCDN_REGEX.containsMatchIn(bareHost) ||
+            XY_PCDN_QUAD_REGEX.containsMatchIn(bareHost) ||
+            TIER5_PCDN_TOKENS.any { it in bareHost }
+    ) {
         return -100
     }
     if (TIER4_OVERSEAS_TOKENS.any { it in bareHost }) {
@@ -90,6 +98,8 @@ fun scoreCdnUrl(rawUrl: String): Int {
 
 /**
  * Deduplicates and ranks `baseUrl` + all `backupUrls` from best to worst CDN tier.
+ * Strictly stable within the same tier so Bilibili's server-provided `baseUrl` stays first
+ * when all candidates belong to the same tier (e.g. all Tier 5 MCDN/PCDN with no `upos-*`).
  * Never drops Tier 4/5 nodes — keeps them at the tail as last-resort failover targets.
  */
 fun rankCdnUrls(baseUrl: String, backupUrls: List<String> = emptyList()): List<String> {
@@ -99,7 +109,13 @@ fun rankCdnUrls(baseUrl: String, backupUrls: List<String> = emptyList()): List<S
         u.trim().takeIf { it.isNotEmpty() }?.let { deduped += it }
     }
     if (deduped.size <= 1) return deduped.toList()
-    return deduped.toList().sortedByDescending { scoreCdnUrl(it) }
+    return deduped
+        .withIndex()
+        .sortedWith(
+            compareByDescending<IndexedValue<String>> { scoreCdnUrl(it.value) }
+                .thenBy { it.index }
+        )
+        .map { it.value }
 }
 
 /**

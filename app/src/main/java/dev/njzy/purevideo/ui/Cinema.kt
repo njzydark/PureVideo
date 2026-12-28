@@ -1714,6 +1714,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                 .build()
         val player =
             ExoPlayer.Builder(l.ctx, renderer)
+                .setLoadControl(buildCinemaLoadControl(isLive = t.isLive))
                 .setAudioAttributes(cinemaAudioAttrs, true)
                 .build()
         exo = player

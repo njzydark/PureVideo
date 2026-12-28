@@ -2,7 +2,6 @@ package dev.njzy.purevideo.player
 
 import android.content.Context
 import android.net.Uri
-import android.util.Log
 import androidx.media3.common.*
 import androidx.media3.common.util.*
 import androidx.media3.datasource.*
@@ -16,16 +15,10 @@ import androidx.media3.extractor.ts.*
 import dev.njzy.purevideo.core.model.*
 import dev.njzy.purevideo.core.source.*
 import java.io.ByteArrayOutputStream
-import java.io.EOFException
-import java.io.IOException
-import java.net.ConnectException
-import java.net.ProtocolException
-import java.net.SocketException
-import java.net.SocketTimeoutException
-import java.net.UnknownHostException
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
-import javax.net.ssl.SSLException
-import javax.net.ssl.SSLHandshakeException
+import okhttp3.Call
+import okhttp3.Request
 
 class SpeedTransferListener(private val meter: TransferSpeedMeter) : TransferListener {
     override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
@@ -224,15 +217,21 @@ fun media(
             }
             else -> t.headers
         }
+    val hasMultiCandidates =
+        t.videoUrls.size > 1 ||
+            t.audioUrls.size > 1 ||
+            t.videoSegments.any { it.size > 1 }
     val scoped =
         if (isLocalFile) {
             client
         } else {
-            buildScopedSourceHttpClient(
+            buildPlaybackScopedHttpClient(
                 base = client,
                 source = t.source,
                 allowedOriginUrls = parsedAllowedUrls,
                 hasInitialAuthHeaders = effectiveHeaders.isNotEmpty(),
+                hasMultiCandidates = hasMultiCandidates,
+                isLive = t.isLive,
             )
         }
     val http =
@@ -257,7 +256,7 @@ fun media(
     }
 
     // Protocol-agnostic per-track candidate routing so video, audio, and multi-segment tracks
-    // maintain isolated backup_url failover queues and sticky healthy node indices.
+    // maintain isolated backup_url failover queues, adaptive chunk/prefetch policies, and node health.
     val useResilientChunked =
         !isLocalFile &&
             !t.isLive &&
@@ -267,35 +266,79 @@ fun media(
                 t.audioUrls.size > 1 ||
                 t.videoSegments.size > 1 ||
                 t.source.kind == Kind.BILI)
-    val trackCandidates: Map<String, Pair<List<String>, AtomicInteger>> =
+    val videoBitrateBps =
+        t.activeVideoOption?.bandwidth?.takeIf { it > 0L }
+            ?: t.item.versionSpec?.bitrateBps?.takeIf { it > 0L }
+            ?: 0L
+    val audioBitrateBps = t.activeAudioOption?.bandwidth?.takeIf { it > 0L } ?: 0L
+    val videoPolicy =
+        resolveChunkStreamTrackPolicy(isAudioTrack = false, targetBitrateBps = videoBitrateBps)
+    val audioPolicy =
+        resolveChunkStreamTrackPolicy(isAudioTrack = true, targetBitrateBps = audioBitrateBps)
+    val trackStates: Map<String, ChunkTrackState> =
         if (useResilientChunked) {
             buildMap {
                 if (t.url.isNotBlank()) {
-                    put(t.url, t.videoUrls.ifEmpty { listOf(t.url) } to AtomicInteger(0))
+                    put(
+                        t.url,
+                        ChunkTrackState(
+                            urls = t.videoUrls.ifEmpty { listOf(t.url) },
+                            policy = videoPolicy,
+                        ),
+                    )
                 }
                 if (t.audio.isNotBlank()) {
-                    put(t.audio, t.audioUrls.ifEmpty { listOf(t.audio) } to AtomicInteger(0))
+                    put(
+                        t.audio,
+                        ChunkTrackState(
+                            urls = t.audioUrls.ifEmpty { listOf(t.audio) },
+                            policy = audioPolicy,
+                        ),
+                    )
                 }
                 t.videoSegments.forEach { segUrls ->
                     val primary = segUrls.firstOrNull().orEmpty()
                     if (primary.isNotBlank()) {
-                        put(primary, segUrls to AtomicInteger(0))
+                        put(
+                            primary,
+                            ChunkTrackState(
+                                urls = segUrls,
+                                policy = videoPolicy,
+                            ),
+                        )
                     }
                 }
             }
         } else emptyMap()
+
+    fun createCancellableHttp(): CancellableHttpDataSource {
+        val callFactory = CancellableCallFactory(scoped)
+        val dsInstance =
+            OkHttpDataSource.Factory(callFactory)
+                .setDefaultRequestProperties(effectiveHeaders)
+                .apply { if (transferListener != null) setTransferListener(transferListener) }
+                .createDataSource()
+        return CancellableHttpDataSource(dsInstance) { callFactory.cancelActive() }
+    }
 
     val rawFactory: DataSource.Factory =
         when {
             isLocalFile -> DefaultDataSource.Factory(ctx, http)
             useResilientChunked ->
                 DataSource.Factory {
+                    val mainHttp = createCancellableHttp()
                     ResilientChunkedDataSource(
-                        upstream = http.createDataSource(),
-                        candidateResolver = { uri ->
+                        upstream = mainHttp.dataSource,
+                        trackStateResolver = { uri ->
                             val key = uri.toString()
-                            trackCandidates[key] ?: (listOf(key) to AtomicInteger(0))
+                            trackStates[key]
+                                ?: ChunkTrackState(
+                                    urls = listOf(key),
+                                    policy = videoPolicy,
+                                )
                         },
+                        upstreamAbort = mainHttp.cancelActive,
+                        prefetchHttpFactory = { createCancellableHttp() },
                     )
                 }
             t.source.kind == Kind.SMB ->
@@ -441,318 +484,81 @@ fun selectPrimarySidecarIndex(subUrls: List<String>): Int {
     return bestIdx
 }
 
-/**
- * Pure JVM status exception for testable/protocol-agnostic chunked streaming failover.
- */
-class ChunkHttpStatusException(
-    val responseCode: Int,
-    message: String = "HTTP $responseCode",
-) : IOException(message)
+private class CancellableCallFactory(
+    private val delegate: Call.Factory,
+) : Call.Factory {
+    @Volatile private var activeCall: Call? = null
 
-data class ChunkOpenResult(
-    val bytesReturned: Long,
-    val responseHeaders: Map<String, List<String>>,
+    override fun newCall(request: Request): Call {
+        val call = delegate.newCall(request)
+        activeCall = call
+        return call
+    }
+
+    fun cancelActive() {
+        runCatching { activeCall?.cancel() }
+    }
+}
+
+data class CancellableHttpDataSource(
+    val dataSource: HttpDataSource,
+    val cancelActive: () -> Unit = {},
 )
 
-interface ChunkStreamUpstream {
-    fun open(url: String, position: Long, length: Long): ChunkOpenResult
-
-    fun read(buffer: ByteArray, offset: Int, length: Int): Int
-
-    fun close()
-}
-
-private val FAILOVER_HTTP_CODES = setOf(403, 404, 410, 416, 500, 502, 503, 504, 567)
-
-fun isChunkFailoverEligible(error: Throwable): Boolean {
-    var cur: Throwable? = error
-    var depth = 0
-    while (cur != null && depth < 5) {
-        when (cur) {
-            is HttpDataSource.InvalidResponseCodeException ->
-                return cur.responseCode in FAILOVER_HTTP_CODES
-            is ChunkHttpStatusException ->
-                return cur.responseCode in FAILOVER_HTTP_CODES
-            is SocketTimeoutException,
-            is ConnectException,
-            is UnknownHostException,
-            is SSLHandshakeException,
-            is SSLException,
-            is ProtocolException,
-            is EOFException,
-            is SocketException -> return true
-            is HttpDataSource.HttpDataSourceException -> {
-                // Any non-InvalidResponseCode HttpDataSourceException (e.g. HTTP/2 stream reset, TLS/IO failure) is eligible
-                if (cur.cause == null || cur.cause !is HttpDataSource.InvalidResponseCodeException) {
-                    return true
-                }
-            }
+private fun createHttpChunkAdapter(
+    httpDs: HttpDataSource,
+    abortFn: (() -> Unit)?,
+    specProvider: () -> DataSpec,
+): ChunkStreamUpstream =
+    object : ChunkStreamUpstream {
+        override fun open(url: String, position: Long, length: Long): ChunkOpenResult {
+            val spec = specProvider()
+            val chunkSpec =
+                spec.buildUpon()
+                    .setUri(Uri.parse(url))
+                    .setPosition(position)
+                    .setLength(length)
+                    .build()
+            val resolved = httpDs.open(chunkSpec)
+            return ChunkOpenResult(resolved, httpDs.responseHeaders)
         }
-        cur = cur.cause
-        depth++
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+            httpDs.read(buffer, offset, length)
+
+        override fun close() {
+            httpDs.close()
+        }
+
+        override fun abort() {
+            abortFn?.invoke()
+        }
     }
-    return false
-}
 
 /**
- * Pure JVM bounded-Range chunking & multi-CDN hot-failover engine:
- * - Fixes HTTP 200 premature EOF: parses `Content-Range` total first; when a node responds with
- *   HTTP 200 (only `Content-Length`, no `Content-Range`), computes `total = currentPos + contentLength`
- *   so playback never terminates early at 2 MiB.
- * - Mid-stream & open-time hot failover: if any chunk hits HTTP 403/404/410/416/500/502/503/504/567
- *   or socket/TLS/EOF error, switches seamlessly to the next candidate URL at the exact `currentPos`
- *   byte offset without dropping or duplicating bytes or rebuilding `ExoPlayer`.
- * - Persists the healthy candidate index in [activeIndexHolder] across seeks within the session.
- */
-class ResilientChunkedStreamEngine(
-    private val upstream: ChunkStreamUpstream,
-    private val candidateUrls: List<String>,
-    private val chunkSizeBytes: Long = 2L * 1024L * 1024L,
-    private val activeIndexHolder: AtomicInteger = AtomicInteger(0),
-) {
-    private var urls: List<String> = candidateUrls.filter { it.isNotBlank() }
-    private var currentPos: Long = 0L
-    private var totalResourceSize: Long = C.LENGTH_UNSET.toLong()
-    private var remainingRequested: Long = C.LENGTH_UNSET.toLong()
-    private var upstreamOpen: Boolean = false
-    private var chunkBytesRemaining: Long = C.LENGTH_UNSET.toLong()
-    private var lastResponseHeaders: Map<String, List<String>> = emptyMap()
-    private var activeUrl: String = urls.firstOrNull().orEmpty()
-
-    val currentActiveUrl: String
-        get() = activeUrl
-
-    val responseHeaders: Map<String, List<String>>
-        get() = lastResponseHeaders
-
-    fun open(primaryUrl: String, position: Long, length: Long): Long {
-        close()
-        if (urls.isEmpty() && primaryUrl.isNotBlank()) {
-            urls = listOf(primaryUrl)
-        }
-        currentPos = position.coerceAtLeast(0L)
-        totalResourceSize = C.LENGTH_UNSET.toLong()
-        remainingRequested = length
-        chunkBytesRemaining = C.LENGTH_UNSET.toLong()
-
-        val openedLen = openNextChunkWithFailover()
-        if (openedLen == 0L) return 0L
-        return if (remainingRequested != C.LENGTH_UNSET.toLong()) {
-            remainingRequested
-        } else if (totalResourceSize != C.LENGTH_UNSET.toLong()) {
-            (totalResourceSize - currentPos).coerceAtLeast(0L)
-        } else {
-            C.LENGTH_UNSET.toLong()
-        }
-    }
-
-    private fun parseContentRangeTotal(headers: Map<String, List<String>>): Long {
-        val header =
-            headers.entries
-                .firstOrNull { it.key.equals("Content-Range", ignoreCase = true) }
-                ?.value
-                ?.firstOrNull()
-                ?: return C.LENGTH_UNSET.toLong()
-        val slash = header.lastIndexOf('/')
-        if (slash < 0 || slash + 1 >= header.length) return C.LENGTH_UNSET.toLong()
-        return header.substring(slash + 1).trim().toLongOrNull() ?: C.LENGTH_UNSET.toLong()
-    }
-
-    private fun parseContentLength(headers: Map<String, List<String>>): Long {
-        val header =
-            headers.entries
-                .firstOrNull { it.key.equals("Content-Length", ignoreCase = true) }
-                ?.value
-                ?.firstOrNull()
-                ?: return C.LENGTH_UNSET.toLong()
-        return header.trim().toLongOrNull()?.takeIf { it >= 0L } ?: C.LENGTH_UNSET.toLong()
-    }
-
-    private fun computeChunkRequestLength(): Long {
-        if (totalResourceSize != C.LENGTH_UNSET.toLong() && currentPos >= totalResourceSize) {
-            return 0L
-        }
-        if (remainingRequested == 0L) return 0L
-        var reqLen = chunkSizeBytes
-        if (remainingRequested != C.LENGTH_UNSET.toLong()) {
-            reqLen = minOf(reqLen, remainingRequested)
-        }
-        if (totalResourceSize != C.LENGTH_UNSET.toLong()) {
-            reqLen = minOf(reqLen, (totalResourceSize - currentPos).coerceAtLeast(0L))
-        }
-        return reqLen.coerceAtLeast(0L)
-    }
-
-    private fun openNextChunkWithFailover(excludeFirstIdx: Int = -1): Long {
-        if (upstreamOpen) {
-            runCatching { upstream.close() }
-            upstreamOpen = false
-        }
-        val reqLen = computeChunkRequestLength()
-        if (reqLen <= 0L) return 0L
-        if (urls.isEmpty()) throw IOException("No stream URL available")
-
-        val totalCandidates = urls.size
-        var idx = Math.floorMod(activeIndexHolder.get(), totalCandidates)
-        if (excludeFirstIdx >= 0 && totalCandidates > 1 && idx == excludeFirstIdx) {
-            idx = (idx + 1) % totalCandidates
-            activeIndexHolder.set(idx)
-        }
-
-        var lastError: IOException? = null
-        val maxAttempts = if (excludeFirstIdx >= 0 && totalCandidates > 1) totalCandidates - 1 else totalCandidates
-
-        for (attempt in 0 until maxAttempts) {
-            val candidateIdx = (idx + attempt) % totalCandidates
-            val url = urls[candidateIdx]
-            try {
-                val res = upstream.open(url, currentPos, reqLen)
-                upstreamOpen = true
-                activeUrl = url
-                activeIndexHolder.set(candidateIdx)
-                lastResponseHeaders = res.responseHeaders
-
-                val rangeTotal = parseContentRangeTotal(res.responseHeaders)
-                if (rangeTotal > 0L) {
-                    totalResourceSize = rangeTotal
-                } else if (totalResourceSize == C.LENGTH_UNSET.toLong()) {
-                    // HTTP 200 fallback: server omitted Content-Range -> derive total from Content-Length
-                    val contentLen = parseContentLength(res.responseHeaders)
-                    if (contentLen > 0L) {
-                        totalResourceSize = currentPos + contentLen
-                    }
-                }
-
-                if (totalResourceSize != C.LENGTH_UNSET.toLong() && remainingRequested != C.LENGTH_UNSET.toLong()) {
-                    val avail = (totalResourceSize - currentPos).coerceAtLeast(0L)
-                    remainingRequested = minOf(remainingRequested, avail)
-                }
-
-                val chunkLen =
-                    when {
-                        res.bytesReturned != C.LENGTH_UNSET.toLong() -> res.bytesReturned
-                        totalResourceSize != C.LENGTH_UNSET.toLong() ->
-                            minOf(reqLen, (totalResourceSize - currentPos).coerceAtLeast(0L))
-                        else -> reqLen
-                    }
-                chunkBytesRemaining = chunkLen
-                return chunkLen
-            } catch (e: IOException) {
-                runCatching { upstream.close() }
-                upstreamOpen = false
-                lastError = e
-                runCatching {
-                    val host = runCatching { java.net.URI(url).host.orEmpty() }.getOrDefault("")
-                    val codeTag =
-                        (e as? HttpDataSource.InvalidResponseCodeException)?.responseCode?.let { " HTTP $it" }
-                            ?: (e as? ChunkHttpStatusException)?.responseCode?.let { " HTTP $it" }
-                            ?: ""
-                    Log.w(
-                        "PureVideoChunk",
-                        "chunk fail host=$host pos=$currentPos req=$reqLen attempt=${attempt + 1}/$maxAttempts$codeTag err=${e.javaClass.simpleName}",
-                    )
-                }
-                val hasNext = attempt + 1 < maxAttempts
-                if (!hasNext || !isChunkFailoverEligible(e)) {
-                    throw e
-                }
-            }
-        }
-        throw lastError ?: IOException("All CDN candidates failed")
-    }
-
-    fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-        if (length == 0) return 0
-        if (remainingRequested == 0L) return C.RESULT_END_OF_INPUT
-        if (totalResourceSize != C.LENGTH_UNSET.toLong() && currentPos >= totalResourceSize) {
-            return C.RESULT_END_OF_INPUT
-        }
-
-        var readFailovers = 0
-        while (true) {
-            if (!upstreamOpen) {
-                val opened = openNextChunkWithFailover()
-                if (opened <= 0L) return C.RESULT_END_OF_INPUT
-            }
-            val maxRead =
-                if (remainingRequested != C.LENGTH_UNSET.toLong())
-                    minOf(length.toLong(), remainingRequested).toInt()
-                else length
-            val n =
-                try {
-                    upstream.read(buffer, offset, maxRead)
-                } catch (e: IOException) {
-                    runCatching { upstream.close() }
-                    upstreamOpen = false
-                    if (urls.size > 1 && readFailovers + 1 < urls.size && isChunkFailoverEligible(e)) {
-                        val failedIdx = Math.floorMod(activeIndexHolder.get(), urls.size)
-                        readFailovers++
-                        val opened = openNextChunkWithFailover(excludeFirstIdx = failedIdx)
-                        if (opened <= 0L) return C.RESULT_END_OF_INPUT
-                        continue
-                    }
-                    throw e
-                }
-            if (n > 0) {
-                currentPos += n
-                if (remainingRequested != C.LENGTH_UNSET.toLong()) {
-                    remainingRequested = (remainingRequested - n).coerceAtLeast(0L)
-                }
-                if (chunkBytesRemaining != C.LENGTH_UNSET.toLong()) {
-                    chunkBytesRemaining = (chunkBytesRemaining - n).coerceAtLeast(0L)
-                }
-                return n
-            }
-
-            // Current chunk drained — detect unexpected mid-chunk truncation on a dying CDN node
-            val truncatedMidChunk =
-                chunkBytesRemaining > 0L &&
-                    (totalResourceSize == C.LENGTH_UNSET.toLong() || currentPos < totalResourceSize)
-            runCatching { upstream.close() }
-            upstreamOpen = false
-            if (truncatedMidChunk && urls.size > 1 && readFailovers + 1 < urls.size) {
-                val failedIdx = Math.floorMod(activeIndexHolder.get(), urls.size)
-                readFailovers++
-                val opened = openNextChunkWithFailover(excludeFirstIdx = failedIdx)
-                if (opened <= 0L) return C.RESULT_END_OF_INPUT
-                continue
-            }
-
-            if (remainingRequested == 0L) return C.RESULT_END_OF_INPUT
-            if (totalResourceSize != C.LENGTH_UNSET.toLong() && currentPos >= totalResourceSize) {
-                return C.RESULT_END_OF_INPUT
-            }
-            if (totalResourceSize == C.LENGTH_UNSET.toLong() && remainingRequested == C.LENGTH_UNSET.toLong()) {
-                return C.RESULT_END_OF_INPUT
-            }
-        }
-    }
-
-    fun close() {
-        if (upstreamOpen) {
-            runCatching { upstream.close() }
-            upstreamOpen = false
-        }
-        chunkBytesRemaining = C.LENGTH_UNSET.toLong()
-    }
-}
-
-/**
- * Protocol-agnostic Media3 DataSource supporting bounded Range chunking, HTTP 200 total-size
- * fallback (no 2 MiB premature EOF), and seamless mid-stream `backup_url` hot failover.
+ * Protocol-agnostic Media3 DataSource supporting adaptive Range chunking, bounded ahead prefetch
+ * on an isolated upstream HttpDataSource, HTTP 200 total-size fallback, and seamless error/slow-node
+ * `backup_url` hot failover.
  */
 class ResilientChunkedDataSource(
     private val upstream: HttpDataSource,
     private val candidateResolver: (Uri) -> Pair<List<String>, AtomicInteger> = { uri ->
         listOf(uri.toString()) to AtomicInteger(0)
     },
-    private val chunkSizeBytes: Long = 2L * 1024L * 1024L,
+    private val chunkSizeBytes: Long = VIDEO_REGULAR_CHUNK_BYTES,
+    private val trackStateResolver: ((Uri) -> ChunkTrackState)? = null,
+    private val upstreamAbort: (() -> Unit)? = null,
+    private val prefetchHttpFactory: (() -> CancellableHttpDataSource)? = null,
 ) : DataSource {
+    private val extraTransferListeners = CopyOnWriteArrayList<TransferListener>()
     private var baseSpec: DataSpec? = null
     private var currentUri: Uri? = null
     private var engine: ResilientChunkedStreamEngine? = null
 
     override fun addTransferListener(transferListener: TransferListener) {
+        if (transferListener !in extraTransferListeners) {
+            extraTransferListeners.add(transferListener)
+        }
         upstream.addTransferListener(transferListener)
     }
 
@@ -760,34 +566,62 @@ class ResilientChunkedDataSource(
         close()
         baseSpec = dataSpec
         currentUri = dataSpec.uri
-        val (candidates, activeIdxHolder) = candidateResolver(dataSpec.uri)
-        val adapter =
-            object : ChunkStreamUpstream {
-                override fun open(url: String, position: Long, length: Long): ChunkOpenResult {
-                    val spec = baseSpec ?: dataSpec
-                    val chunkSpec =
-                        spec.buildUpon()
-                            .setUri(Uri.parse(url))
-                            .setPosition(position)
-                            .setLength(length)
-                            .build()
-                    val resolved = upstream.open(chunkSpec)
-                    return ChunkOpenResult(resolved, upstream.responseHeaders)
+        val state =
+            trackStateResolver?.invoke(dataSpec.uri)
+                ?: candidateResolver(dataSpec.uri).let { (candidates, activeIdxHolder) ->
+                    val safeChunk = chunkSizeBytes.coerceAtLeast(1L)
+                    ChunkTrackState(
+                        urls = candidates,
+                        activeIndexHolder = activeIdxHolder,
+                        policy =
+                            resolveChunkStreamTrackPolicy(
+                                isAudioTrack = false,
+                                targetBitrateBps = 0L,
+                            ).copy(
+                                chunkSizeBytes = safeChunk,
+                                prefetchEnabled = prefetchHttpFactory != null,
+                                maxPrefetchBytes =
+                                    if (prefetchHttpFactory != null) {
+                                        minOf(safeChunk, MAX_VIDEO_PREFETCH_BYTES)
+                                    } else {
+                                        0L
+                                    },
+                            ),
+                    )
                 }
 
-                override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
-                    upstream.read(buffer, offset, length)
-
-                override fun close() {
-                    upstream.close()
+        val mainAdapter =
+            createHttpChunkAdapter(
+                httpDs = upstream,
+                abortFn = upstreamAbort,
+                specProvider = { baseSpec ?: dataSpec },
+            )
+        val prefetchFactory: (() -> ChunkStreamUpstream)? =
+            if (prefetchHttpFactory != null && state.policy.prefetchEnabled) {
+                {
+                    val created = prefetchHttpFactory.invoke()
+                    for (listener in extraTransferListeners) {
+                        created.dataSource.addTransferListener(listener)
+                    }
+                    createHttpChunkAdapter(
+                        httpDs = created.dataSource,
+                        abortFn = created.cancelActive,
+                        specProvider = { baseSpec ?: dataSpec },
+                    )
                 }
+            } else {
+                null
             }
+
         val eng =
             ResilientChunkedStreamEngine(
-                upstream = adapter,
-                candidateUrls = candidates,
-                chunkSizeBytes = chunkSizeBytes,
-                activeIndexHolder = activeIdxHolder,
+                upstream = mainAdapter,
+                candidateUrls = state.urls,
+                chunkSizeBytes = state.policy.chunkSizeBytes,
+                activeIndexHolder = state.activeIndexHolder,
+                trackPolicy = state.policy,
+                nodeHealthTracker = state.healthTracker,
+                prefetchUpstreamFactory = prefetchFactory,
             )
         engine = eng
         return eng.open(dataSpec.uri.toString(), dataSpec.position, dataSpec.length)
@@ -797,8 +631,8 @@ class ResilientChunkedDataSource(
         engine?.read(buffer, offset, length) ?: C.RESULT_END_OF_INPUT
 
     override fun getUri(): Uri? =
-        upstream.uri
-            ?: engine?.currentActiveUrl?.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
+        engine?.currentActiveUrl?.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
+            ?: upstream.uri
             ?: currentUri
 
     override fun getResponseHeaders(): Map<String, List<String>> =
