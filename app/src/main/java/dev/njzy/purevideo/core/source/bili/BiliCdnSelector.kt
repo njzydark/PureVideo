@@ -8,11 +8,23 @@ import org.json.JSONObject
 private val IPV4_HOST_REGEX = Regex("""^(\d{1,3}\.){3}\d{1,3}$""")
 private val XY_MCDN_REGEX = Regex("""^xy\d+\.mcdn\.""")
 private val XY_PCDN_QUAD_REGEX = Regex("""^xy\d+x\d+x\d+x\d+xy\.""")
+private val DOMESTIC_REWRITABLE_UPOS_HOST_REGEX =
+    Regex("""^upos-[a-z0-9]+-(?!302)[a-z0-9]+\.bilivideo\.com$""")
+
+private val CROSS_VENDOR_UPOS_FALLBACK_HOSTS =
+    listOf(
+        "upos-sz-mirrorali.bilivideo.com",
+        "upos-sz-mirroralib.bilivideo.com",
+        "upos-sz-estgoss.bilivideo.com",
+        "upos-sz-mirrorcoso1.bilivideo.com",
+        "upos-sz-mirrorhwb.bilivideo.com",
+    )
 
 private val TIER1_UPOS_PREFIXES =
     listOf(
         "upos-sz-mirrorcos",
-        "upos-sz-mirrorhw",
+        // Only direct-206 mirrorhwb stays Tier 1; bare mirrorhw and mirrorhwo1 302-redirect to slow yirujs.com PCDN.
+        "upos-sz-mirrorhwb",
         "upos-sz-mirrorali",
         "upos-sz-mirror08c",
         "upos-sz-estgcos",
@@ -35,6 +47,7 @@ private val TIER5_PCDN_TOKENS =
         "mcdn.bilivideo",
         "edge.mountaintoys.cn",
         "mountaintoys.cn",
+        "yirujs.com",
         "szbdyd.com",
         "pcdn",
         "bcache",
@@ -61,11 +74,11 @@ fun extractUrlHost(rawUrl: String): String {
 
 /**
  * Scores Bilibili CDN URLs by real-world stability for 4K/8K streaming:
- * - Tier 1 (+100): Domestic official UPOS mirrors (COS / HW / Ali / 08c / ESTG / HZ)
- * - Tier 2 (+70): Other domestic UPOS mirrors
+ * - Tier 1 (+100): Domestic official UPOS mirrors (COS / HW-b / Ali / 08c / ESTG / HZ)
+ * - Tier 2 (+70): Other domestic UPOS mirrors (e.g. mirrorbd, bare mirrorhw and mirrorhwo1 which may 302 to yirujs PCDN)
  * - Tier 3 (+40): Standard *.bilivideo.com / *.bilivideo.cn
  * - Tier 4 (+10): Overseas / Akamai nodes (high packet loss or strict 403 in CN; keep as fallback)
- * - Tier 5 (-100): Home-broadband PCDN / edge nodes (mcdn / mountaintoys.cn / szbdyd / pcdn / bcache / xy*x*x*x*xy.* / raw IP literal)
+ * - Tier 5 (-100): Home-broadband PCDN / edge nodes (mcdn / mountaintoys.cn / yirujs.com / szbdyd / pcdn / bcache / xy*x*x*x*xy.* / raw IP literal)
  */
 fun scoreCdnUrl(rawUrl: String): Int {
     val host = extractUrlHost(rawUrl)
@@ -118,8 +131,123 @@ fun rankCdnUrls(baseUrl: String, backupUrls: List<String> = emptyList()): List<S
         .map { it.value }
 }
 
+private fun hasDisallowedOsQueryParam(query: String): Boolean {
+    if (query.isEmpty()) return false
+    for (pair in query.split('&')) {
+        val eq = pair.indexOf('=')
+        if (eq <= 0) continue
+        if (pair.substring(0, eq).equals("os", ignoreCase = true)) {
+            val value = pair.substring(eq + 1).trim().lowercase(Locale.US)
+            if (value == "mcdn" || value == "bcache") return true
+        }
+    }
+    return false
+}
+
+private fun isRewritableDomesticUposUrl(rawUrl: String): Boolean {
+    val clean = rawUrl.trim()
+    val host = extractUrlHost(clean)
+    if (!DOMESTIC_REWRITABLE_UPOS_HOST_REGEX.matches(host)) return false
+    if (scoreCdnUrl(clean) <= 10) return false
+    val schemeIdx = clean.indexOf("://")
+    if (schemeIdx <= 0) return false
+    val afterScheme = clean.substring(schemeIdx + 3)
+    val pathStart = afterScheme.indexOf('/')
+    if (pathStart < 0) return false
+    val pathAndQuery = afterScheme.substring(pathStart).substringBefore('#')
+    val queryIdx = pathAndQuery.indexOf('?')
+    val path = if (queryIdx >= 0) pathAndQuery.substring(0, queryIdx) else pathAndQuery
+    if ("/upgcxcode/" !in path) return false
+    val query = if (queryIdx >= 0) pathAndQuery.substring(queryIdx + 1) else ""
+    return !hasDisallowedOsQueryParam(query)
+}
+
+private fun rewriteUposUrlHostToHttps(templateUrl: String, targetHost: String): String? {
+    val clean = templateUrl.trim()
+    val schemeIdx = clean.indexOf("://")
+    if (schemeIdx <= 0) return null
+    val afterScheme = clean.substring(schemeIdx + 3)
+    val pathStart = afterScheme.indexOf('/')
+    if (pathStart < 0) return null
+    return "https://$targetHost${afterScheme.substring(pathStart)}"
+}
+
+private enum class UposVendor { ALI, COS, HW, OTHER }
+
+private fun classifyUposVendor(rawUrl: String): UposVendor {
+    val host = extractUrlHost(rawUrl)
+    return when {
+        "mirrorali" in host || "estgoss" in host -> UposVendor.ALI
+        "mirrorcos" in host || "estgcos" in host || "tf-all-tx" in host -> UposVendor.COS
+        "mirrorhw" in host || "estghw" in host || "mirror08" in host || "tf-all-hw" in host -> UposVendor.HW
+        else -> UposVendor.OTHER
+    }
+}
+
+private fun interleaveByVendor(tier1Urls: List<String>): List<String> {
+    if (tier1Urls.size <= 1) return tier1Urls
+    val queues = LinkedHashMap<UposVendor, ArrayDeque<String>>()
+    for (url in tier1Urls) {
+        queues.getOrPut(classifyUposVendor(url)) { ArrayDeque() }.addLast(url)
+    }
+    if (queues.size <= 1) return tier1Urls
+    val result = ArrayList<String>(tier1Urls.size)
+    while (true) {
+        var progressed = false
+        for (queue in queues.values) {
+            if (queue.isNotEmpty()) {
+                result += queue.removeFirst()
+                progressed = true
+            }
+        }
+        if (!progressed) break
+    }
+    return result
+}
+
 /**
- * Extracts all ranked candidate URLs from a Bilibili DASH / durl JSON object.
+ * Expands a ranked Bilibili stream URL list with cross-vendor domestic Tier-1 UPOS mirrors
+ * whenever a safe signed domestic `/upgcxcode/` UPOS template (`os != mcdn/bcache`, non-302,
+ * non-overseas) is present.
+ *
+ * Ordering:
+ * 1. Combined Tier-1 (`score == 100`: original Tier-1 + synthesized cross-vendor fallbacks)
+ *    interleaved round-robin by cloud vendor (`ALI` / `COS` / `HW` / `OTHER`), starting with
+ *    the vendor of `#0` (or `ALI` when no original Tier-1 exists) so the very first failover
+ *    immediately escapes a congested cloud vendor instead of stepping through 3 same-vendor hosts;
+ * 2. Remaining original Tier-2/3/4/5 URLs preserved at the tail as failover safety net.
+ */
+fun expandDomesticUposMirrors(rankedUrls: List<String>): List<String> {
+    if (rankedUrls.isEmpty()) return rankedUrls
+    val templateUrl = rankedUrls.firstOrNull { isRewritableDomesticUposUrl(it) } ?: return rankedUrls
+
+    val existingHosts =
+        rankedUrls.mapNotNullTo(HashSet()) { url ->
+            extractUrlHost(url).takeIf { it.isNotEmpty() }
+        }
+    val synthesized =
+        CROSS_VENDOR_UPOS_FALLBACK_HOSTS.mapNotNull { fallbackHost ->
+            if (fallbackHost in existingHosts) null
+            else rewriteUposUrlHostToHttps(templateUrl, fallbackHost)
+        }
+
+    val tier1Combined = LinkedHashSet<String>(rankedUrls.size + synthesized.size)
+    for (url in rankedUrls) {
+        if (scoreCdnUrl(url) == 100) tier1Combined += url
+    }
+    tier1Combined += synthesized
+
+    val merged = LinkedHashSet<String>(rankedUrls.size + synthesized.size)
+    merged += interleaveByVendor(tier1Combined.toList())
+    for (url in rankedUrls) {
+        if (scoreCdnUrl(url) != 100) merged += url
+    }
+    return merged.toList()
+}
+
+/**
+ * Extracts all ranked candidate URLs from a Bilibili DASH / durl JSON object,
+ * augmented with cross-vendor domestic UPOS mirrors when safely rewritable.
  */
 fun extractRankedStreamUrls(obj: JSONObject): List<String> {
     val base =
@@ -138,7 +266,7 @@ fun extractRankedStreamUrls(obj: JSONObject): List<String> {
             obj.optString("backupUrl").ifBlank { obj.optString("backup_url") }.trim()
         if (singleBackup.isNotEmpty()) backups += singleBackup
     }
-    return rankCdnUrls(base, backups)
+    return expandDomesticUposMirrors(rankCdnUrls(base, backups))
 }
 
 /**

@@ -14,6 +14,8 @@ import dev.njzy.purevideo.core.source.client
 import dev.njzy.purevideo.core.source.resolveScopedStreamTimeouts
 import dev.njzy.purevideo.core.source.safe
 import dev.njzy.purevideo.core.source.bili.biliCodecPriority
+import dev.njzy.purevideo.core.source.bili.expandDomesticUposMirrors
+import dev.njzy.purevideo.core.source.bili.extractRankedStreamUrls
 import dev.njzy.purevideo.core.source.bili.rankCdnUrls
 import dev.njzy.purevideo.core.source.bili.scoreCdnUrl
 import dev.njzy.purevideo.player.CINEMA_LIVE_BACK_BUFFER_DURATION_MS
@@ -48,6 +50,7 @@ import java.net.SocketException
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.SSLException
+import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -100,29 +103,175 @@ class BiliHighBitrateStreamingTest {
         assertTrue(biliCodecPriority("hev1.2.4.L153", 12, qn = 125) > biliCodecPriority("avc1.640033", 7, qn = 125))
     }
 
+    @Test
+    fun `bili cdn selector demotes yirujs pcdn, bare mirrorhw and mirrorhwo1 while keeping mirrorhwb in tier 1`() {
+        val yirujsNode = "https://zz12.yirujs.com/upgcxcode/01/02/video.m4s?os=hwbv"
+        val yirujsNode13 = "https://zz13.yirujs.com/upgcxcode/01/02/audio.m4s?os=hwbv"
+        val yirujsApex = "https://yirujs.com/upgcxcode/01/02/video.m4s"
+        val bareMirrorHw = "https://upos-sz-mirrorhw.bilivideo.com/upgcxcode/01/02/video.m4s?os=hwbv"
+        val bareMirrorHwPort = "https://upos-sz-mirrorhw.bilivideo.com:443/upgcxcode/01/02/video.m4s?os=hwbv"
+        val mirrorHwo1 = "https://upos-sz-mirrorhwo1.bilivideo.com/upgcxcode/01/02/audio.m4s?os=hwbv"
+        val mirrorBd = "https://upos-sz-mirrorbd.bilivideo.com/upgcxcode/01/02/video.m4s?os=bdbv"
+        val mirrorHwb = "https://upos-sz-mirrorhwb.bilivideo.com/upgcxcode/01/02/video.m4s?os=hwbv"
+
+        assertEquals(-100, scoreCdnUrl(yirujsNode))
+        assertEquals(-100, scoreCdnUrl(yirujsNode13))
+        assertEquals(-100, scoreCdnUrl(yirujsApex))
+        assertEquals(70, scoreCdnUrl(bareMirrorHw))
+        assertEquals(70, scoreCdnUrl(bareMirrorHwPort))
+        assertEquals(70, scoreCdnUrl(mirrorHwo1))
+        assertEquals(70, scoreCdnUrl(mirrorBd))
+        assertEquals(100, scoreCdnUrl(mirrorHwb))
+
+        val ranked = rankCdnUrls(baseUrl = mirrorHwo1, backupUrls = listOf(yirujsNode13, bareMirrorHw, mirrorHwb, mirrorBd))
+        assertEquals(listOf(mirrorHwb, mirrorHwo1, bareMirrorHw, mirrorBd, yirujsNode13), ranked)
+    }
+
+    @Test
+    fun `expandDomesticUposMirrors interleaves tier 1 mirrors round-robin by cloud vendor and preserves safe guardrails`() {
+        val pathAndQuery = "/upgcxcode/88/99/123456-1-100026.m4s?e=ig8eux%2B1&uipk=5&os=bdbv&oi=1001&trid=abc"
+
+        // Case 0: Real BV1QqKn6FESP 3x Tencent COS list -> round-robin puts ALI (#1) and HWb (#2) immediately after #0 COS
+        val cosPath = "/upgcxcode/12/34/bv1qq-4k120.m4s?e=sig&os=cosbv&oi=7"
+        val cosO1 = "https://upos-sz-mirrorcoso1.bilivideo.com$cosPath"
+        val cos = "https://upos-sz-mirrorcos.bilivideo.com$cosPath"
+        val cosB = "https://upos-sz-mirrorcosb.bilivideo.com$cosPath"
+        val expandedCos =
+            extractRankedStreamUrls(
+                JSONObject(
+                    """{
+                        "baseUrl": "$cosO1",
+                        "backupUrl": ["$cos", "$cosB"]
+                    }"""
+                )
+            )
+        assertEquals(
+            listOf(
+                cosO1,
+                "https://upos-sz-mirrorali.bilivideo.com$cosPath",
+                "https://upos-sz-mirrorhwb.bilivideo.com$cosPath",
+                cos,
+                "https://upos-sz-mirroralib.bilivideo.com$cosPath",
+                cosB,
+                "https://upos-sz-estgoss.bilivideo.com$cosPath",
+            ),
+            expandedCos,
+        )
+
+        // Case 1: Single-vendor Baidu mirrorbd / mirrorbdb (with non-443 port) -> synthesized Tier-1 hosts round-robin (ALI -> COS -> HW -> ALI -> ALI) ahead of originals
+        val mirrorBdPort = "http://upos-sz-mirrorbd.bilivideo.com:4483$pathAndQuery"
+        val mirrorBdb = "https://upos-sz-mirrorbdb.bilivideo.com$pathAndQuery"
+        val expandedBd =
+            extractRankedStreamUrls(
+                JSONObject(
+                    """{
+                        "baseUrl": "$mirrorBdPort",
+                        "backupUrl": ["$mirrorBdPort", "$mirrorBdb"]
+                    }"""
+                )
+            )
+        assertEquals(
+            listOf(
+                "https://upos-sz-mirrorali.bilivideo.com$pathAndQuery",
+                "https://upos-sz-mirrorcoso1.bilivideo.com$pathAndQuery",
+                "https://upos-sz-mirrorhwb.bilivideo.com$pathAndQuery",
+                "https://upos-sz-mirroralib.bilivideo.com$pathAndQuery",
+                "https://upos-sz-estgoss.bilivideo.com$pathAndQuery",
+                mirrorBdPort,
+                mirrorBdb,
+            ),
+            expandedBd,
+        )
+
+        // Case 2: All Tier-2 mirrorhwo1 + bare mirrorhw (+ mcdn backup) -> round-robin synthesized Tier-1 leads, 302-prone HW nodes demoted to tail
+        val hwPathQuery = "/upgcxcode/88/99/123456-1-30280.m4s?e=sig&os=hwbv&deadline=1770000000"
+        val mirrorHwo1 = "https://upos-sz-mirrorhwo1.bilivideo.com$hwPathQuery"
+        val bareHw = "https://upos-sz-mirrorhw.bilivideo.com$hwPathQuery"
+        val mcdnBackup = "https://xy114x80x12x34xy.mcdn.bilivideo.cn:4483$hwPathQuery"
+        val expandedBareHw = expandDomesticUposMirrors(rankCdnUrls(mirrorHwo1, listOf(bareHw, mcdnBackup)))
+        assertEquals("https://upos-sz-mirrorali.bilivideo.com$hwPathQuery", expandedBareHw[0])
+        assertEquals("https://upos-sz-mirrorcoso1.bilivideo.com$hwPathQuery", expandedBareHw[1])
+        assertEquals("https://upos-sz-mirrorhwb.bilivideo.com$hwPathQuery", expandedBareHw[2])
+        assertEquals("https://upos-sz-mirroralib.bilivideo.com$hwPathQuery", expandedBareHw[3])
+        assertEquals("https://upos-sz-estgoss.bilivideo.com$hwPathQuery", expandedBareHw[4])
+        assertEquals(listOf(mirrorHwo1, bareHw, mcdnBackup), expandedBareHw.drop(5))
+
+        // Case 3: Existing mixed Tier-1 (estgcos + mirrorali) starts with #0's vendor (COS), interleaves ALI & HW without host duplication
+        val cosPathQuery = "/upgcxcode/12/34/video.m4s?e=sig&os=estgcos&oi=9"
+        val estgcos = "https://upos-sz-estgcos.bilivideo.com$cosPathQuery"
+        val existingAli = "https://upos-sz-mirrorali.bilivideo.com$cosPathQuery"
+        val tailBd = "https://upos-sz-mirrorbd.bilivideo.com$cosPathQuery"
+        val expandedTier1 = expandDomesticUposMirrors(listOf(estgcos, existingAli, tailBd))
+        assertEquals(
+            listOf(
+                estgcos,
+                existingAli,
+                "https://upos-sz-mirrorhwb.bilivideo.com$cosPathQuery",
+                "https://upos-sz-mirrorcoso1.bilivideo.com$cosPathQuery",
+                "https://upos-sz-mirroralib.bilivideo.com$cosPathQuery",
+                "https://upos-sz-estgoss.bilivideo.com$cosPathQuery",
+                tailBd,
+            ),
+            expandedTier1,
+        )
+
+        // Case 4: Audio track with [mirrorhwo1, mirrorhwb] promotes direct-206 mirrorhwb (#0) -> ALI (#1) -> COS (#2), pushing mirrorhwo1 to tail
+        val mirrorHwb = "https://upos-sz-mirrorhwb.bilivideo.com$hwPathQuery"
+        val expandedAudioHw = expandDomesticUposMirrors(rankCdnUrls(mirrorHwo1, listOf(mirrorHwb)))
+        assertEquals(
+            listOf(
+                mirrorHwb,
+                "https://upos-sz-mirrorali.bilivideo.com$hwPathQuery",
+                "https://upos-sz-mirrorcoso1.bilivideo.com$hwPathQuery",
+                "https://upos-sz-mirroralib.bilivideo.com$hwPathQuery",
+                "https://upos-sz-estgoss.bilivideo.com$hwPathQuery",
+                mirrorHwo1,
+            ),
+            expandedAudioHw,
+        )
+
+        // Case 5: Negative safety guardrails -> NEVER synthesize rewritten mirrors for os=mcdn, os=bcache, 302, overseas, Akamai, or non-/upgcxcode/
+        val osMcdn = listOf("https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/a/b.m4s?e=1&os=mcdn&oi=2")
+        val osBcache = listOf("https://upos-sz-mirrorbd.bilivideo.com/upgcxcode/a/b.m4s?e=1&os=bcache&oi=2")
+        val upos302 = listOf("https://upos-sz-302mirrorcos.bilivideo.com/upgcxcode/a/b.m4s?e=1&os=cosbv")
+        val overseasAli = listOf("https://upos-sz-mirroraliov.bilivideo.com/upgcxcode/a/b.m4s?e=1&os=aliv")
+        val akamai = listOf("https://upos-hz-mirrorakam.akamaized.net/upgcxcode/a/b.m4s?e=1&os=akam")
+        val nonUpgcx = listOf("https://upos-sz-mirrorbd.bilivideo.com/live-bvc/123/stream.m4s?os=bdbv")
+
+        assertEquals(osMcdn, expandDomesticUposMirrors(osMcdn))
+        assertEquals(osBcache, expandDomesticUposMirrors(osBcache))
+        assertEquals(upos302, expandDomesticUposMirrors(upos302))
+        assertEquals(overseasAli, expandDomesticUposMirrors(overseasAli))
+        assertEquals(akamai, expandDomesticUposMirrors(akamai))
+        assertEquals(nonUpgcx, expandDomesticUposMirrors(nonUpgcx))
+    }
+
     // ==================== 2. Track Policy & Unbounded Continuous Stream ====================
 
     @Test
-    fun `track policy defaults to unbounded continuous stream with sub-realtime slow thresholds and 6s window`() {
+    fun `track policy defaults to unbounded continuous stream with 1_05x video slow thresholds and 6s window`() {
         val fourK13M = resolveChunkStreamTrackPolicy(isAudioTrack = false, targetBitrateBps = 13_875_000L)
         assertEquals(ChunkTrackKind.VIDEO, fourK13M.trackKind)
         assertEquals(C.LENGTH_UNSET.toLong(), fourK13M.chunkSizeBytes)
         assertEquals(6_000L, fourK13M.slowNodeMinElapsedMs)
         assertEquals(1024L * 1024L, fourK13M.slowNodeMinBytesSampled)
         assertEquals(SLOW_SWITCH_MIN_INTERVAL_MS, fourK13M.slowSwitchMinIntervalMs)
-        assertEquals((13_875_000L / 8L * 0.75).toLong(), fourK13M.slowNodeThresholdBytesPerSec) // ~1300 KB/s
+        assertEquals((13_875_000L / 8L * 1.05).toLong(), fourK13M.slowNodeThresholdBytesPerSec)
+
+        val fourK120Fps24M = resolveChunkStreamTrackPolicy(isAudioTrack = false, targetBitrateBps = 24_560_000L)
+        assertEquals((24_560_000L / 8L * 1.05).toLong(), fourK120Fps24M.slowNodeThresholdBytesPerSec) // 3,223,500 B/s
 
         val highBitrate20M = resolveChunkStreamTrackPolicy(isAudioTrack = false, targetBitrateBps = 20_000_000L)
-        assertEquals(1_875_000L, highBitrate20M.slowNodeThresholdBytesPerSec)
+        assertEquals(2_625_000L, highBitrate20M.slowNodeThresholdBytesPerSec)
 
         val eightMbpsVideo = resolveChunkStreamTrackPolicy(isAudioTrack = false, targetBitrateBps = 8_000_000L)
-        assertEquals(750_000L, eightMbpsVideo.slowNodeThresholdBytesPerSec)
+        assertEquals(1_050_000L, eightMbpsVideo.slowNodeThresholdBytesPerSec)
 
         val lowBitrateVideo = resolveChunkStreamTrackPolicy(isAudioTrack = false, targetBitrateBps = 1_500_000L)
         assertEquals(LOW_BITRATE_VIDEO_SLOW_FLOOR_BYTES_PER_SEC, lowBitrateVideo.slowNodeThresholdBytesPerSec)
 
         val sixMbpsVideo = resolveChunkStreamTrackPolicy(isAudioTrack = false, targetBitrateBps = 6_000_000L)
-        assertEquals((6_000_000L / 8L * 0.80).toLong(), sixMbpsVideo.slowNodeThresholdBytesPerSec)
+        assertEquals((6_000_000L / 8L * 1.05).toLong(), sixMbpsVideo.slowNodeThresholdBytesPerSec)
 
         val unknownVideo = resolveChunkStreamTrackPolicy(isAudioTrack = false, targetBitrateBps = 0L)
         assertEquals(DEFAULT_VIDEO_SLOW_FLOOR_BYTES_PER_SEC, unknownVideo.slowNodeThresholdBytesPerSec)
@@ -215,7 +364,7 @@ class BiliHighBitrateStreamingTest {
     // ==================== 3. Live-4K Regression Tests: TTFB Isolation, Ping-Pong & Tier Protection ====================
 
     @Test
-    fun `high open ttfb never pollutes pure read throughput and healthy 1698-1946 KBps 4K stream stays locked on primary`() {
+    fun `high open ttfb never pollutes pure read throughput and healthy above-1_05x 4K stream stays locked on primary`() {
         val totalSize = 24 * 1024 * 1024 // 24 MiB (~14s of 13.88 Mbps 4K video)
         val payload = ByteArray(totalSize) { (it and 0xFF).toByte() }
         val upos0 = "https://upos-sz-mirrorcoso1.bilivideo.com/v.m4s"
@@ -245,8 +394,8 @@ class BiliHighBitrateStreamingTest {
                     val n = minOf(length, totalSize - pos, 256 * 1024)
                     System.arraycopy(payload, pos, buffer, offset, n)
                     pos += n
-                    // 256 KiB in 150 ms -> ~1,748 KB/s (in the exact 1698-1946 KB/s range from real 4K logs)
-                    fakeNowNs.addAndGet(150_000_000L)
+                    // 256 KiB in 130 ms -> ~2,016 KB/s (> 1,821 KB/s = 1.05x of 13.875 Mbps)
+                    fakeNowNs.addAndGet(130_000_000L)
                     return n
                 }
 
@@ -275,6 +424,73 @@ class BiliHighBitrateStreamingTest {
         assertEquals("Healthy 4K stream with high open TTFB must never switch nodes", listOf(upos0), opens)
         assertEquals(0, activeIdx.get())
         assertEquals(upos0, engine.currentActiveUrl)
+    }
+
+    @Test
+    fun `high-bitrate 24_56M stream running below 1_05x switches cross-vendor to faster upos mirror before buffer drains`() {
+        val totalSize = 24 * 1024 * 1024 // 24 MiB
+        val payload = ByteArray(totalSize) { ((it * 19 + 5) and 0xFF).toByte() }
+        val slowCos = "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/1/2/v.m4s?os=cosbv"
+        val fastAli = "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/1/2/v.m4s?os=cosbv"
+        val fakeNowNs = AtomicLong(10_000_000_000L)
+        val activeIdx = AtomicInteger(0)
+        val opens = mutableListOf<Pair<String, Long>>()
+
+        val upstream =
+            object : ChunkStreamUpstream {
+                private var cur = ""
+                private var pos = 0
+
+                override fun open(url: String, position: Long, length: Long): ChunkOpenResult {
+                    opens += url to position
+                    cur = url
+                    pos = position.toInt()
+                    fakeNowNs.addAndGet(50_000_000L)
+                    return ChunkOpenResult(
+                        bytesReturned = (totalSize - pos).toLong(),
+                        responseHeaders = mapOf("Content-Range" to listOf("bytes $pos-${totalSize - 1}/$totalSize")),
+                    )
+                }
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    if (pos >= totalSize) return C.RESULT_END_OF_INPUT
+                    val n = minOf(length, totalSize - pos, 256 * 1024)
+                    System.arraycopy(payload, pos, buffer, offset, n)
+                    pos += n
+                    // slowCos: 256 KiB in 93 ms -> ~2.82 MB/s (< 3.22 MB/s = 1.05x of 24.56 Mbps)
+                    // fastAli: 256 KiB in 36 ms -> ~7.28 MB/s
+                    fakeNowNs.addAndGet(if (cur == slowCos) 93_000_000L else 36_000_000L)
+                    return n
+                }
+
+                override fun close() {}
+            }
+
+        val engine =
+            ResilientChunkedStreamEngine(
+                upstream = upstream,
+                candidateUrls = listOf(slowCos, fastAli),
+                activeIndexHolder = activeIdx,
+                trackPolicy = resolveChunkStreamTrackPolicy(isAudioTrack = false, targetBitrateBps = 24_560_000L),
+                clockNs = { fakeNowNs.get() },
+            )
+        engine.open(slowCos, 0L, C.LENGTH_UNSET.toLong())
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(256 * 1024)
+        while (true) {
+            val n = engine.read(buf, 0, buf.size)
+            if (n == C.RESULT_END_OF_INPUT) break
+            out.write(buf, 0, n)
+        }
+        engine.close()
+
+        assertArrayEquals(payload, out.toByteArray())
+        assertEquals(1, activeIdx.get())
+        assertEquals(fastAli, engine.currentActiveUrl)
+        assertEquals(2, opens.size)
+        assertEquals(slowCos, opens[0].first)
+        assertEquals(fastAli, opens[1].first)
+        assertTrue("Switch must occur at exact offset after 6s window", opens[1].second in (15L * 1024 * 1024)..(18L * 1024 * 1024))
     }
 
     @Test

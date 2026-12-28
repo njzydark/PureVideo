@@ -41,8 +41,8 @@ fun resolveChunkStreamTrackPolicy(isAudioTrack: Boolean, targetBitrateBps: Long 
     val threshold = when {
         isAudioTrack -> maxOf(DEFAULT_AUDIO_SLOW_FLOOR_BYTES_PER_SEC, (bytesPerSec * 0.75).toLong())
         bitrate in 1L until LOW_BITRATE_VIDEO_THRESHOLD_BPS ->
-            maxOf(LOW_BITRATE_VIDEO_SLOW_FLOOR_BYTES_PER_SEC, (bytesPerSec * 0.80).toLong())
-        else -> maxOf(DEFAULT_VIDEO_SLOW_FLOOR_BYTES_PER_SEC, (bytesPerSec * 0.75).toLong())
+            maxOf(LOW_BITRATE_VIDEO_SLOW_FLOOR_BYTES_PER_SEC, (bytesPerSec * 1.05).toLong())
+        else -> maxOf(DEFAULT_VIDEO_SLOW_FLOOR_BYTES_PER_SEC, (bytesPerSec * 1.05).toLong())
     }
     return ChunkStreamTrackPolicy(
         trackKind = if (isAudioTrack) ChunkTrackKind.AUDIO else ChunkTrackKind.VIDEO,
