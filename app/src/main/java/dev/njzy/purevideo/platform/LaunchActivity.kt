@@ -14,6 +14,7 @@ import dev.njzy.purevideo.core.update.AppUpdateManager
 import dev.njzy.purevideo.ui.CinemaWindowHub
 import dev.njzy.purevideo.ui.KeyboardShortcutRegistry
 import dev.njzy.purevideo.ui.WINDOW_SCOPE_BROWSE
+import dev.njzy.purevideo.ui.isPureVideoPlaybackActive
 
 class LaunchActivity : SpatialLaunchActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -58,6 +59,10 @@ class LaunchActivity : SpatialLaunchActivity() {
         super.onWindowFocusChanged(hasFocus)
         if (!hasFocus) {
             KeyboardShortcutRegistry.clearConsumedKeys(WINDOW_SCOPE_BROWSE)
+        } else if (BuildConfig.IN_APP_UPDATE_ENABLED) {
+            AppUpdateManager.get(applicationContext).onWindowFocused(
+                isPlayer = isPureVideoPlaybackActive(),
+            )
         }
     }
 

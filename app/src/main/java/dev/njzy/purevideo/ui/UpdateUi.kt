@@ -30,6 +30,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -387,6 +388,19 @@ fun UpdateDetailsSheetContent(l: Library) {
     val state by manager.state.collectAsState()
     val notice by manager.notice.collectAsState()
     val currentVer = manager.currentVersionName
+    val isSheetWindowFocused = LocalWindowInfo.current.isWindowFocused
+
+    // Entry pre-check: never display stale "待系统授权安装" if permission was already granted
+    LaunchedEffect(Unit) {
+        manager.syncInstallPermissionState(isPlayer = isPureVideoPlaybackActive(l))
+    }
+
+    // ObsidianSheet renders in its own BasicSheet modal window; catch focus return here too
+    LaunchedEffect(isSheetWindowFocused) {
+        if (isSheetWindowFocused) {
+            manager.onWindowFocused(isPlayer = isPureVideoPlaybackActive(l))
+        }
+    }
 
     val release: UpdateReleaseInfo? =
         when (val s = state) {
@@ -908,7 +922,7 @@ private fun UpdateActionButtonsRow(
                     }
                     Pill("下载并安装", PVIcons.Download, white = true, compact = true) {
                         manager.clearNotice()
-                        manager.startDownload(state.release) { l.target != null }
+                        manager.startDownload(state.release) { isPureVideoPlaybackActive(l) }
                     }
                 }
             }
@@ -944,7 +958,7 @@ private fun UpdateActionButtonsRow(
                     manager.exportReadyApkToDownloads()
                 }
                 Pill("立即安装", PVIcons.UpdateArrow, white = true, compact = true) {
-                    manager.installReadyApk(isPlayer = l.target != null)
+                    manager.installReadyApk(isPlayer = isPureVideoPlaybackActive(l))
                 }
             }
         }
@@ -958,7 +972,7 @@ private fun UpdateActionButtonsRow(
                     manager.exportReadyApkToDownloads()
                 }
                 Pill("前往授权", white = true, compact = true) {
-                    manager.openInstallPermissionSettings()
+                    manager.openInstallPermissionSettings(isPlayer = isPureVideoPlaybackActive(l))
                 }
             }
         }
@@ -979,7 +993,7 @@ private fun UpdateActionButtonsRow(
                 if (state.canRetry && release != null) {
                     Pill("重试", icons.Refresh, white = true, compact = true) {
                         manager.clearNotice()
-                        manager.startDownload(release) { l.target != null }
+                        manager.startDownload(release) { isPureVideoPlaybackActive(l) }
                     }
                 } else {
                     Pill("重新检查", icons.Refresh, white = true, compact = true) {

@@ -54,6 +54,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.text.font.FontWeight
@@ -896,6 +897,7 @@ fun TopNavBar(
                     ) {
                         l.navOverflowOpen = false
                         l.updateManager.clearNotice()
+                        l.updateManager.syncInstallPermissionState(isPlayer = isPureVideoPlaybackActive(l))
                         l.modal("检查更新")
                     }
                 }
@@ -4133,16 +4135,41 @@ fun WindowContainerScope.HomePage() {
             }
         }
 
-        // Auto-resume APK install when returning from system Unknown App Sources settings
-        val latestIsCinemaActive by rememberUpdatedState(isCinemaActive)
+        // Keep live playback guard bound so AppOpsManager / polling watchers never interrupt video playback
+        DisposableEffect(l) {
+            l.updateManager.bindPlaybackStateProvider { isPureVideoPlaybackActive(l) }
+            onDispose {}
+        }
+
+        // Auto-resume APK install on focus return (PICO Space OS Multi-Resume side-by-side settings window)
+        // and lifecycle transitions (ON_START/ON_RESUME recheck; ON_STOP pauses wait-period watchers).
+        val latestIsPlaybackActive by rememberUpdatedState(isPureVideoPlaybackActive(l))
+        val isWindowFocused = LocalWindowInfo.current.isWindowFocused
+        LaunchedEffect(isWindowFocused) {
+            if (isWindowFocused) {
+                l.updateManager.onWindowFocused(isPlayer = latestIsPlaybackActive)
+            }
+        }
         DisposableEffect(lifecycleOwner) {
             val observer = LifecycleEventObserver { _, event ->
-                if (event == Lifecycle.Event.ON_RESUME) {
-                    l.updateManager.onActivityResumed(isPlayer = latestIsCinemaActive)
+                when (event) {
+                    Lifecycle.Event.ON_START -> {
+                        l.updateManager.onActivityStarted(isPlayer = latestIsPlaybackActive)
+                    }
+                    Lifecycle.Event.ON_RESUME -> {
+                        l.updateManager.onActivityResumed(isPlayer = latestIsPlaybackActive)
+                    }
+                    Lifecycle.Event.ON_STOP -> {
+                        l.updateManager.onActivityStopped()
+                    }
+                    else -> Unit
                 }
             }
             lifecycleOwner.lifecycle.addObserver(observer)
-            onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+            onDispose {
+                lifecycleOwner.lifecycle.removeObserver(observer)
+                l.updateManager.onActivityStopped()
+            }
         }
     }
     var hasInitializedWindow by remember { mutableStateOf(false) }

@@ -776,6 +776,13 @@ fun Dialogs(l: Library, local: () -> Unit) {
                                 val autoCheckEnabled by l.updateManager.autoCheckEnabled.collectAsState()
                                 val soundEnabled by l.updateManager.soundEnabled.collectAsState()
                                 if (updateEligible) {
+                                    LaunchedEffect(updateState) {
+                                        if (updateState is dev.njzy.purevideo.core.update.AppUpdateState.NeedInstallPermission) {
+                                            l.updateManager.syncInstallPermissionState(
+                                                isPlayer = isPureVideoPlaybackActive(l),
+                                            )
+                                        }
+                                    }
                                     HairlineHorizontalDivider()
                                     ObsidianSectionHeader("软件更新")
                                     Column(
@@ -787,6 +794,9 @@ fun Dialogs(l: Library, local: () -> Unit) {
                                             subtitle = resolveUpdateSettingsSubtitle(updateState, versionName),
                                             onClick = {
                                                 l.updateManager.clearNotice()
+                                                l.updateManager.syncInstallPermissionState(
+                                                    isPlayer = isPureVideoPlaybackActive(l),
+                                                )
                                                 l.pushModal("检查更新")
                                                 if (
                                                     updateState is dev.njzy.purevideo.core.update.AppUpdateState.Idle ||

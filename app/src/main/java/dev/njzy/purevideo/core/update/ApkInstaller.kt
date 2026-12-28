@@ -1,5 +1,7 @@
 package dev.njzy.purevideo.core.update
 
+import android.Manifest
+import android.app.AppOpsManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
@@ -11,9 +13,11 @@ import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.Settings
+import android.util.Log
 import androidx.core.content.FileProvider
 import java.io.File
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class ArchivePackageSnapshot(
     val packageName: String,
@@ -65,6 +69,45 @@ object ApkInstaller {
 
     fun canRequestPackageInstalls(ctx: Context): Boolean =
         runCatching { ctx.packageManager.canRequestPackageInstalls() }.getOrDefault(false)
+
+    fun resolveRequestInstallPackagesOp(): String =
+        runCatching {
+            AppOpsManager.permissionToOp(Manifest.permission.REQUEST_INSTALL_PACKAGES)
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "android:request_install_packages"
+
+    fun startWatchingInstallPermission(
+        ctx: Context,
+        onChanged: () -> Unit,
+    ): InstallPermissionWatcherHandle? =
+        runCatching {
+            val appOps = ctx.getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager ?: return null
+            val op = resolveRequestInstallPackagesOp()
+            val pkg = ctx.packageName
+            val listener =
+                AppOpsManager.OnOpChangedListener { changedOp, changedPkg ->
+                    if (
+                        (changedPkg == null || changedPkg == pkg) &&
+                            (changedOp == null || changedOp == op)
+                    ) {
+                        onChanged()
+                    }
+                }
+            appOps.startWatchingMode(op, pkg, listener)
+            object : InstallPermissionWatcherHandle {
+                private val stopped = AtomicBoolean(false)
+
+                override fun stop() {
+                    if (stopped.compareAndSet(false, true)) {
+                        runCatching { appOps.stopWatchingMode(listener) }
+                    }
+                }
+            }
+        }.onFailure { err ->
+            Log.w(
+                "PureVideoUpdate",
+                "AppOpsManager install-permission watch unavailable (${err.javaClass.simpleName}): ${err.message}",
+            )
+        }.getOrNull()
 
     fun openUnknownSourcesSettings(ctx: Context): Result<Unit> =
         runCatching {

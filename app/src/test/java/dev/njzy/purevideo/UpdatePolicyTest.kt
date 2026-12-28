@@ -10,6 +10,18 @@ import dev.njzy.purevideo.ui.pushModalStack
 import dev.njzy.purevideo.ui.resolveTopNavOffsetX
 import dev.njzy.purevideo.ui.resolveUpdateOrbTooltipText
 import dev.njzy.purevideo.ui.resolveUpdateSettingsSubtitle
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -778,5 +790,435 @@ class UpdatePolicyTest {
         val freshRoot = openRootModalStack("检查更新")
         assertEquals(listOf("检查更新"), freshRoot)
         assertFalse(freshRoot.size > 1)
+    }
+
+    private fun sampleUpdateRelease(): UpdateReleaseInfo =
+        UpdateReleaseInfo(
+            schemaVersion = 1,
+            tag = "v1.0.50",
+            versionName = "1.0.50",
+            versionCode = 150L,
+            minSdk = 35,
+            publishedAt = "2026-12-28T10:00:00Z",
+            apkName = "PureVideo-v1.0.50-arm64-v8a.apk",
+            apkSize = 55_000_000L,
+            sha256 = sampleSha,
+            apkUrl = "https://example.com/PureVideo-v1.0.50-arm64-v8a.apk",
+        )
+
+    private fun awaitCondition(timeoutMs: Long = 3_000L, condition: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (condition()) return
+            Thread.sleep(10L)
+        }
+        assertTrue("Condition not met within ${timeoutMs}ms", condition())
+    }
+
+    @Test
+    fun installPermissionFocusResumeAndAppOpsAutoInstallExactlyOnceUnderConcurrency() {
+        val rel = sampleUpdateRelease()
+        val apkPath = "/tmp/PureVideo-v1.0.50.apk"
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val state = MutableStateFlow<AppUpdateState>(AppUpdateState.Idle)
+        val granted = AtomicBoolean(false)
+        val settingsOpens = AtomicInteger(0)
+        val verifyCalls = AtomicInteger(0)
+        val installCalls = AtomicInteger(0)
+        val appOpsStarts = AtomicInteger(0)
+        val appOpsStops = AtomicInteger(0)
+        val appOpsCallback = AtomicReference<(() -> Unit)?>(null)
+
+        val coordinator =
+            InstallPermissionCoordinator(
+                scope = scope,
+                stateFlow = state,
+                isEligible = { true },
+                isPlayerActive = { false },
+                canRequestPackageInstalls = { granted.get() },
+                fileExists = { true },
+                verifyApk = { _, _ ->
+                    verifyCalls.incrementAndGet()
+                    Thread.sleep(35L)
+                    null
+                },
+                onDeleteCorruptApk = {},
+                openUnknownSourcesSettings = {
+                    settingsOpens.incrementAndGet()
+                    Result.success(Unit)
+                },
+                launchInstaller = { _, _ -> installCalls.incrementAndGet() },
+                onNotice = {},
+                startAppOpsWatcher = { onChanged ->
+                    appOpsStarts.incrementAndGet()
+                    appOpsCallback.set(onChanged)
+                    object : InstallPermissionWatcherHandle {
+                        override fun stop() {
+                            appOpsStops.incrementAndGet()
+                        }
+                    }
+                },
+                pollIntervalMs = 5_000L,
+                pollMaxDurationMs = 60_000L,
+            )
+
+        try {
+            coordinator.enterNeedInstallPermission(rel, apkPath)
+            assertTrue(state.value is AppUpdateState.NeedInstallPermission)
+            assertTrue(coordinator.isWatcherActive)
+            assertEquals(1, appOpsStarts.get())
+
+            // User taps "前往授权" -> opens settings & arms pendingInstallAfterPermission
+            coordinator.openInstallPermissionSettings(isPlayer = false)
+            assertEquals(1, settingsOpens.get())
+            assertTrue(coordinator.isPendingInstallAfterPermission)
+
+            // User enables permission in PICO side-by-side settings window;
+            // simulate simultaneous burst from AppOps + WindowFocus + ActivityResume + sheet focus
+            granted.set(true)
+            val pool = Executors.newFixedThreadPool(4)
+            val startGate = CountDownLatch(1)
+            val doneGate = CountDownLatch(4)
+            try {
+                pool.execute {
+                    startGate.await()
+                    appOpsCallback.get()?.invoke()
+                    doneGate.countDown()
+                }
+                pool.execute {
+                    startGate.await()
+                    coordinator.onWindowFocused(isPlayer = false)
+                    doneGate.countDown()
+                }
+                pool.execute {
+                    startGate.await()
+                    coordinator.onActivityResumed(isPlayer = false)
+                    doneGate.countDown()
+                }
+                pool.execute {
+                    startGate.await()
+                    coordinator.onWindowFocused(isPlayer = false)
+                    doneGate.countDown()
+                }
+                startGate.countDown()
+                assertTrue(doneGate.await(3, TimeUnit.SECONDS))
+            } finally {
+                pool.shutdownNow()
+            }
+
+            awaitCondition { installCalls.get() == 1 && !coordinator.isInstallInFlight }
+            assertEquals(1, verifyCalls.get())
+            assertEquals(1, installCalls.get())
+            assertEquals(AppUpdateState.ReadyToInstall(rel, apkPath), state.value)
+            assertFalse(coordinator.isPendingInstallAfterPermission)
+            assertFalse(coordinator.isWatcherActive)
+            assertEquals(1, appOpsStops.get())
+
+            // Subsequent focus / resume after returning from PackageInstaller must NOT re-launch
+            coordinator.onWindowFocused(isPlayer = false)
+            coordinator.onActivityResumed(isPlayer = false)
+            Thread.sleep(60L)
+            assertEquals(1, verifyCalls.get())
+            assertEquals(1, installCalls.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun installPermissionManualGrantWithoutPendingOnlyTransitionsSilentlyToReady() {
+        val rel = sampleUpdateRelease()
+        val apkPath = "/tmp/PureVideo-v1.0.50.apk"
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val state = MutableStateFlow<AppUpdateState>(AppUpdateState.Idle)
+        val granted = AtomicBoolean(false)
+        val verifyCalls = AtomicInteger(0)
+        val installCalls = AtomicInteger(0)
+        val appOpsStops = AtomicInteger(0)
+
+        val coordinator =
+            InstallPermissionCoordinator(
+                scope = scope,
+                stateFlow = state,
+                isEligible = { true },
+                isPlayerActive = { false },
+                canRequestPackageInstalls = { granted.get() },
+                fileExists = { true },
+                verifyApk = { _, _ ->
+                    verifyCalls.incrementAndGet()
+                    null
+                },
+                onDeleteCorruptApk = {},
+                openUnknownSourcesSettings = { Result.success(Unit) },
+                launchInstaller = { _, _ -> installCalls.incrementAndGet() },
+                onNotice = {},
+                startAppOpsWatcher = {
+                    object : InstallPermissionWatcherHandle {
+                        override fun stop() {
+                            appOpsStops.incrementAndGet()
+                        }
+                    }
+                },
+                pollIntervalMs = 5_000L,
+                pollMaxDurationMs = 60_000L,
+            )
+
+        try {
+            // Download completed into NeedInstallPermission; user has NOT tapped "前往授权"
+            coordinator.enterNeedInstallPermission(rel, apkPath)
+            assertFalse(coordinator.isPendingInstallAfterPermission)
+
+            // User manually enables permission in system settings and focuses PureVideo
+            granted.set(true)
+            coordinator.onWindowFocused(isPlayer = false)
+
+            assertEquals(AppUpdateState.ReadyToInstall(rel, apkPath), state.value)
+            assertEquals(0, verifyCalls.get())
+            assertEquals(0, installCalls.get())
+            assertFalse(coordinator.isWatcherActive)
+            assertEquals(1, appOpsStops.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun installPermissionSettingsButtonPreCheckInstallsDirectlyWhenAlreadyGranted() {
+        val rel = sampleUpdateRelease()
+        val apkPath = "/tmp/PureVideo-v1.0.50.apk"
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val state = MutableStateFlow<AppUpdateState>(AppUpdateState.NeedInstallPermission(rel, apkPath))
+        val settingsOpens = AtomicInteger(0)
+        val verifyCalls = AtomicInteger(0)
+        val installCalls = AtomicInteger(0)
+
+        val coordinator =
+            InstallPermissionCoordinator(
+                scope = scope,
+                stateFlow = state,
+                isEligible = { true },
+                isPlayerActive = { false },
+                canRequestPackageInstalls = { true },
+                fileExists = { true },
+                verifyApk = { _, _ ->
+                    verifyCalls.incrementAndGet()
+                    null
+                },
+                onDeleteCorruptApk = {},
+                openUnknownSourcesSettings = {
+                    settingsOpens.incrementAndGet()
+                    Result.success(Unit)
+                },
+                launchInstaller = { _, _ -> installCalls.incrementAndGet() },
+                onNotice = {},
+                startAppOpsWatcher = { null },
+                pollIntervalMs = 5_000L,
+                pollMaxDurationMs = 60_000L,
+            )
+
+        try {
+            // Already granted -> tapping "前往授权" must bypass system settings & install directly
+            coordinator.openInstallPermissionSettings(isPlayer = false)
+            awaitCondition { installCalls.get() == 1 && !coordinator.isInstallInFlight }
+
+            assertEquals(0, settingsOpens.get())
+            assertEquals(1, verifyCalls.get())
+            assertEquals(1, installCalls.get())
+            assertEquals(AppUpdateState.ReadyToInstall(rel, apkPath), state.value)
+
+            // When isPlayer == true and already granted -> silently move to ReadyToInstall without settings or installer
+            state.value = AppUpdateState.NeedInstallPermission(rel, apkPath)
+            coordinator.openInstallPermissionSettings(isPlayer = true)
+            assertEquals(0, settingsOpens.get())
+            assertEquals(1, installCalls.get())
+            assertEquals(AppUpdateState.ReadyToInstall(rel, apkPath), state.value)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun installPermissionGrantedDuringPlaybackOnlySyncsReadyWithoutInterruptingPlayer() {
+        val rel = sampleUpdateRelease()
+        val apkPath = "/tmp/PureVideo-v1.0.50.apk"
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val state = MutableStateFlow<AppUpdateState>(AppUpdateState.Idle)
+        val granted = AtomicBoolean(false)
+        val playing = AtomicBoolean(false)
+        val installCalls = AtomicInteger(0)
+        val appOpsCallback = AtomicReference<(() -> Unit)?>(null)
+
+        val coordinator =
+            InstallPermissionCoordinator(
+                scope = scope,
+                stateFlow = state,
+                isEligible = { true },
+                isPlayerActive = { playing.get() },
+                canRequestPackageInstalls = { granted.get() },
+                fileExists = { true },
+                verifyApk = { _, _ -> null },
+                onDeleteCorruptApk = {},
+                openUnknownSourcesSettings = { Result.success(Unit) },
+                launchInstaller = { _, _ -> installCalls.incrementAndGet() },
+                onNotice = {},
+                startAppOpsWatcher = { onChanged ->
+                    appOpsCallback.set(onChanged)
+                    object : InstallPermissionWatcherHandle {
+                        override fun stop() {}
+                    }
+                },
+                pollIntervalMs = 5_000L,
+                pollMaxDurationMs = 60_000L,
+            )
+
+        try {
+            coordinator.enterNeedInstallPermission(rel, apkPath)
+            coordinator.openInstallPermissionSettings(isPlayer = false)
+            assertTrue(coordinator.isPendingInstallAfterPermission)
+
+            // User starts playing a movie before permission flips to true
+            playing.set(true)
+            granted.set(true)
+            appOpsCallback.get()?.invoke()
+
+            assertEquals(AppUpdateState.ReadyToInstall(rel, apkPath), state.value)
+            assertEquals(0, installCalls.get())
+            assertFalse(coordinator.isPendingInstallAfterPermission)
+            assertFalse(coordinator.isWatcherActive)
+
+            // Exiting playback later must NOT ambush the user with an automatic installer dialog
+            playing.set(false)
+            coordinator.onWindowFocused(isPlayer = false)
+            coordinator.onActivityResumed(isPlayer = false)
+            assertEquals(0, installCalls.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun installPermissionPollingFallbackDetectsGrantAndStopsOnBackgroundOrTimeout() {
+        val rel = sampleUpdateRelease()
+        val apkPath = "/tmp/PureVideo-v1.0.50.apk"
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val state = MutableStateFlow<AppUpdateState>(AppUpdateState.Idle)
+        val granted = AtomicBoolean(false)
+        val installCalls = AtomicInteger(0)
+        val fakeNow = AtomicLong(1_000L)
+
+        val coordinator =
+            InstallPermissionCoordinator(
+                scope = scope,
+                stateFlow = state,
+                isEligible = { true },
+                isPlayerActive = { false },
+                canRequestPackageInstalls = { granted.get() },
+                fileExists = { true },
+                verifyApk = { _, _ -> null },
+                onDeleteCorruptApk = {},
+                openUnknownSourcesSettings = { Result.success(Unit) },
+                launchInstaller = { _, _ -> installCalls.incrementAndGet() },
+                onNotice = {},
+                startAppOpsWatcher = { null }, // Simulate ROM where AppOps watch is unavailable
+                pollIntervalMs = 25L,
+                pollMaxDurationMs = 150L,
+                nowMs = { fakeNow.get() },
+            )
+
+        try {
+            coordinator.enterNeedInstallPermission(rel, apkPath)
+            assertTrue(coordinator.isPollActive)
+
+            // 1. Backgrounding immediately stops polling
+            coordinator.onActivityStopped()
+            assertFalse(coordinator.isWatcherActive)
+            assertFalse(coordinator.isPollActive)
+
+            // 2. Returning to foreground while still denied re-arms polling
+            coordinator.onActivityStarted(isPlayer = false)
+            assertTrue(coordinator.isPollActive)
+
+            // 3. Exceeding max duration automatically terminates polling (zero permanent drain)
+            fakeNow.addAndGet(200L)
+            awaitCondition { !coordinator.isPollActive }
+            assertFalse(coordinator.isPollActive)
+
+            // 4. Tapping "前往授权" resets poll budget and auto-installs once permission becomes true
+            coordinator.openInstallPermissionSettings(isPlayer = false)
+            assertTrue(coordinator.isPollActive)
+            granted.set(true)
+
+            awaitCondition { installCalls.get() == 1 && !coordinator.isInstallInFlight }
+            assertEquals(1, installCalls.get())
+            assertEquals(AppUpdateState.ReadyToInstall(rel, apkPath), state.value)
+            assertFalse(coordinator.isPollActive)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun installPermissionModalSyncAndAutoResumeFailClosedVerification() {
+        val rel = sampleUpdateRelease()
+        val apkPath = "/tmp/PureVideo-v1.0.50.apk"
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val state = MutableStateFlow<AppUpdateState>(AppUpdateState.NeedInstallPermission(rel, apkPath))
+        val granted = AtomicBoolean(true)
+        val filePresent = AtomicBoolean(true)
+        val verifyErr = AtomicReference<String?>(null)
+        val deletedPath = AtomicReference<String?>(null)
+        val notices = mutableListOf<String>()
+        val installCalls = AtomicInteger(0)
+
+        val coordinator =
+            InstallPermissionCoordinator(
+                scope = scope,
+                stateFlow = state,
+                isEligible = { true },
+                isPlayerActive = { false },
+                canRequestPackageInstalls = { granted.get() },
+                fileExists = { filePresent.get() },
+                verifyApk = { _, _ -> verifyErr.get() },
+                onDeleteCorruptApk = { deletedPath.set(it) },
+                openUnknownSourcesSettings = { Result.success(Unit) },
+                launchInstaller = { _, _ -> installCalls.incrementAndGet() },
+                onNotice = { notices.add(it) },
+                startAppOpsWatcher = { null },
+                pollIntervalMs = 5_000L,
+                pollMaxDurationMs = 60_000L,
+            )
+
+        try {
+            // 1. Opening modal while NeedInstallPermission with permission already granted syncs to ReadyToInstall
+            coordinator.syncInstallPermissionState(isPlayer = false)
+            assertEquals(AppUpdateState.ReadyToInstall(rel, apkPath), state.value)
+            assertEquals(0, installCalls.get())
+
+            // 2. Auto-resume fails closed when cached APK was evicted
+            granted.set(false)
+            coordinator.enterNeedInstallPermission(rel, apkPath)
+            coordinator.openInstallPermissionSettings(isPlayer = false)
+            filePresent.set(false)
+            granted.set(true)
+            coordinator.onWindowFocused(isPlayer = false)
+            assertEquals(AppUpdateState.Available(rel, skipped = false), state.value)
+            assertEquals(0, installCalls.get())
+            assertTrue(notices.any { it.contains("重新下载") })
+
+            // 3. Auto-resume fails closed & deletes corrupt APK when SHA-256 / cert verification fails
+            filePresent.set(true)
+            granted.set(false)
+            verifyErr.set("安装包 SHA-256 校验不匹配")
+            coordinator.enterNeedInstallPermission(rel, apkPath)
+            coordinator.openInstallPermissionSettings(isPlayer = false)
+            granted.set(true)
+            coordinator.onWindowFocused(isPlayer = false)
+
+            awaitCondition { state.value is AppUpdateState.Error }
+            assertEquals(apkPath, deletedPath.get())
+            assertEquals(0, installCalls.get())
+        } finally {
+            scope.cancel()
+        }
     }
 }

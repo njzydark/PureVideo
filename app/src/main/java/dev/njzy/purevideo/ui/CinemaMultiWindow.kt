@@ -403,6 +403,9 @@ object PureVideoAppStore {
         }
 }
 
+fun isPureVideoPlaybackActive(library: Library? = PureVideoAppStore.peekLibrary()): Boolean =
+    library?.target != null || CinemaWindowHub.isCinemaWindowOpen
+
 /**
  * Process-wide reactive bridge coordinating PureVideo's Browse (`PureVideo`) and independent Cinema
  * (`PureVideoCinema`, tag `"primary"`) spatial windows.

@@ -156,7 +156,35 @@ class AppUpdateManager private constructor(private val appCtx: Context) {
     @Volatile private var downloadJob: Job? = null
     @Volatile private var activeCall: Call? = null
     @Volatile private var downloadCancelled = false
-    @Volatile private var pendingInstallAfterPermission = false
+    @Volatile private var isPlayerProvider: () -> Boolean = { false }
+
+    private val permissionCoordinator =
+        InstallPermissionCoordinator(
+            scope = scope,
+            stateFlow = _state,
+            isEligible = { isEligible },
+            isPlayerActive = { isPlayerProvider() },
+            canRequestPackageInstalls = { ApkInstaller.canRequestPackageInstalls(appCtx) },
+            fileExists = { path -> File(path).isFile },
+            verifyApk = { path, release -> verifyDownloadedApk(File(path), release) },
+            onDeleteCorruptApk = { path -> runCatching { File(path).delete() } },
+            openUnknownSourcesSettings = { ApkInstaller.openUnknownSourcesSettings(appCtx) },
+            launchInstaller = { release, path -> launchInstallerNow(release, File(path)) },
+            onNotice = { msg -> _notice.value = msg },
+            startAppOpsWatcher = { onChanged ->
+                ApkInstaller.startWatchingInstallPermission(appCtx, onChanged)
+            },
+            onLog = { msg -> Log.i(TAG, msg) },
+        )
+
+    private fun setState(next: AppUpdateState) {
+        _state.value = next
+        permissionCoordinator.onStateChangedExternally()
+    }
+
+    fun bindPlaybackStateProvider(provider: () -> Boolean) {
+        isPlayerProvider = provider
+    }
 
     init {
         if (BuildConfig.IN_APP_UPDATE_ENABLED) {
@@ -174,7 +202,7 @@ class AppUpdateManager private constructor(private val appCtx: Context) {
     private fun recomputeEligibility() {
         if (!BuildConfig.IN_APP_UPDATE_ENABLED) {
             _eligible.value = false
-            _state.value = AppUpdateState.Hidden
+            setState(AppUpdateState.Hidden)
             return
         }
         val decision =
@@ -188,9 +216,9 @@ class AppUpdateManager private constructor(private val appCtx: Context) {
         val ok = decision == UpdateChannelEligibility.ELIGIBLE
         _eligible.value = ok
         if (!ok) {
-            _state.value = AppUpdateState.Hidden
+            setState(AppUpdateState.Hidden)
         } else if (_state.value is AppUpdateState.Hidden) {
-            _state.value = AppUpdateState.Idle
+            setState(AppUpdateState.Idle)
         }
     }
 
@@ -206,9 +234,10 @@ class AppUpdateManager private constructor(private val appCtx: Context) {
             )
         if (cached != null && isEligibleRelease(cached)) {
             val readyApk = resolveReadyApkIfCached(cached)
-            _state.value =
+            setState(
                 if (readyApk != null) AppUpdateState.ReadyToInstall(cached, readyApk.absolutePath)
                 else AppUpdateState.Available(cached, skipped = cached.versionName == _skippedVersion.value)
+            )
         }
     }
 
@@ -225,6 +254,7 @@ class AppUpdateManager private constructor(private val appCtx: Context) {
         if (!BuildConfig.DEBUG || !BuildConfig.IN_APP_UPDATE_ENABLED) return
         if (reset) {
             cancelDownload()
+            permissionCoordinator.reset()
             prefs.edit().clear().apply()
             _skippedVersion.value = ""
             _notifiedVersion.value = ""
@@ -308,7 +338,7 @@ class AppUpdateManager private constructor(private val appCtx: Context) {
             scope.launch {
                 val previous = _state.value
                 if (manual) {
-                    _state.value = AppUpdateState.Checking
+                    setState(AppUpdateState.Checking)
                 }
                 val result = fetchLatestReleaseWithFallback()
                 val checkedAt = System.currentTimeMillis()
@@ -321,14 +351,15 @@ class AppUpdateManager private constructor(private val appCtx: Context) {
                         val fallbackRel =
                             (previous as? AppUpdateState.Available)?.release
                                 ?: (previous as? AppUpdateState.ReadyToInstall)?.release
-                        _state.value =
+                        setState(
                             AppUpdateState.Error(
                                 message = "检查更新失败，请检查网络连接后重试",
                                 release = fallbackRel,
                                 canRetry = true,
                             )
+                        )
                     } else if (previous is AppUpdateState.Checking) {
-                        _state.value = AppUpdateState.Idle
+                        setState(AppUpdateState.Idle)
                     }
                     return@launch
                 }
@@ -340,14 +371,15 @@ class AppUpdateManager private constructor(private val appCtx: Context) {
                     .apply()
 
                 if (!isEligibleRelease(result)) {
-                    _state.value =
+                    setState(
                         if (manual) AppUpdateState.UpToDate(checkedAt, currentVersionName)
                         else AppUpdateState.Idle
+                    )
                     return@launch
                 }
 
                 val readyApk = resolveReadyApkIfCached(result)
-                _state.value =
+                setState(
                     if (readyApk != null) {
                         AppUpdateState.ReadyToInstall(result, readyApk.absolutePath)
                     } else {
@@ -356,6 +388,7 @@ class AppUpdateManager private constructor(private val appCtx: Context) {
                             skipped = result.versionName == _skippedVersion.value,
                         )
                     }
+                )
             }
     }
 
@@ -512,29 +545,32 @@ class AppUpdateManager private constructor(private val appCtx: Context) {
         val cur = _state.value
         if (cur is AppUpdateState.Downloading || cur is AppUpdateState.Verifying) return
 
+        isPlayerProvider = isPlayerActive
         downloadCancelled = false
-        pendingInstallAfterPermission = false
+        permissionCoordinator.reset()
         downloadJob?.cancel()
         downloadJob =
             scope.launch {
                 val allowLoopback = isDebugMockActive()
                 val resolved = resolveSha256IfMissing(release, allowLoopback)
                 if (!isValidSha256Hex(resolved.sha256)) {
-                    _state.value =
+                    setState(
                         AppUpdateState.Error(
                             message = "未获取到有效 SHA-256 校验码，已拒绝自动安装，可通过浏览器手动下载",
                             release = resolved,
                             canRetry = false,
                         )
+                    )
                     return@launch
                 }
                 if (!isAllowedUpdateUrl(resolved.apkUrl, allowLoopback)) {
-                    _state.value =
+                    setState(
                         AppUpdateState.Error(
                             message = "更新包下载地址不受信任，已拒绝下载",
                             release = resolved,
                             canRetry = false,
                         )
+                    )
                     return@launch
                 }
 
@@ -545,12 +581,13 @@ class AppUpdateManager private constructor(private val appCtx: Context) {
                     }.getOrDefault(0L)
                 val spaceCheck = checkUpdateStorageSpace(resolved.apkSize, availBytes)
                 if (!spaceCheck.allowed) {
-                    _state.value =
+                    setState(
                         AppUpdateState.Error(
                             message = spaceCheck.message,
                             release = resolved,
                             canRetry = true,
                         )
+                    )
                     return@launch
                 }
 
@@ -558,7 +595,7 @@ class AppUpdateManager private constructor(private val appCtx: Context) {
                 val partFile = File(updatesDir, "${finalFile.name}.part")
 
                 if (finalFile.isFile && finalFile.length() > 0L) {
-                    _state.value = AppUpdateState.Verifying(resolved)
+                    setState(AppUpdateState.Verifying(resolved))
                     val preVerify = verifyDownloadedApk(finalFile, resolved)
                     if (preVerify == null) {
                         finishReadyToInstall(resolved, finalFile, isPlayerActive())
@@ -574,44 +611,48 @@ class AppUpdateManager private constructor(private val appCtx: Context) {
                     throw e
                 } catch (t: Throwable) {
                     if (downloadCancelled) {
-                        _state.value =
+                        setState(
                             AppUpdateState.Available(
                                 release = resolved,
                                 skipped = resolved.versionName == _skippedVersion.value,
                             )
+                        )
                     } else {
                         Log.w(TAG, "Update download failed: ${t.message}", t)
-                        _state.value =
+                        setState(
                             AppUpdateState.Error(
                                 message = t.message?.takeIf { it.isNotBlank() } ?: "下载中断，请重试或改用浏览器下载",
                                 release = resolved,
                                 canRetry = true,
                             )
+                        )
                     }
                     return@launch
                 }
 
                 if (downloadCancelled) {
-                    _state.value =
+                    setState(
                         AppUpdateState.Available(
                             release = resolved,
                             skipped = resolved.versionName == _skippedVersion.value,
                         )
+                    )
                     return@launch
                 }
 
-                _state.value = AppUpdateState.Verifying(resolved)
+                setState(AppUpdateState.Verifying(resolved))
                 val verifyError = verifyDownloadedApk(finalFile, resolved)
                 if (verifyError != null) {
                     // Fail-Closed: delete untrusted APK & part immediately
                     runCatching { finalFile.delete() }
                     runCatching { partFile.delete() }
-                    _state.value =
+                    setState(
                         AppUpdateState.Error(
                             message = verifyError,
                             release = resolved,
                             canRetry = true,
                         )
+                    )
                     return@launch
                 }
 
@@ -834,94 +875,60 @@ class AppUpdateManager private constructor(private val appCtx: Context) {
     ) {
         if (isPlayer) {
             // Never interrupt active playback with a system installer dialog
-            _state.value = AppUpdateState.ReadyToInstall(release, apkFile.absolutePath)
+            setState(AppUpdateState.ReadyToInstall(release, apkFile.absolutePath))
             return
         }
         if (!ApkInstaller.canRequestPackageInstalls(appCtx)) {
-            _state.value = AppUpdateState.NeedInstallPermission(release, apkFile.absolutePath)
+            permissionCoordinator.enterNeedInstallPermission(release, apkFile.absolutePath)
             return
         }
-        _state.value = AppUpdateState.ReadyToInstall(release, apkFile.absolutePath)
+        setState(AppUpdateState.ReadyToInstall(release, apkFile.absolutePath))
         launchInstallerNow(release, apkFile)
     }
 
     fun installReadyApk(isPlayer: Boolean) {
-        if (!isEligible || isPlayer) return
-        val (release, path) =
-            when (val s = _state.value) {
-                is AppUpdateState.ReadyToInstall -> s.release to s.apkFilePath
-                is AppUpdateState.NeedInstallPermission -> s.release to s.apkFilePath
-                else -> return
-            }
-        val apkFile = File(path)
-        if (!apkFile.isFile) {
-            _state.value = AppUpdateState.Available(release, skipped = false)
-            _notice.value = "缓存安装包已被系统清理，请重新下载"
-            return
-        }
-        if (!ApkInstaller.canRequestPackageInstalls(appCtx)) {
-            _state.value = AppUpdateState.NeedInstallPermission(release, path)
-            return
-        }
-        scope.launch {
-            _state.value = AppUpdateState.Verifying(release)
-            val verifyError = verifyDownloadedApk(apkFile, release)
-            if (verifyError != null) {
-                runCatching { apkFile.delete() }
-                _state.value =
-                    AppUpdateState.Error(
-                        message = verifyError,
-                        release = release,
-                        canRetry = true,
-                    )
-                return@launch
-            }
-            _state.value = AppUpdateState.ReadyToInstall(release, path)
-            launchInstallerNow(release, apkFile)
-        }
+        permissionCoordinator.installReadyApk(isPlayer = isPlayer)
     }
 
-    fun openInstallPermissionSettings() {
-        if (!isEligible) return
-        pendingInstallAfterPermission = true
-        ApkInstaller.openUnknownSourcesSettings(appCtx).onFailure {
-            pendingInstallAfterPermission = false
-            _notice.value = "无法打开系统安装授权页，可改为导出 APK 或浏览器下载"
-        }
+    fun openInstallPermissionSettings(isPlayer: Boolean = isPlayerProvider()) {
+        permissionCoordinator.openInstallPermissionSettings(isPlayer = isPlayer)
+    }
+
+    fun onWindowFocused(isPlayer: Boolean = isPlayerProvider()) {
+        if (!BuildConfig.IN_APP_UPDATE_ENABLED) return
+        permissionCoordinator.onWindowFocused(isPlayer = isPlayer)
+    }
+
+    fun onActivityStarted(isPlayer: Boolean = isPlayerProvider()) {
+        if (!BuildConfig.IN_APP_UPDATE_ENABLED) return
+        permissionCoordinator.onActivityStarted(isPlayer = isPlayer)
     }
 
     fun onActivityResumed(isPlayer: Boolean) {
-        if (!isEligible || !pendingInstallAfterPermission) return
-        val cur = _state.value
-        val (release, path) =
-            when (cur) {
-                is AppUpdateState.NeedInstallPermission -> cur.release to cur.apkFilePath
-                is AppUpdateState.ReadyToInstall -> cur.release to cur.apkFilePath
-                else -> {
-                    pendingInstallAfterPermission = false
-                    return
-                }
-            }
-        if (!ApkInstaller.canRequestPackageInstalls(appCtx)) return
-        pendingInstallAfterPermission = false
-        _state.value = AppUpdateState.ReadyToInstall(release, path)
-        if (!isPlayer) {
-            val apkFile = File(path)
-            if (apkFile.isFile) {
-                launchInstallerNow(release, apkFile)
-            }
-        }
+        if (!BuildConfig.IN_APP_UPDATE_ENABLED) return
+        permissionCoordinator.onActivityResumed(isPlayer = isPlayer)
+    }
+
+    fun onActivityStopped() {
+        if (!BuildConfig.IN_APP_UPDATE_ENABLED) return
+        permissionCoordinator.onActivityStopped()
+    }
+
+    fun syncInstallPermissionState(isPlayer: Boolean = isPlayerProvider()) {
+        if (!BuildConfig.IN_APP_UPDATE_ENABLED) return
+        permissionCoordinator.syncInstallPermissionState(isPlayer = isPlayer)
     }
 
     private fun launchInstallerNow(release: UpdateReleaseInfo, apkFile: File) {
         ApkInstaller.launchInstall(appCtx, apkFile).onFailure { err ->
             Log.w(TAG, "Failed to launch system installer: ${err.message}", err)
-            _state.value =
+            setState(
                 AppUpdateState.Error(
                     message = "无法拉起系统安装器（${err.message ?: "未知错误"}），可导出到下载目录后在文件管理器中安装",
                     release = release,
                     canRetry = true,
                 )
+            )
         }
     }
 
