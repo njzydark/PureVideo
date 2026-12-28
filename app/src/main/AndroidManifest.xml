@@ -15,6 +15,7 @@
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_spatial_launcher"
         android:label="@string/app_name"
+        android:largeHeap="true"
         android:name=".platform.SpatialApplication"
         android:roundIcon="@mipmap/ic_spatial_launcher"
         android:supportsRtl="true"

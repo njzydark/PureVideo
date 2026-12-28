@@ -17,6 +17,7 @@ const val LOW_BITRATE_VIDEO_SLOW_FLOOR_BYTES_PER_SEC = 300_000L
 const val DEFAULT_AUDIO_SLOW_FLOOR_BYTES_PER_SEC = 64_000L
 const val LIVE_OFFICIAL_NODE_MIN_SPEED_BYTES_PER_SEC = 400_000L
 const val SLOW_SWITCH_MIN_INTERVAL_MS = 15_000L
+const val IDLE_RECONNECT_GAP_NS = 4_000_000_000L
 private const val LOW_BITRATE_VIDEO_THRESHOLD_BPS = 8_000_000L
 
 enum class ChunkTrackKind { VIDEO, AUDIO }
@@ -242,6 +243,7 @@ class ResilientChunkedStreamEngine(
     private var windowBytes = 0L
     private var windowActiveIoNs = 0L
     private var openTtfbMs = 0L
+    private var lastReadCompletedNs = Long.MIN_VALUE
 
     val currentActiveUrl: String get() = activeUrl
     val responseHeaders: Map<String, List<String>> get() = lastResponseHeaders
@@ -272,14 +274,25 @@ class ResilientChunkedStreamEngine(
         if (length == 0) return 0
         if (isAtEnd()) return C.RESULT_END_OF_INPUT
         var failovers = 0
+        var didIdleReconnect = false
         while (true) {
             if (!upstreamOpen && openStreamWithFailover() == 0L) return C.RESULT_END_OF_INPUT
             val maxRead = if (remainingRequested != C.LENGTH_UNSET.toLong()) minOf(length.toLong(), remainingRequested).toInt() else length
             val t0 = clockNs()
+            val idleNs = if (lastReadCompletedNs != Long.MIN_VALUE) (t0 - lastReadCompletedNs).coerceAtLeast(0L) else 0L
+            val idleCandidate = !didIdleReconnect && idleNs >= IDLE_RECONNECT_GAP_NS
             val n = try {
                 upstream.read(buffer, offset, maxRead)
             } catch (e: IOException) {
                 closeUpstream()
+                if (idleCandidate && isChunkFailoverEligible(e)) {
+                    didIdleReconnect = true
+                    runCatching {
+                        Log.i("PureVideoChunk", "idle reconnect host=${extractUrlHost(activeUrl)} pos=$currentPos idleMs=${idleNs / 1_000_000L} err=${e.javaClass.simpleName}")
+                    }
+                    if (openStreamWithFailover(excludeFirstIdx = -1) == 0L) return C.RESULT_END_OF_INPUT
+                    continue
+                }
                 health.markHardFailure(activeIdx, nowMs(), policy.slowNodeCooldownMs)
                 if (urls.size > 1 && failovers + 1 < urls.size && isChunkFailoverEligible(e)) {
                     failovers++
@@ -288,8 +301,10 @@ class ResilientChunkedStreamEngine(
                 }
                 throw e
             }
-            windowActiveIoNs += (clockNs() - t0).coerceAtLeast(0L)
+            val t1 = clockNs()
+            windowActiveIoNs += (t1 - t0).coerceAtLeast(0L)
             if (n > 0) {
+                lastReadCompletedNs = t1
                 currentPos += n
                 windowBytes += n
                 if (remainingRequested != C.LENGTH_UNSET.toLong()) remainingRequested = (remainingRequested - n).coerceAtLeast(0L)
@@ -301,6 +316,14 @@ class ResilientChunkedStreamEngine(
                 (chunkLimit <= 0L && totalResourceSize != C.LENGTH_UNSET.toLong() && currentPos < totalResourceSize)
             val completedIdx = activeIdx
             closeUpstream()
+            if (truncated && idleCandidate) {
+                didIdleReconnect = true
+                runCatching {
+                    Log.i("PureVideoChunk", "idle reconnect host=${extractUrlHost(activeUrl)} pos=$currentPos idleMs=${idleNs / 1_000_000L} err=EOF")
+                }
+                if (openStreamWithFailover(excludeFirstIdx = -1) == 0L) return C.RESULT_END_OF_INPUT
+                continue
+            }
             if (truncated && urls.size > 1 && failovers + 1 < urls.size) {
                 health.markHardFailure(completedIdx, nowMs(), policy.slowNodeCooldownMs)
                 failovers++
@@ -331,6 +354,7 @@ class ResilientChunkedStreamEngine(
             runCatching { upstream.close() }
             upstreamOpen = false
         }
+        lastReadCompletedNs = Long.MIN_VALUE
     }
 
     private fun resetWindow(initialIoNs: Long, ttfbMs: Long = 0L) {
@@ -378,6 +402,7 @@ class ResilientChunkedStreamEngine(
                 val expected = if (res.bytesReturned != C.LENGTH_UNSET.toLong()) res.bytesReturned else minUnset(reqLen, avail)
                 streamBytesRemaining = expected
                 streamExpectedBytes = expected
+                lastReadCompletedNs = clockNs()
                 // Exclude open() TTFB from active read I/O window so cold-TLS latency never causes false low speed.
                 resetWindow(0L, openNs / 1_000_000L)
                 return expected

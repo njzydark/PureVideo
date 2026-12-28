@@ -24,9 +24,11 @@ import dev.njzy.purevideo.player.CINEMA_LIVE_MIN_BUFFER_MS
 import dev.njzy.purevideo.player.CINEMA_VOD_BACK_BUFFER_DURATION_MS
 import dev.njzy.purevideo.player.CINEMA_VOD_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS
 import dev.njzy.purevideo.player.CINEMA_VOD_BUFFER_FOR_PLAYBACK_MS
+import dev.njzy.purevideo.player.CINEMA_VOD_CONSERVATIVE_BACK_BUFFER_DURATION_MS
 import dev.njzy.purevideo.player.CINEMA_VOD_MAX_BUFFER_MS
+import dev.njzy.purevideo.player.CINEMA_VOD_MAX_TARGET_BUFFER_BYTES
 import dev.njzy.purevideo.player.CINEMA_VOD_MIN_BUFFER_MS
-import dev.njzy.purevideo.player.CINEMA_VOD_TARGET_BUFFER_BYTES
+import dev.njzy.purevideo.player.CINEMA_VOD_MIN_TARGET_BUFFER_BYTES
 import dev.njzy.purevideo.player.ChunkHttpStatusException
 import dev.njzy.purevideo.player.ChunkNodeHealthTracker
 import dev.njzy.purevideo.player.ChunkOpenResult
@@ -34,6 +36,7 @@ import dev.njzy.purevideo.player.ChunkStreamUpstream
 import dev.njzy.purevideo.player.ChunkTrackKind
 import dev.njzy.purevideo.player.DEFAULT_AUDIO_SLOW_FLOOR_BYTES_PER_SEC
 import dev.njzy.purevideo.player.DEFAULT_VIDEO_SLOW_FLOOR_BYTES_PER_SEC
+import dev.njzy.purevideo.player.IDLE_RECONNECT_GAP_NS
 import dev.njzy.purevideo.player.LOW_BITRATE_VIDEO_SLOW_FLOOR_BYTES_PER_SEC
 import dev.njzy.purevideo.player.ResilientChunkedStreamEngine
 import dev.njzy.purevideo.player.SLOW_SWITCH_MIN_INTERVAL_MS
@@ -41,6 +44,7 @@ import dev.njzy.purevideo.player.buildCinemaLoadControl
 import dev.njzy.purevideo.player.resolveChunkStreamTrackPolicy
 import dev.njzy.purevideo.player.resolveCinemaBufferConfig
 import java.io.ByteArrayOutputStream
+import java.net.SocketException
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.SSLException
@@ -717,28 +721,259 @@ class BiliHighBitrateStreamingTest {
         assertTrue(opens.any { it.first == okHttp200Node && it.second == 3_072L })
     }
 
-    // ==================== 4. Cinema DefaultLoadControl VOD vs Live Tuning ====================
+    @Test
+    fun `idle socket eof or socket exception after 4s gap reconnects in-place without blacklisting fast node`() {
+        val totalSize = 6 * 1024
+        val payload = ByteArray(totalSize) { ((it * 41 + 11) and 0xFF).toByte() }
+        val fastUpos = "https://upos-sz-mirrorcos.bilivideo.com/v.m4s"
+        val backupNode = "https://upos-sz-mirrorhw.bilivideo.com/v.m4s"
+
+        // Case A: Multi-URL idle >= 4s -> UPOS closes idle TCP (EOF) AND later SocketException -> stays on fastUpos, never blacklists, never touches backup
+        run {
+            val fakeNowNs = AtomicLong(10_000_000_000L)
+            val activeIdx = AtomicInteger(0)
+            val health = ChunkNodeHealthTracker(2)
+            val opens = mutableListOf<Pair<String, Long>>()
+            var dropMode = 0 // 0 -> drop with EOF at 2048; 1 -> drop with SocketException at 4096; 2 -> finish
+
+            val upstream =
+                object : ChunkStreamUpstream {
+                    private var pos = 0
+
+                    override fun open(url: String, position: Long, length: Long): ChunkOpenResult {
+                        opens += url to position
+                        pos = position.toInt()
+                        fakeNowNs.addAndGet(40_000_000L)
+                        return ChunkOpenResult(
+                            bytesReturned = (totalSize - pos).toLong(),
+                            responseHeaders = mapOf("Content-Range" to listOf("bytes $pos-${totalSize - 1}/$totalSize")),
+                        )
+                    }
+
+                    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                        if (pos >= totalSize) return C.RESULT_END_OF_INPUT
+                        if (dropMode == 0 && pos == 2_048) {
+                            dropMode = 1
+                            return C.RESULT_END_OF_INPUT // Server closed idle TCP cleanly (EOF)
+                        }
+                        if (dropMode == 1 && pos == 4_096) {
+                            dropMode = 2
+                            throw SocketException("Connection reset by peer")
+                        }
+                        val n = minOf(length, totalSize - pos, 1_024)
+                        System.arraycopy(payload, pos, buffer, offset, n)
+                        pos += n
+                        fakeNowNs.addAndGet(5_000_000L)
+                        return n
+                    }
+
+                    override fun close() {}
+                }
+
+            val engine =
+                ResilientChunkedStreamEngine(
+                    upstream = upstream,
+                    candidateUrls = listOf(fastUpos, backupNode),
+                    activeIndexHolder = activeIdx,
+                    nodeHealthTracker = health,
+                    clockNs = { fakeNowNs.get() },
+                )
+            assertEquals(totalSize.toLong(), engine.open(fastUpos, 0L, C.LENGTH_UNSET.toLong()))
+
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(1_024)
+            var bytesRead = 0
+            while (true) {
+                if (bytesRead == 2_048 || bytesRead == 4_096) {
+                    // Simulate 25s full-buffer ExoPlayer idle pause (>= IDLE_RECONNECT_GAP_NS)
+                    fakeNowNs.addAndGet(25_000_000_000L)
+                }
+                val n = engine.read(buf, 0, buf.size)
+                if (n == C.RESULT_END_OF_INPUT) break
+                out.write(buf, 0, n)
+                bytesRead += n
+            }
+            engine.close()
+
+            assertArrayEquals("Byte-exact payload across idle EOF + SocketException reconnects", payload, out.toByteArray())
+            assertEquals(0, activeIdx.get())
+            assertFalse("Healthy node must NOT be blacklisted on idle socket drop", health.isInCooldown(0, fakeNowNs.get() / 1_000_000L))
+            assertEquals(listOf(fastUpos to 0L, fastUpos to 2_048L, fastUpos to 4_096L), opens)
+        }
+
+        // Case B: Single-URL (urls.size == 1) idle >= 4s -> EOF and SocketException reconnect seamlessly instead of premature end
+        run {
+            val fakeNowNs = AtomicLong(10_000_000_000L)
+            val opens = mutableListOf<Long>()
+            var droppedEof = false
+            var droppedSock = false
+
+            val upstream =
+                object : ChunkStreamUpstream {
+                    private var pos = 0
+
+                    override fun open(url: String, position: Long, length: Long): ChunkOpenResult {
+                        opens += position
+                        pos = position.toInt()
+                        return ChunkOpenResult(
+                            bytesReturned = (totalSize - pos).toLong(),
+                            responseHeaders = mapOf("Content-Range" to listOf("bytes $pos-${totalSize - 1}/$totalSize")),
+                        )
+                    }
+
+                    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                        if (pos >= totalSize) return C.RESULT_END_OF_INPUT
+                        if (!droppedEof && pos == 2_048) {
+                            droppedEof = true
+                            return C.RESULT_END_OF_INPUT
+                        }
+                        if (!droppedSock && pos == 4_096) {
+                            droppedSock = true
+                            throw SocketException("Broken pipe")
+                        }
+                        val n = minOf(length, totalSize - pos, 1_024)
+                        System.arraycopy(payload, pos, buffer, offset, n)
+                        pos += n
+                        fakeNowNs.addAndGet(5_000_000L)
+                        return n
+                    }
+
+                    override fun close() {}
+                }
+
+            val engine =
+                ResilientChunkedStreamEngine(
+                    upstream = upstream,
+                    candidateUrls = listOf(fastUpos),
+                    clockNs = { fakeNowNs.get() },
+                )
+            engine.open(fastUpos, 0L, C.LENGTH_UNSET.toLong())
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(1_024)
+            var bytesRead = 0
+            while (true) {
+                if (bytesRead == 2_048 || bytesRead == 4_096) {
+                    fakeNowNs.addAndGet(IDLE_RECONNECT_GAP_NS + 1_000_000_000L)
+                }
+                val n = engine.read(buf, 0, buf.size)
+                if (n == C.RESULT_END_OF_INPUT) break
+                out.write(buf, 0, n)
+                bytesRead += n
+            }
+            engine.close()
+
+            assertArrayEquals("Single-URL stream must recover from idle EOF & SocketException", payload, out.toByteArray())
+            assertEquals(listOf(0L, 2_048L, 4_096L), opens)
+        }
+
+        // Case C: If idle-reconnected stream immediately fails again on the same read(), escalate to hard-failure failover
+        run {
+            val fakeNowNs = AtomicLong(10_000_000_000L)
+            val activeIdx = AtomicInteger(0)
+            val health = ChunkNodeHealthTracker(2)
+            val opens = mutableListOf<Pair<String, Long>>()
+
+            val upstream =
+                object : ChunkStreamUpstream {
+                    private var activeUrl = ""
+                    private var pos = 0
+
+                    override fun open(url: String, position: Long, length: Long): ChunkOpenResult {
+                        opens += url to position
+                        activeUrl = url
+                        pos = position.toInt()
+                        return ChunkOpenResult(
+                            bytesReturned = (totalSize - pos).toLong(),
+                            responseHeaders = mapOf("Content-Range" to listOf("bytes $pos-${totalSize - 1}/$totalSize")),
+                        )
+                    }
+
+                    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                        if (pos >= totalSize) return C.RESULT_END_OF_INPUT
+                        // fastUpos truly dies at offset 2048 even after idle reconnect
+                        if (activeUrl == fastUpos && pos == 2_048) {
+                            throw SocketException("Connection reset")
+                        }
+                        val n = minOf(length, totalSize - pos, 1_024)
+                        System.arraycopy(payload, pos, buffer, offset, n)
+                        pos += n
+                        fakeNowNs.addAndGet(5_000_000L)
+                        return n
+                    }
+
+                    override fun close() {}
+                }
+
+            val engine =
+                ResilientChunkedStreamEngine(
+                    upstream = upstream,
+                    candidateUrls = listOf(fastUpos, backupNode),
+                    activeIndexHolder = activeIdx,
+                    nodeHealthTracker = health,
+                    clockNs = { fakeNowNs.get() },
+                )
+            engine.open(fastUpos, 0L, C.LENGTH_UNSET.toLong())
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(1_024)
+            var bytesRead = 0
+            while (true) {
+                if (bytesRead == 2_048) fakeNowNs.addAndGet(10_000_000_000L)
+                val n = engine.read(buf, 0, buf.size)
+                if (n == C.RESULT_END_OF_INPUT) break
+                out.write(buf, 0, n)
+                bytesRead += n
+            }
+            engine.close()
+
+            assertArrayEquals(payload, out.toByteArray())
+            assertEquals(1, activeIdx.get())
+            assertTrue("Node failing immediately after idle reconnect must be marked hard-failed", health.isInCooldown(0, fakeNowNs.get() / 1_000_000L))
+            assertEquals(listOf(fastUpos to 0L, fastUpos to 2_048L, backupNode to 2_048L), opens)
+        }
+    }
+
+    // ==================== 4. Cinema DefaultLoadControl Adaptive Heap & Bitrate Tuning ====================
 
     @Test
-    fun `cinema buffer policy configures high bitrate vod reservoir and low latency live profile`() {
-        val vod = resolveCinemaBufferConfig(isLive = false)
-        assertEquals(25_000, vod.minBufferMs)
-        assertEquals(60_000, vod.maxBufferMs)
-        assertEquals(1_500, vod.bufferForPlaybackMs)
-        assertEquals(4_000, vod.bufferForPlaybackAfterRebufferMs)
-        assertEquals(15_000, vod.backBufferDurationMs)
-        assertTrue(vod.retainBackBufferFromKeyframe)
-        assertEquals(160 * 1024 * 1024, vod.targetBufferBytes)
-        assertFalse(vod.prioritizeTimeOverSizeThresholds)
+    fun `cinema buffer policy adapts targetBufferBytes to ART heap and trims backBuffer for tight heaps or 45M+ remux`() {
+        val mib = 1024L * 1024L
 
-        assertEquals(CINEMA_VOD_MIN_BUFFER_MS, vod.minBufferMs)
-        assertEquals(CINEMA_VOD_MAX_BUFFER_MS, vod.maxBufferMs)
-        assertEquals(CINEMA_VOD_BUFFER_FOR_PLAYBACK_MS, vod.bufferForPlaybackMs)
-        assertEquals(CINEMA_VOD_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS, vod.bufferForPlaybackAfterRebufferMs)
-        assertEquals(CINEMA_VOD_BACK_BUFFER_DURATION_MS, vod.backBufferDurationMs)
-        assertEquals(CINEMA_VOD_TARGET_BUFFER_BYTES, vod.targetBufferBytes)
+        // 192 MiB standard ART heap -> 48 MiB targetBufferBytes (< 96 MiB -> 5s backBuffer, never OOM!)
+        val heap192 = resolveCinemaBufferConfig(isLive = false, maxHeapBytes = 192L * mib, targetBitrateBps = 20_000_000L)
+        assertEquals(25_000, heap192.minBufferMs)
+        assertEquals(50_000, heap192.maxBufferMs)
+        assertEquals(1_500, heap192.bufferForPlaybackMs)
+        assertEquals(3_500, heap192.bufferForPlaybackAfterRebufferMs)
+        assertEquals(48 * 1024 * 1024, heap192.targetBufferBytes)
+        assertEquals(CINEMA_VOD_CONSERVATIVE_BACK_BUFFER_DURATION_MS, heap192.backBufferDurationMs)
+        assertTrue(heap192.retainBackBufferFromKeyframe)
+        assertFalse(heap192.prioritizeTimeOverSizeThresholds)
 
-        val live = resolveCinemaBufferConfig(isLive = true)
+        // 576 MiB largeHeap (PICO Space OS) + normal 4K (20 Mbps) -> 144 MiB targetBufferBytes + 10s backBuffer
+        val heap576Bili4K = resolveCinemaBufferConfig(isLive = false, maxHeapBytes = 576L * mib, targetBitrateBps = 20_000_000L)
+        assertEquals(144 * 1024 * 1024, heap576Bili4K.targetBufferBytes)
+        assertEquals(CINEMA_VOD_BACK_BUFFER_DURATION_MS, heap576Bili4K.backBufferDurationMs)
+        assertEquals(CINEMA_VOD_MIN_BUFFER_MS, heap576Bili4K.minBufferMs)
+        assertEquals(CINEMA_VOD_MAX_BUFFER_MS, heap576Bili4K.maxBufferMs)
+        assertEquals(CINEMA_VOD_BUFFER_FOR_PLAYBACK_MS, heap576Bili4K.bufferForPlaybackMs)
+        assertEquals(CINEMA_VOD_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS, heap576Bili4K.bufferForPlaybackAfterRebufferMs)
+
+        // 576 MiB largeHeap + 60 Mbps 4K UHD Remux (>= 45 Mbps) -> 144 MiB targetBufferBytes + 5s conservative backBuffer
+        val heap576Remux = resolveCinemaBufferConfig(isLive = false, maxHeapBytes = 576L * mib, targetBitrateBps = 60_000_000L)
+        assertEquals(144 * 1024 * 1024, heap576Remux.targetBufferBytes)
+        assertEquals(5_000, heap576Remux.backBufferDurationMs)
+
+        // 1024 MiB large-RAM device -> capped at 144 MiB max ceiling; tiny 64 MiB heap -> floored at 32 MiB
+        val heap1024 = resolveCinemaBufferConfig(isLive = false, maxHeapBytes = 1024L * mib, targetBitrateBps = 20_000_000L)
+        assertEquals(CINEMA_VOD_MAX_TARGET_BUFFER_BYTES, heap1024.targetBufferBytes)
+        assertEquals(10_000, heap1024.backBufferDurationMs)
+
+        val heap64 = resolveCinemaBufferConfig(isLive = false, maxHeapBytes = 64L * mib, targetBitrateBps = 0L)
+        assertEquals(CINEMA_VOD_MIN_TARGET_BUFFER_BYTES, heap64.targetBufferBytes)
+        assertEquals(5_000, heap64.backBufferDurationMs)
+
+        // Live profile stays low-latency with zero backBuffer regardless of heap/bitrate
+        val live = resolveCinemaBufferConfig(isLive = true, maxHeapBytes = 576L * mib, targetBitrateBps = 20_000_000L)
         assertEquals(5_000, live.minBufferMs)
         assertEquals(15_000, live.maxBufferMs)
         assertEquals(1_000, live.bufferForPlaybackMs)
@@ -754,12 +989,16 @@ class BiliHighBitrateStreamingTest {
         assertEquals(CINEMA_LIVE_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS, live.bufferForPlaybackAfterRebufferMs)
         assertEquals(CINEMA_LIVE_BACK_BUFFER_DURATION_MS, live.backBufferDurationMs)
 
-        val vodLoadControl = buildCinemaLoadControl(isLive = false)
-        assertNotNull(vodLoadControl)
-        assertEquals(15_000_000L, vodLoadControl.getBackBufferDurationUs(PlayerId.UNSET))
-        assertTrue(vodLoadControl.retainBackBufferFromKeyframe(PlayerId.UNSET))
+        val vod4kControl = buildCinemaLoadControl(isLive = false, maxHeapBytes = 576L * mib, targetBitrateBps = 20_000_000L)
+        assertNotNull(vod4kControl)
+        assertEquals(10_000_000L, vod4kControl.getBackBufferDurationUs(PlayerId.UNSET))
+        assertTrue(vod4kControl.retainBackBufferFromKeyframe(PlayerId.UNSET))
 
-        val liveLoadControl = buildCinemaLoadControl(isLive = true)
+        val remuxControl = buildCinemaLoadControl(isLive = false, maxHeapBytes = 576L * mib, targetBitrateBps = 60_000_000L)
+        assertEquals(5_000_000L, remuxControl.getBackBufferDurationUs(PlayerId.UNSET))
+        assertTrue(remuxControl.retainBackBufferFromKeyframe(PlayerId.UNSET))
+
+        val liveLoadControl = buildCinemaLoadControl(isLive = true, maxHeapBytes = 576L * mib, targetBitrateBps = 20_000_000L)
         assertNotNull(liveLoadControl)
         assertEquals(0L, liveLoadControl.getBackBufferDurationUs(PlayerId.UNSET))
         assertFalse(liveLoadControl.retainBackBufferFromKeyframe(PlayerId.UNSET))

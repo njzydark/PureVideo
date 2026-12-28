@@ -1712,9 +1712,18 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                 .setUsage(C.USAGE_MEDIA)
                 .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
                 .build()
+        val targetBitrateBps =
+            t.activeVideoOption?.bandwidth?.takeIf { it > 0L }
+                ?: t.item.versionSpec?.bitrateBps?.takeIf { it > 0L }
+                ?: 0L
         val player =
             ExoPlayer.Builder(l.ctx, renderer)
-                .setLoadControl(buildCinemaLoadControl(isLive = t.isLive))
+                .setLoadControl(
+                    buildCinemaLoadControl(
+                        isLive = t.isLive,
+                        targetBitrateBps = targetBitrateBps,
+                    )
+                )
                 .setAudioAttributes(cinemaAudioAttrs, true)
                 .build()
         exo = player
