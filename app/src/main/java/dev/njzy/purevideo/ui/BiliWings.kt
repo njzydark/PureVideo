@@ -160,6 +160,7 @@ fun BiliLeftWing(a: Session, offsets: PlayerAugmentOffsets) {
                         Box(
                             Modifier.height(28.dp)
                                 .spatialHoverEffectGroup(toggleGroup)
+                                .clip(CircleShape)
                                 .silentClick(if (overlayOn) "关闭画面弹幕" else "开启画面弹幕") {
                                     a.setDanmakuMode(
                                         if (overlayOn) DanmakuDisplayMode.SIDEBAR
@@ -667,7 +668,7 @@ private fun BiliDetailWingTab(a: Session, modifier: Modifier = Modifier) {
                     }
                 }
                 if (descText.isNotEmpty()) {
-                    var descHasOverflow by remember(descText, descExpanded) { mutableStateOf(false) }
+                    var descHasOverflow by remember(descText) { mutableStateOf(false) }
                     val canToggleDesc = descExpanded || descHasOverflow
                     val descGroup = remember { SpatialHoverEffectGroup.obtain() }
                     val descShape = RoundedCornerShape(8.dp)
@@ -675,8 +676,8 @@ private fun BiliDetailWingTab(a: Session, modifier: Modifier = Modifier) {
                         Modifier.fillMaxWidth()
                             .let {
                                 if (canToggleDesc) {
-                                    it.offset(x = (-6).dp)
-                                        .spatialHoverEffectGroup(descGroup)
+                                    it.spatialHoverEffectGroup(descGroup)
+                                        .clip(descShape)
                                         .silentClick(if (descExpanded) "收起简介" else "展开完整简介") {
                                             descExpanded = !descExpanded
                                             a.touch()
@@ -692,15 +693,12 @@ private fun BiliDetailWingTab(a: Session, modifier: Modifier = Modifier) {
                                             alpha(if (it.isActive) 1f else 0f)
                                         }
                                     }
-                                    .clip(descShape)
-                                    .background(Color.White.copy(alpha = 0.08f))
+                                    .background(Color.White.copy(alpha = 0.08f), descShape)
                             )
                         }
                         Text(
                             text = descText,
-                            modifier =
-                                Modifier.fillMaxWidth()
-                                    .let { if (canToggleDesc) it.padding(horizontal = 6.dp, vertical = 2.dp) else it },
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
                             color = PVColors.textSecondary,
                             style =
                                 PicoTheme.typography.bodySmall.copy(
@@ -733,9 +731,13 @@ private fun BiliDetailWingTab(a: Session, modifier: Modifier = Modifier) {
                     Box(
                         Modifier.weight(1f)
                             .spatialHoverEffectGroup(upGroup)
+                            .clip(upShape)
                             .silentClick("进入 UP 主 $upName 空间") {
                                 if (upMid.isNotBlank()) {
-                                    a.l.visit(NavigationNode("up:$upMid", upName, "bili_up"))
+                                    a.l.visitInSource(
+                                        a.t.source,
+                                        NavigationNode("up:$upMid", upName, "bili_up"),
+                                    )
                                     if (a.l.activePlaybackUsesSeparateWindow) {
                                         val clearance =
                                             resolveBrowseSummonWingClearance(
@@ -824,6 +826,7 @@ private fun BiliDetailWingTab(a: Session, modifier: Modifier = Modifier) {
                         Box(
                             Modifier.height(30.dp)
                                 .spatialHoverEffectGroup(followGroup)
+                                .clip(CircleShape)
                                 .silentClick(if (following) "取消关注 $upName" else "关注 $upName") {
                                     a.performBiliFollowCreator(upMid)
                                 },

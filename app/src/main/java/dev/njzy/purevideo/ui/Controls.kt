@@ -164,9 +164,7 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
         a.barIdle &&
             !a.locked &&
             activePopover == BottomPopover.NONE &&
-            a.panel.isEmpty() &&
-            a.leftPanel != "选集" &&
-            a.leftPanel != "详情" &&
+            !hasBlockingPlayerDrawer(a.panel, a.leftPanel, a.isPersistentBiliDualWings) &&
             a.candidate == null &&
             tapPreviewMs == null &&
             !(dualWindow && libraryButtonHovered)
@@ -758,9 +756,7 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                             iconSize = 18.dp,
                             subtle = true,
                         ) {
-                            a.activePopover = BottomPopover.NONE
-                            a.locked = true
-                            a.panel = ""
+                            a.lockControls()
                         }
                         val biliDualCommentsActive =
                             a.t.source.caps.comments && !a.t.isLive && a.panel == "评论" && a.leftPanel.isNotEmpty()

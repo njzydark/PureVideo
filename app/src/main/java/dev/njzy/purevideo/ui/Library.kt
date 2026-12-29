@@ -94,6 +94,37 @@ fun openRootModalStack(target: String): List<String> {
     return if (clean.isEmpty()) emptyList() else listOf(clean)
 }
 
+/**
+ * Pure JVM per-source dirty-Home tracker for Emby/Jellyfin library order & visibility edits.
+ * Keeps Home refresh pending across sub-page navigation (`movies`, `detail`, etc.) and isolates
+ * multiple media server sources until the user actually returns to that source's Home root.
+ */
+class DirtyEmbyHomeTracker {
+    private val dirtySourceIds = LinkedHashSet<String>()
+
+    fun markDirty(sourceId: String) {
+        if (sourceId.isNotBlank()) dirtySourceIds.add(sourceId)
+    }
+
+    fun clear(sourceId: String) {
+        dirtySourceIds.remove(sourceId)
+    }
+
+    fun isDirty(sourceId: String): Boolean = sourceId in dirtySourceIds
+
+    fun consumeIfAtHome(
+        sourceId: String,
+        isMediaServer: Boolean,
+        nodeId: String,
+        isDetail: Boolean,
+    ): Boolean {
+        if (!isMediaServer || sourceId !in dirtySourceIds) return false
+        if (nodeId != "home" || isDetail) return false
+        dirtySourceIds.remove(sourceId)
+        return true
+    }
+}
+
 fun pushModalStack(current: List<String>, target: String): List<String> {
     val clean = target.trim()
     if (clean.isEmpty()) return current
@@ -180,7 +211,7 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
                 else EmbyLibraryDisplayPref(),
         )
 
-    private var embyHomeRefreshPending by mutableStateOf(false)
+    private val dirtyEmbyHomeTracker = DirtyEmbyHomeTracker()
     private var embyViewsFetchJob: Job? = null
 
     private val shelves = mutableMapOf<String, Shelf>()
@@ -753,7 +784,7 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         if (sh.rawViews.isNotEmpty()) {
             sh.nodes = applyEmbyViewPreferences(sh.rawViews, next)
         }
-        embyHomeRefreshPending = true
+        dirtyEmbyHomeTracker.markDirty(src.id)
         // If user just hid the library they are currently viewing, pivot cleanly back to Home
         val currentId = sh.frames.lastOrNull()?.node?.id.orEmpty()
         if (currentId.isNotBlank() && currentId != "home" && currentId != "fav" && currentId in next.hiddenIds) {
@@ -763,12 +794,16 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
     }
 
     fun flushPendingEmbyHomeRefresh() {
-        if (!embyHomeRefreshPending) return
-        embyHomeRefreshPending = false
         val sh = shelf
-        if (!sh.source.isMediaServer) return
         val f = sh.frames.lastOrNull() ?: return
-        if (f.node.id == "home" && f.detail == null) {
+        if (
+            dirtyEmbyHomeTracker.consumeIfAtHome(
+                sourceId = sh.source.id,
+                isMediaServer = sh.source.isMediaServer,
+                nodeId = f.node.id,
+                isDetail = f.detail != null,
+            )
+        ) {
             if (f.page.sections.isEmpty()) load() else refresh()
         }
     }
@@ -826,7 +861,27 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         shelves[s.id] = shelf
         shelf = shelves.getOrPut(source.id) { createShelf(source) }
         vault.set("last", s.id)
-        if (source.kind != Kind.OFFLINE && frame.page.sections.isEmpty()) load()
+        if (source.kind != Kind.OFFLINE && frame.page.sections.isEmpty()) {
+            load()
+        } else {
+            flushPendingEmbyHomeRefresh()
+        }
+    }
+
+    /**
+     * Switches Browse safely to [source] without interrupting active Cinema playback (`target`),
+     * then visits [node] (e.g. opening a Bilibili UP主 space from Cinema's left wing even when
+     * the independent Browse window was switched to another source).
+     */
+    fun visitInSource(source: SourceInstance, node: NavigationNode) {
+        if (s.id != source.id) {
+            val targetSource = sources.firstOrNull { it.id == source.id } ?: source
+            cancel()
+            shelves[s.id] = shelf
+            shelf = shelves.getOrPut(targetSource.id) { createShelf(targetSource) }
+            vault.set("last", s.id)
+        }
+        visit(node)
     }
 
     /**
@@ -914,6 +969,7 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         }
         val freshShelf = createShelf(updated)
         shelves[updated.id] = freshShelf
+        dirtyEmbyHomeTracker.clear(updated.id)
         cancel()
         shelf = freshShelf
         vault.set("last", updated.id)
@@ -961,6 +1017,7 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         val old = s
         choose(guest)
         shelves.remove(old.id)
+        dirtyEmbyHomeTracker.clear(old.id)
         sources.remove(old)
         vault.remove(old.id)
         if (old.kind == Kind.SMB) closeAllSmbSessions()
@@ -1043,6 +1100,7 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
                         }
                     if (frame === f && f.requestGate.isPrimaryCurrent(reqSeq)) {
                         if (src.isMediaServer && id == "home" && f.detail == null) {
+                            dirtyEmbyHomeTracker.clear(src.id)
                             if (page.rawViews.isNotEmpty()) {
                                 sh.rawViews = page.rawViews
                                 sh.nodes = applyEmbyViewPreferences(page.rawViews, sh.embyViewsPref)
@@ -1220,6 +1278,7 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         ) { page ->
             if (frame !== f || !f.requestGate.isPrimaryCurrent(reqSeq)) return@task
             if (src.isMediaServer && id == "home" && f.detail == null) {
+                dirtyEmbyHomeTracker.clear(src.id)
                 if (page.rawViews.isNotEmpty()) {
                     sh.rawViews = page.rawViews
                     sh.nodes = applyEmbyViewPreferences(page.rawViews, sh.embyViewsPref)
@@ -1284,7 +1343,11 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         while (shelf.frames.lastIndex > index.coerceAtLeast(0)) shelf.frames.removeAt(
             shelf.frames.lastIndex
         )
-        if (frame.page.sections.isEmpty()) load()
+        if (frame.page.sections.isEmpty()) {
+            load()
+        } else {
+            flushPendingEmbyHomeRefresh()
+        }
     }
 
     fun open(e: Entry, action: String) {

@@ -437,6 +437,90 @@ const val WINDOW_RESIZE_CONVERGENCE_TOLERANCE_DP = 16
 const val WINDOW_RESIZE_MATCH_TOLERANCE_DP = 12
 
 /**
+ * Returns true when Bilibili VOD is actively in persistent Dual Wings viewing mode
+ * (Left wing open on Detail/Danmaku + Right wing open on Comments with persisted preference ON).
+ * Unlike blocking settings drawers (`银幕`/`画质`/`字幕`/etc.), persistent Dual Wings are passive
+ * companion panes: the bottom control bar & system CaptionBar still auto-fade after 3.5 s and
+ * screen taps toggle bottom-bar visibility while keeping both wings pinned.
+ */
+fun isPersistentBiliDualWingsActive(
+    isBili: Boolean,
+    isLive: Boolean,
+    biliDualWingsPref: Boolean,
+    panel: String,
+    leftPanel: String,
+): Boolean = isBili && !isLive && biliDualWingsPref && panel == "评论" && leftPanel.isNotEmpty()
+
+/**
+ * Returns true when a blocking/modal player side drawer is open (technical settings drawer or a
+ * non-persistent temporary 选集/详情 left wing) that should keep controls & CaptionBar pinned and
+ * absorb the first screen tap to dismiss.
+ */
+fun hasBlockingPlayerDrawer(
+    panel: String,
+    leftPanel: String,
+    persistentBiliDualWings: Boolean,
+): Boolean {
+    if (persistentBiliDualWings) return false
+    return panel.isNotEmpty() || leftPanel == "选集" || leftPanel == "详情"
+}
+
+enum class PlayerScreenTapAction {
+    CLOSE_RIGHT_PANEL,
+    CLOSE_LEFT_WING,
+    TOUCH_LOCKED,
+    WAKE_IDLE_CONTROLS,
+    HIDE_CONTROLS,
+    SHOW_CONTROLS,
+}
+
+/**
+ * Pure JVM resolver for tapping the cinema video screen:
+ * - Blocking right drawer -> dismiss right drawer.
+ * - Non-persistent temporary left wing (`选集` or single-open `详情`) -> dismiss left wing.
+ * - Persistent Bilibili Dual Wings -> leave BOTH wings open and toggle bottom-bar visibility
+ *   normally (`barIdle` 1-tap wake, visible -> hide, hidden -> show).
+ */
+fun resolvePlayerScreenTapAction(
+    panel: String,
+    leftPanel: String,
+    persistentBiliDualWings: Boolean,
+    locked: Boolean,
+    visible: Boolean,
+    barIdle: Boolean,
+    elapsedSinceLastTouchMs: Long,
+): PlayerScreenTapAction =
+    when {
+        !persistentBiliDualWings && panel.isNotEmpty() -> PlayerScreenTapAction.CLOSE_RIGHT_PANEL
+        !persistentBiliDualWings && (leftPanel == "选集" || leftPanel == "详情") ->
+            PlayerScreenTapAction.CLOSE_LEFT_WING
+        locked -> PlayerScreenTapAction.TOUCH_LOCKED
+        visible && barIdle && elapsedSinceLastTouchMs >= 5_800L ->
+            PlayerScreenTapAction.WAKE_IDLE_CONTROLS
+        visible -> PlayerScreenTapAction.HIDE_CONTROLS
+        else -> PlayerScreenTapAction.SHOW_CONTROLS
+    }
+
+data class PlayerLockStateTransition(
+    val locked: Boolean,
+    val nextPanel: String,
+    val nextLeftPanel: String,
+    val preservedBiliDualWingsPref: Boolean,
+)
+
+/**
+ * Pure JVM transition when tapping the player Lock button: temporarily clears both side wings
+ * for an unobstructed locked screen while preserving the user's persisted `biliDualWings` flag.
+ */
+fun resolvePlayerLockTransition(biliDualWingsPref: Boolean): PlayerLockStateTransition =
+    PlayerLockStateTransition(
+        locked = true,
+        nextPanel = "",
+        nextLeftPanel = "",
+        preservedBiliDualWingsPref = biliDualWingsPref,
+    )
+
+/**
  * Pure JVM resolver deciding whether the PICO OS 6 bottom system CaptionBar / App Icon should
  * remain visible (`CaptionBarType.Default`) or auto-hide (`CaptionBarType.AutomaticHide`) in
  * playback mode, keeping the system drag handle synchronized with PureVideo's own control bar.
@@ -451,10 +535,10 @@ fun resolvePlayerCaptionBarVisible(
     hasError: Boolean,
     autoNextCountdownSec: Int,
     isScrubbing: Boolean = false,
+    persistentBiliDualWings: Boolean = false,
 ): Boolean {
     if (
-        panel.isNotEmpty() ||
-            leftPanel == "选集" ||
+        hasBlockingPlayerDrawer(panel, leftPanel, persistentBiliDualWings) ||
             hasBottomPopoverOpen ||
             hasError ||
             autoNextCountdownSec > 0 ||

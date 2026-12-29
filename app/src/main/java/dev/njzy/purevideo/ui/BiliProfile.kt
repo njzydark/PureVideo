@@ -1171,6 +1171,7 @@ fun BiliLiveView(l: Library, winW: Dp) {
                                 Column(
                                     Modifier.width(78.dp)
                                         .spatialHoverEffectGroup(grp)
+                                        .clip(RoundedCornerShape(14.dp))
                                         .silentClick("${up.name} 直播中") {
                                             l.play(
                                                 Entry(
@@ -1564,6 +1565,7 @@ private fun BiliSideRailItem(
         Modifier.fillMaxWidth()
             .height(height)
             .spatialHoverEffectGroup(group)
+            .clip(shape)
             .silentClick(label, onClick),
         contentAlignment = Alignment.CenterStart,
     ) {
@@ -1632,6 +1634,7 @@ private fun BiliWhiteActivePill(
     Box(
         Modifier.height(height)
             .spatialHoverEffectGroup(group)
+            .clip(CircleShape)
             .silentClick(label, onClick),
         contentAlignment = Alignment.Center,
     ) {
@@ -2278,7 +2281,8 @@ private fun ProfileStatCell(
     Box(
         modifier
             .let { base ->
-                if (onClick != null) base.spatialHoverEffectGroup(group).silentClick(label, onClick)
+                if (onClick != null)
+                    base.spatialHoverEffectGroup(group).clip(shape).silentClick(label, onClick)
                 else base
             }
             .padding(horizontal = 4.dp, vertical = 2.dp),
@@ -2332,6 +2336,7 @@ private fun BiliRailFooterAction(
         modifier
             .height(36.dp)
             .spatialHoverEffectGroup(group)
+            .clip(shape)
             .silentClick(label, onClick),
         contentAlignment = Alignment.Center,
     ) {

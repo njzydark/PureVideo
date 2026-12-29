@@ -954,48 +954,54 @@ private fun WingInteractionButton(
             SpatialActionKind.STAR_COLLECT -> Color(0xFFFFC13B)
         }
     Box(
-        modifier
-            .height(36.dp)
-            .alpha(if (enabled) 1f else 0.56f)
-            .spatialHoverEffectGroup(group)
-            .let { base ->
-                if (!enabled) base
-                else base.silentClick(label = label, on = onClick)
-            },
+        modifier.height(36.dp),
         contentAlignment = Alignment.Center,
     ) {
+        // Clip interactable RenderNode strictly to rounded shape right before silentClick (B3110 OS 6.4 rule),
+        // keeping SpatialActionBurstLayer as an unclipped sibling outside `.clip(shape)` so sparks fly freely.
         Box(
             Modifier.matchParentSize()
+                .alpha(if (enabled) 1f else 0.56f)
+                .spatialHoverEffectGroup(group)
                 .clip(shape)
-                .background(
-                    if (active) Color.White.copy(alpha = 0.16f)
-                    else Color.White.copy(alpha = 0.065f)
-                )
-                .border(
-                    if (active) 0.9.dp else 0.6.dp,
-                    if (active) activeIconTint.copy(alpha = 0.44f) else Color.White.copy(alpha = 0.13f),
-                    shape,
-                )
-        )
-        Box(
-            Modifier.matchParentSize()
-                .spatialHoverEffect {
-                    animation(tween(durationMillis = 135, easing = FastOutSlowInEasing)) {
-                        alpha(if (it.isActive && enabled) 1f else 0f)
+                .let { base ->
+                    if (!enabled) base
+                    else base.silentClick(label = label, on = onClick)
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                Modifier.matchParentSize()
+                    .background(
+                        if (active) Color.White.copy(alpha = 0.16f)
+                        else Color.White.copy(alpha = 0.065f),
+                        shape,
+                    )
+                    .border(
+                        if (active) 0.9.dp else 0.6.dp,
+                        if (active) activeIconTint.copy(alpha = 0.44f) else Color.White.copy(alpha = 0.13f),
+                        shape,
+                    )
+            )
+            Box(
+                Modifier.matchParentSize()
+                    .spatialHoverEffect {
+                        animation(tween(durationMillis = 135, easing = FastOutSlowInEasing)) {
+                            alpha(if (it.isActive && enabled) 1f else 0f)
+                        }
                     }
-                }
-                .clip(shape)
-                .background(Color.White.copy(alpha = 0.11f))
-                .border(0.85.dp, Color.White.copy(alpha = 0.28f), shape)
-        )
-        SpatialActionIcon(
-            icon = icon,
-            color = if (active) activeIconTint else Color.White.copy(alpha = 0.90f),
-            size = 17.dp,
-            kind = spatialKind,
-            triggerSeq = spatialTriggerSeq,
-            delayMs = spatialDelayMs,
-        )
+                    .background(Color.White.copy(alpha = 0.11f), shape)
+                    .border(0.85.dp, Color.White.copy(alpha = 0.28f), shape)
+            )
+            SpatialActionIcon(
+                icon = icon,
+                color = if (active) activeIconTint else Color.White.copy(alpha = 0.90f),
+                size = 17.dp,
+                kind = spatialKind,
+                triggerSeq = spatialTriggerSeq,
+                delayMs = spatialDelayMs,
+            )
+        }
         SpatialActionBurstLayer(
             kind = spatialKind,
             triggerSeq = spatialTriggerSeq,

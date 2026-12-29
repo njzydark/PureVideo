@@ -61,7 +61,7 @@ fun normalizeVideoDescription(raw: String?): String {
 /**
  * Truncated detail description block that automatically detects visual overflow (`maxLines` wrap
  * or explicit multi-line clipping) and becomes a clean B3110-compliant spatial gaze-clickable
- * area with zero extra button/label clutter (the `…` ellipsis itself signals truncation).
+ * area with zero extra button/label clutter and constant text width (zero 1-frame reflow jitter).
  */
 @Composable
 internal fun ExpandableDetailDescription(
@@ -78,14 +78,20 @@ internal fun ExpandableDetailDescription(
     val group = remember { SpatialHoverEffectGroup.obtain() }
     val shape = RoundedCornerShape(10.dp)
 
-    if (hasOverflow) {
-        Box(
-            modifier
-                .fillMaxWidth()
-                .offset(x = (-8).dp)
-                .spatialHoverEffectGroup(group)
-                .silentClick(expandAccessibilityLabel, onExpand)
-        ) {
+    Box(
+        modifier
+            .fillMaxWidth()
+            .let { base ->
+                if (hasOverflow) {
+                    base.spatialHoverEffectGroup(group)
+                        .clip(shape)
+                        .silentClick(expandAccessibilityLabel, onExpand)
+                } else {
+                    base
+                }
+            }
+    ) {
+        if (hasOverflow) {
             Box(
                 Modifier.matchParentSize()
                     .spatialHoverEffect {
@@ -93,33 +99,20 @@ internal fun ExpandableDetailDescription(
                             alpha(if (it.isActive) 1f else 0f)
                         }
                     }
-                    .clip(shape)
-                    .background(Color.White.copy(alpha = 0.085f))
+                    .background(Color.White.copy(alpha = 0.085f), shape)
                     .border(0.65.dp, Color.White.copy(alpha = 0.18f), shape)
             )
-            Text(
-                text = text,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
-                color = color,
-                style = style,
-                maxLines = maxLines,
-                overflow = TextOverflow.Ellipsis,
-                onTextLayout = { layout ->
-                    val overflow = layout.hasVisualOverflow
-                    if (overflow != hasOverflow) hasOverflow = overflow
-                },
-            )
         }
-    } else {
         Text(
             text = text,
-            modifier = modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
             color = color,
             style = style,
             maxLines = maxLines,
             overflow = TextOverflow.Ellipsis,
             onTextLayout = { layout ->
-                if (layout.hasVisualOverflow) hasOverflow = true
+                val overflow = layout.hasVisualOverflow
+                if (overflow != hasOverflow) hasOverflow = overflow
             },
         )
     }

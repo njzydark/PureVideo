@@ -10517,4 +10517,258 @@ class CoreTest {
         assertFalse(shouldClearBiliDualWingsOnWingClose("", "评论"))
         assertTrue(shouldClearBiliDualWingsOnWingClose("", ""))
     }
+
+    @Test
+    fun persistentBiliDualWingsAllowsBottomBarAutoFadeAndScreenTapControlsToggle() {
+        // 1. Persistent Bilibili VOD Dual Wings (Left detail/danmaku + Right comments + pref ON)
+        assertTrue(
+            dev.njzy.purevideo.ui.isPersistentBiliDualWingsActive(
+                isBili = true,
+                isLive = false,
+                biliDualWingsPref = true,
+                panel = "评论",
+                leftPanel = "详情",
+            )
+        )
+        assertTrue(
+            dev.njzy.purevideo.ui.isPersistentBiliDualWingsActive(
+                isBili = true,
+                isLive = false,
+                biliDualWingsPref = true,
+                panel = "评论",
+                leftPanel = "弹幕流",
+            )
+        )
+        // Technical right settings drawer or Live or non-Bili is NOT passive persistent dual wings
+        assertFalse(
+            dev.njzy.purevideo.ui.isPersistentBiliDualWingsActive(
+                isBili = true,
+                isLive = false,
+                biliDualWingsPref = true,
+                panel = "银幕",
+                leftPanel = "详情",
+            )
+        )
+        assertFalse(
+            dev.njzy.purevideo.ui.isPersistentBiliDualWingsActive(
+                isBili = true,
+                isLive = true,
+                biliDualWingsPref = true,
+                panel = "评论",
+                leftPanel = "弹幕流",
+            )
+        )
+        assertFalse(
+            dev.njzy.purevideo.ui.isPersistentBiliDualWingsActive(
+                isBili = false,
+                isLive = false,
+                biliDualWingsPref = true,
+                panel = "评论",
+                leftPanel = "详情",
+            )
+        )
+
+        // 2. Blocking drawer resolver: persistent dual wings do NOT block auto-fade or CaptionBar hide
+        assertFalse(
+            dev.njzy.purevideo.ui.hasBlockingPlayerDrawer(
+                panel = "评论",
+                leftPanel = "详情",
+                persistentBiliDualWings = true,
+            )
+        )
+        assertFalse(
+            resolvePlayerCaptionBarVisible(
+                visible = true,
+                barIdle = true,
+                locked = false,
+                panel = "评论",
+                leftPanel = "详情",
+                hasBottomPopoverOpen = false,
+                hasError = false,
+                autoNextCountdownSec = 0,
+                persistentBiliDualWings = true,
+            )
+        )
+        // Technical settings drawer blocks auto-fade and keeps CaptionBar pinned
+        assertTrue(
+            dev.njzy.purevideo.ui.hasBlockingPlayerDrawer(
+                panel = "银幕",
+                leftPanel = "详情",
+                persistentBiliDualWings = false,
+            )
+        )
+        assertTrue(
+            resolvePlayerCaptionBarVisible(
+                visible = false,
+                barIdle = true,
+                locked = false,
+                panel = "银幕",
+                leftPanel = "详情",
+                hasBottomPopoverOpen = false,
+                hasError = false,
+                autoNextCountdownSec = 0,
+                persistentBiliDualWings = false,
+            )
+        )
+        // Non-persistent single left 详情 or 选集 wing blocks auto-fade until dismissed
+        assertTrue(
+            dev.njzy.purevideo.ui.hasBlockingPlayerDrawer(
+                panel = "",
+                leftPanel = "详情",
+                persistentBiliDualWings = false,
+            )
+        )
+        assertTrue(
+            dev.njzy.purevideo.ui.hasBlockingPlayerDrawer(
+                panel = "",
+                leftPanel = "选集",
+                persistentBiliDualWings = false,
+            )
+        )
+        // Passive 弹幕流 alone never blocks auto-fade
+        assertFalse(
+            dev.njzy.purevideo.ui.hasBlockingPlayerDrawer(
+                panel = "",
+                leftPanel = "弹幕流",
+                persistentBiliDualWings = false,
+            )
+        )
+
+        // 3. Screen tap resolution:
+        // Persistent dual wings -> toggle controls visibility while leaving BOTH wings open
+        assertEquals(
+            dev.njzy.purevideo.ui.PlayerScreenTapAction.HIDE_CONTROLS,
+            dev.njzy.purevideo.ui.resolvePlayerScreenTapAction(
+                panel = "评论",
+                leftPanel = "详情",
+                persistentBiliDualWings = true,
+                locked = false,
+                visible = true,
+                barIdle = false,
+                elapsedSinceLastTouchMs = 1_000L,
+            ),
+        )
+        assertEquals(
+            dev.njzy.purevideo.ui.PlayerScreenTapAction.SHOW_CONTROLS,
+            dev.njzy.purevideo.ui.resolvePlayerScreenTapAction(
+                panel = "评论",
+                leftPanel = "详情",
+                persistentBiliDualWings = true,
+                locked = false,
+                visible = false,
+                barIdle = false,
+                elapsedSinceLastTouchMs = 1_000L,
+            ),
+        )
+        assertEquals(
+            dev.njzy.purevideo.ui.PlayerScreenTapAction.WAKE_IDLE_CONTROLS,
+            dev.njzy.purevideo.ui.resolvePlayerScreenTapAction(
+                panel = "评论",
+                leftPanel = "详情",
+                persistentBiliDualWings = true,
+                locked = false,
+                visible = true,
+                barIdle = true,
+                elapsedSinceLastTouchMs = 6_000L,
+            ),
+        )
+        // Technical settings drawer -> tap closes right drawer first
+        assertEquals(
+            dev.njzy.purevideo.ui.PlayerScreenTapAction.CLOSE_RIGHT_PANEL,
+            dev.njzy.purevideo.ui.resolvePlayerScreenTapAction(
+                panel = "银幕",
+                leftPanel = "详情",
+                persistentBiliDualWings = false,
+                locked = false,
+                visible = true,
+                barIdle = false,
+                elapsedSinceLastTouchMs = 1_000L,
+            ),
+        )
+        // Non-persistent single left 详情 or 选集 -> tap closes left wing cleanly (never gets stuck)
+        assertEquals(
+            dev.njzy.purevideo.ui.PlayerScreenTapAction.CLOSE_LEFT_WING,
+            dev.njzy.purevideo.ui.resolvePlayerScreenTapAction(
+                panel = "",
+                leftPanel = "详情",
+                persistentBiliDualWings = false,
+                locked = false,
+                visible = true,
+                barIdle = false,
+                elapsedSinceLastTouchMs = 1_000L,
+            ),
+        )
+        assertEquals(
+            dev.njzy.purevideo.ui.PlayerScreenTapAction.CLOSE_LEFT_WING,
+            dev.njzy.purevideo.ui.resolvePlayerScreenTapAction(
+                panel = "",
+                leftPanel = "选集",
+                persistentBiliDualWings = false,
+                locked = false,
+                visible = true,
+                barIdle = false,
+                elapsedSinceLastTouchMs = 1_000L,
+            ),
+        )
+        // Locked controls -> tap wakes unlock capsule only
+        assertEquals(
+            dev.njzy.purevideo.ui.PlayerScreenTapAction.TOUCH_LOCKED,
+            dev.njzy.purevideo.ui.resolvePlayerScreenTapAction(
+                panel = "",
+                leftPanel = "",
+                persistentBiliDualWings = false,
+                locked = true,
+                visible = false,
+                barIdle = false,
+                elapsedSinceLastTouchMs = 1_000L,
+            ),
+        )
+
+        // 4. Locking controls clears BOTH side wings temporarily without losing persisted biliDualWings
+        val lockWithDualWings = dev.njzy.purevideo.ui.resolvePlayerLockTransition(biliDualWingsPref = true)
+        assertTrue(lockWithDualWings.locked)
+        assertEquals("", lockWithDualWings.nextPanel)
+        assertEquals("", lockWithDualWings.nextLeftPanel)
+        assertTrue(lockWithDualWings.preservedBiliDualWingsPref)
+
+        val lockWithoutDualWings = dev.njzy.purevideo.ui.resolvePlayerLockTransition(biliDualWingsPref = false)
+        assertTrue(lockWithoutDualWings.locked)
+        assertEquals("", lockWithoutDualWings.nextPanel)
+        assertEquals("", lockWithoutDualWings.nextLeftPanel)
+        assertFalse(lockWithoutDualWings.preservedBiliDualWingsPref)
+    }
+
+    @Test
+    fun dirtyEmbyHomeTrackerIsolatesSourcesAndRetainsDirtyFlagAcrossSubPages() {
+        val tracker = dev.njzy.purevideo.ui.DirtyEmbyHomeTracker()
+        tracker.markDirty("emby-a")
+        tracker.markDirty("emby-b")
+        assertTrue(tracker.isDirty("emby-a"))
+        assertTrue(tracker.isDirty("emby-b"))
+
+        // Closing Library Manager while inside a sub-page ("v_movies") or Detail view MUST NOT consume dirty flag
+        assertFalse(tracker.consumeIfAtHome("emby-a", isMediaServer = true, nodeId = "v_movies", isDetail = false))
+        assertFalse(tracker.consumeIfAtHome("emby-a", isMediaServer = true, nodeId = "home", isDetail = true))
+        assertTrue("emby-a must stay dirty until returning to Home root", tracker.isDirty("emby-a"))
+
+        // Non-media-server source never consumes or clears media server dirty flags
+        assertFalse(tracker.consumeIfAtHome("public", isMediaServer = false, nodeId = "home", isDetail = false))
+        assertTrue(tracker.isDirty("emby-a"))
+        assertTrue(tracker.isDirty("emby-b"))
+
+        // Returning to emby-a Home root consumes ONLY emby-a (emby-b remains isolated & dirty)
+        assertTrue(tracker.consumeIfAtHome("emby-a", isMediaServer = true, nodeId = "home", isDetail = false))
+        assertFalse(tracker.isDirty("emby-a"))
+        assertFalse(tracker.consumeIfAtHome("emby-a", isMediaServer = true, nodeId = "home", isDetail = false))
+        assertTrue("emby-b must remain dirty independently", tracker.isDirty("emby-b"))
+
+        // Switching to emby-b Home consumes emby-b cleanly
+        assertTrue(tracker.consumeIfAtHome("emby-b", isMediaServer = true, nodeId = "home", isDetail = false))
+        assertFalse(tracker.isDirty("emby-b"))
+
+        // Clearing on remove/update works
+        tracker.markDirty("emby-c")
+        tracker.clear("emby-c")
+        assertFalse(tracker.isDirty("emby-c"))
+    }
 }

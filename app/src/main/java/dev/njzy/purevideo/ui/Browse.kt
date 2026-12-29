@@ -4121,12 +4121,13 @@ private fun BiliPgcIndexHeaderPill(
     Box(
         Modifier.height(36.dp)
             .spatialHoverEffectGroup(group)
-            .silentClick(label, onClick)
             .spatialHoverEffect {
                 animation(tween(durationMillis = 140, easing = FastOutSlowInEasing)) {
                     scale(if (it.isActive) 1.03f else 1f)
                 }
-            },
+            }
+            .clip(CircleShape)
+            .silentClick(label, onClick),
         contentAlignment = Alignment.Center,
     ) {
         Box(
@@ -4188,12 +4189,13 @@ private fun BiliPgcIndexFilterPill(
     Box(
         Modifier.height(34.dp)
             .spatialHoverEffectGroup(group)
-            .silentClick(label, onClick)
             .spatialHoverEffect {
                 animation(tween(durationMillis = 140, easing = FastOutSlowInEasing)) {
                     scale(if (it.isActive) 1.035f else 1f)
                 }
-            },
+            }
+            .clip(CircleShape)
+            .silentClick(label, onClick),
         contentAlignment = Alignment.Center,
     ) {
         Box(

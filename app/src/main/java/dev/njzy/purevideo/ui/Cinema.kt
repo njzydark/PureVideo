@@ -705,33 +705,48 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
 
     var lastScreenTapAtMs = 0L
 
+    val isPersistentBiliDualWings: Boolean
+        get() =
+            isPersistentBiliDualWingsActive(
+                isBili = t.source.kind == Kind.BILI,
+                isLive = t.isLive,
+                biliDualWingsPref = p.biliDualWings,
+                panel = panel,
+                leftPanel = leftPanel,
+            )
+
+    fun lockControls() {
+        val transition = resolvePlayerLockTransition(p.biliDualWings)
+        activePopover = BottomPopover.NONE
+        locked = transition.locked
+        // Temporary screen-clear during lock without altering persisted `biliDualWings` preference
+        panel = transition.nextPanel
+        leftPanel = transition.nextLeftPanel
+    }
+
     fun onScreenTap(nowMs: Long = elapsedRealtime()) {
         if (!shouldAcceptScreenTap(nowMs, lastScreenTapAtMs)) return
         lastScreenTapAtMs = nowMs
-        val keepPersistentBiliDualWings =
-            t.source.kind == Kind.BILI &&
-                !t.isLive &&
-                p.biliDualWings &&
-                panel == "评论" &&
-                leftPanel.isNotEmpty()
-        when {
-            panel.isNotEmpty() && !keepPersistentBiliDualWings -> {
-                panel = ""
-                touch()
-            }
-            leftPanel == "选集" -> {
-                leftPanel = ""
-                touch()
-            }
-            keepPersistentBiliDualWings -> touch()
-            locked -> touch()
-            // If barIdle already let PICO compositor auto-fade the capsule after gaze left, a screen tap summons it in 1 click
-            visible && barIdle && (nowMs - last) >= 5_800L -> touch()
-            visible -> {
+        when (
+            resolvePlayerScreenTapAction(
+                panel = panel,
+                leftPanel = leftPanel,
+                persistentBiliDualWings = isPersistentBiliDualWings,
+                locked = locked,
+                visible = visible,
+                barIdle = barIdle,
+                elapsedSinceLastTouchMs = nowMs - last,
+            )
+        ) {
+            PlayerScreenTapAction.CLOSE_RIGHT_PANEL -> closeRightPanel()
+            PlayerScreenTapAction.CLOSE_LEFT_WING -> closeLeftWing()
+            PlayerScreenTapAction.TOUCH_LOCKED,
+            PlayerScreenTapAction.WAKE_IDLE_CONTROLS,
+            PlayerScreenTapAction.SHOW_CONTROLS -> touch()
+            PlayerScreenTapAction.HIDE_CONTROLS -> {
                 visible = false
                 barIdle = false
             }
-            else -> touch()
         }
     }
 
@@ -2585,9 +2600,7 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                 if (
                     now - a.last > 3_500 &&
                         activePlaying &&
-                        a.panel.isEmpty() &&
-                        a.leftPanel != "选集" &&
-                        a.leftPanel != "详情" &&
+                        !hasBlockingPlayerDrawer(a.panel, a.leftPanel, a.isPersistentBiliDualWings) &&
                         a.candidate == null &&
                         !a.hasBottomPopoverOpen &&
                         a.autoNextCountdownSec <= 0 &&
@@ -2774,6 +2787,7 @@ fun Cinema(l: Library, t: PlaybackTarget) {
             hasError = a.error.isNotEmpty(),
             autoNextCountdownSec = a.autoNextCountdownSec,
             isScrubbing = a.candidate != null,
+            persistentBiliDualWings = a.isPersistentBiliDualWings,
         )
     val captionBarDelayMs =
         resolvePlayerCaptionBarTransitionDelayMs(
@@ -3143,7 +3157,7 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                 }
             }
         }
-        if (a.visible || a.panel.isNotBlank() || a.leftPanel == "选集" || a.leftPanel == "详情") {
+        if (a.visible || hasBlockingPlayerDrawer(a.panel, a.leftPanel, a.isPersistentBiliDualWings)) {
             Controls(a, windowW, augmentOffsets)
         }
         val showAboveScreenDanmaku =
