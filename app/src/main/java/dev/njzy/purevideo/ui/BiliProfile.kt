@@ -1418,7 +1418,7 @@ private fun BiliBrowseLeftRailAugment(
         AttachKeyboardShortcutWindowBridge()
         Column(
             Modifier.width(width)
-                .height(height)
+                .heightIn(max = height)
                 .obsidianAugment(26.dp)
                 .padding(horizontal = horizontalPad, vertical = verticalPad),
             content = content,
@@ -1459,7 +1459,7 @@ fun BiliPopularView(l: Library, winW: Dp, winH: Dp = 900.dp) {
         verticalPad = 14.dp,
     ) {
         Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             BILI_POPULAR_PRIMARY_NAV.forEach { item ->
@@ -1936,18 +1936,18 @@ fun BiliPersonalView(l: Library, winW: Dp, winH: Dp = 900.dp) {
             }
     }
 
-    // Floating Left Spatial Augment Rail (196dp sleek rail, +10deg inward concave wrap, z = 18dp)
-    BiliBrowseLeftRailAugment(
-        width = 196.dp,
-        height = railHeight,
-        horizontalPad = 12.dp,
-        verticalPad = 14.dp,
-    ) {
-        Column(
-            Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+    // Mount floating Left Spatial Augment Rail ONLY when logged in (no duplicate guest login rail)
+    if (profile.isLoggedIn) {
+        BiliBrowseLeftRailAugment(
+            width = 196.dp,
+            height = railHeight,
+            horizontalPad = 12.dp,
+            verticalPad = 14.dp,
         ) {
-            if (profile.isLoggedIn) {
+            Column(
+                Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 // Compact single-row identity header (stats live cleanly in right header strip)
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 4.dp),
@@ -1986,68 +1986,38 @@ fun BiliPersonalView(l: Library, winW: Dp, winH: Dp = 900.dp) {
                         }
                     }
                 }
-            } else {
-                // Compact guest identity + crisp white QR sign-in pill
+
+                HairlineHorizontalDivider(Modifier.padding(horizontal = 4.dp))
+
+                // Middle scrollable 6-item menu: hugs content height cleanly & scrolls inside max railHeight
                 Column(
-                    Modifier.fillMaxWidth().padding(horizontal = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(9.dp),
-                    ) {
-                        Box(
-                            Modifier.size(34.dp)
-                                .clip(CircleShape)
-                                .background(Color.White.copy(alpha = 0.09f))
-                                .border(0.6.dp, Color.White.copy(alpha = 0.16f), CircleShape),
-                            contentAlignment = Alignment.Center,
+                    PERSONAL_MENU_ITEMS.forEach { item ->
+                        val isSelected = activeSection == item.id
+                        val resolvedIcon =
+                            if (item.id == "fav" && isSelected) BiliSpatialIcons.StarFilled else item.icon
+                        BiliSideRailItem(
+                            label = item.label,
+                            selected = isSelected,
+                            height = 42.dp,
+                            icon = resolvedIcon,
                         ) {
-                            Glyph(PVIcons.BrandBilibili, color = Color.White, size = 18.dp)
+                            l.selectFilter(item.id)
                         }
-                        PVText(
-                            if (profile.loginExpired) "登录已过期" else "未登录账号",
-                            style = PicoTheme.typography.titleSmall.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
-                        )
                     }
-                    Pill("扫码登录", icons.QrCode, white = true, compact = true) {
-                        l.modal("扫码登录")
-                    }
-                }
-            }
-
-            HairlineHorizontalDivider(Modifier.padding(horizontal = 4.dp))
-
-            // Middle scrollable 6-item spatial menu
-            Column(
-                Modifier.weight(1f).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
-            ) {
-                PERSONAL_MENU_ITEMS.forEach { item ->
-                    val isSelected = activeSection == item.id
-                    val resolvedIcon =
-                        if (item.id == "fav" && isSelected) BiliSpatialIcons.StarFilled else item.icon
                     BiliSideRailItem(
-                        label = item.label,
-                        selected = isSelected,
+                        label = "我的关注",
+                        selected = activeSection == "following",
                         height = 42.dp,
-                        icon = resolvedIcon,
+                        icon = icons.Person,
                     ) {
-                        l.selectFilter(item.id)
+                        l.selectFilter("following")
                     }
                 }
-                BiliSideRailItem(
-                    label = "我的关注",
-                    selected = activeSection == "following",
-                    height = 42.dp,
-                    icon = icons.Person,
-                ) {
-                    l.selectFilter("following")
-                }
-            }
 
-            // Minimal bottom session action pair when logged in
-            if (profile.isLoggedIn) {
+                // Minimal bottom session action pair
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (sessionStatusHint.isNotBlank()) {
                         PVText(
@@ -2108,16 +2078,13 @@ fun BiliPersonalView(l: Library, winW: Dp, winH: Dp = 900.dp) {
                 ) {
                     Glyph(icons.QrCode, color = PVColors.textTertiary, size = 44.dp)
                     PVText(
-                        "扫码登录后即可浏览个人内容",
+                        if (profile.loginExpired) "登录状态已过期，扫码重新登录后继续浏览"
+                        else "扫码登录后即可浏览个人内容",
                         style = PicoTheme.typography.titleMedium,
                         color = PVColors.textSecondary,
                     )
                     Pill("立即扫码登录", icons.QrCode, white = true) { l.modal("扫码登录") }
                 }
-            }
-        } else if (l.busy && entries.isEmpty()) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                ObsidianBufferingCapsule()
             }
         } else {
             val sectionTitle =
@@ -2138,127 +2105,139 @@ fun BiliPersonalView(l: Library, winW: Dp, winH: Dp = 900.dp) {
                     else -> if (winW < 1080.dp) 3 else 4
                 }
 
-            LazyColumn(
+            // Keep top header row persistently pinned across section switches (zero flicker during loading)
+            Column(
                 Modifier.fillMaxSize(),
-                state = rightScroll,
-                contentPadding = PaddingValues(bottom = 32.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                // Header row: Section title (left) + clean inline 3-metric micro-strip & Refresh (right)
-                item(key = "me_header_$activeSection") {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    PVText(
+                        sectionTitle,
+                        style = PicoTheme.typography.headlineMedium.copy(fontSize = 20.sp, fontWeight = FontWeight.SemiBold),
+                    )
                     Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 3.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        PVText(
-                            sectionTitle,
-                            style = PicoTheme.typography.headlineMedium.copy(fontSize = 20.sp, fontWeight = FontWeight.SemiBold),
+                        BiliHeaderMetricStrip(
+                            coins = profile.coins.ifBlank { "0" },
+                            followingCount = profile.followingCount,
+                            followerCount = profile.followerCount,
+                            followingSelected = activeSection == "following",
+                            onClickFollowing = { l.selectFilter("following") },
                         )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        GlassIconButton(
+                            icon = icons.Refresh,
+                            label = "刷新 $sectionTitle",
+                            size = 34.dp,
+                            iconSize = 16.dp,
+                            subtle = true,
                         ) {
-                            BiliHeaderMetricStrip(
-                                coins = profile.coins.ifBlank { "0" },
-                                followingCount = profile.followingCount,
-                                followerCount = profile.followerCount,
-                                followingSelected = activeSection == "following",
-                                onClickFollowing = { l.selectFilter("following") },
-                            )
-                            GlassIconButton(
-                                icon = icons.Refresh,
-                                label = "刷新 $sectionTitle",
-                                size = 34.dp,
-                                iconSize = 16.dp,
-                                subtle = true,
-                            ) {
-                                l.refresh()
-                            }
+                            l.refresh()
                         }
                     }
                 }
 
-                // Sub-folder capsules when inside `收藏与订阅`
-                if (activeSection == "fav" && p.filters.isNotEmpty()) {
-                    item(key = "me_fav_folders") {
-                        LazyRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            items(p.filters, key = { it.id }) { folder ->
-                                BiliWhiteActivePill(
-                                    label = folder.name,
-                                    selected = folder.id == activeSubFolder,
-                                    height = 36.dp,
-                                ) {
-                                    l.selectFilter("fav|${folder.id}")
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (entries.isEmpty()) {
-                    item {
-                        val hasInlineErr = f.loadError.isNotBlank()
-                        Box(
-                            Modifier.fillMaxWidth().padding(vertical = 80.dp, horizontal = 24.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(14.dp),
-                            ) {
-                                PVText(
-                                    if (hasInlineErr) f.loadError else "这里暂时还是空的",
-                                    style = PicoTheme.typography.titleMedium.copy(fontSize = 15.5.sp),
-                                    color = if (hasInlineErr) PVColors.textSecondary else PVColors.textTertiary,
-                                    maxLines = 3,
-                                    textAlign = TextAlign.Center,
-                                )
-                                if (hasInlineErr) {
-                                    Pill("重试", icons.Refresh, white = true) { l.load() }
-                                }
-                            }
-                        }
+                if (l.busy && entries.isEmpty()) {
+                    Box(
+                        Modifier.weight(1f).fillMaxWidth(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        ObsidianBufferingCapsule()
                     }
                 } else {
-                    val slotKeys = buildStableEntrySlotKeys(0, rawFilter, entries)
-                    val keyed = entries.zip(slotKeys)
-                    items(
-                        items = keyed.chunked(gridCols),
-                        key = { row -> buildStableEntryRowKey(0, rawFilter, row.map { it.second }) },
-                    ) { row ->
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(14.dp),
-                        ) {
-                            row.forEach { (entry, slotKey) ->
-                                key(slotKey) {
-                                    when {
-                                        isPosterWall -> BiliPosterCard(l, entry, Modifier.weight(1f))
-                                        isFollowingList -> BiliCreatorCard(l, entry, Modifier.weight(1f))
-                                        else ->
-                                            BiliVideoCard(
-                                                l = l,
-                                                e = entry,
-                                                action = if (activeSection == "history") "play" else "detail",
-                                                modifier = Modifier.weight(1f),
-                                                showHistoryBadge = activeSection == "history" || activeSection == "toview",
-                                            )
+                    LazyColumn(
+                        Modifier.weight(1f).fillMaxWidth(),
+                        state = rightScroll,
+                        contentPadding = PaddingValues(bottom = 32.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        // Sub-folder capsules when inside `收藏与订阅`
+                        if (activeSection == "fav" && p.filters.isNotEmpty()) {
+                            item(key = "me_fav_folders") {
+                                LazyRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    items(p.filters, key = { it.id }) { folder ->
+                                        BiliWhiteActivePill(
+                                            label = folder.name,
+                                            selected = folder.id == activeSubFolder,
+                                            height = 36.dp,
+                                        ) {
+                                            l.selectFilter("fav|${folder.id}")
+                                        }
                                     }
                                 }
                             }
-                            repeat(gridCols - row.size) { Spacer(Modifier.weight(1f)) }
                         }
-                    }
-                }
 
-                if (p.next && f.loadingMore) {
-                    item {
-                        Box(Modifier.fillMaxWidth().padding(vertical = 16.dp), contentAlignment = Alignment.Center) {
-                            CometSpinner(size = 18.dp)
+                        if (entries.isEmpty()) {
+                            item {
+                                val hasInlineErr = f.loadError.isNotBlank()
+                                Box(
+                                    Modifier.fillMaxWidth().padding(vertical = 80.dp, horizontal = 24.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                                    ) {
+                                        PVText(
+                                            if (hasInlineErr) f.loadError else "这里暂时还是空的",
+                                            style = PicoTheme.typography.titleMedium.copy(fontSize = 15.5.sp),
+                                            color = if (hasInlineErr) PVColors.textSecondary else PVColors.textTertiary,
+                                            maxLines = 3,
+                                            textAlign = TextAlign.Center,
+                                        )
+                                        if (hasInlineErr) {
+                                            Pill("重试", icons.Refresh, white = true) { l.load() }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            val slotKeys = buildStableEntrySlotKeys(0, rawFilter, entries)
+                            val keyed = entries.zip(slotKeys)
+                            items(
+                                items = keyed.chunked(gridCols),
+                                key = { row -> buildStableEntryRowKey(0, rawFilter, row.map { it.second }) },
+                            ) { row ->
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                ) {
+                                    row.forEach { (entry, slotKey) ->
+                                        key(slotKey) {
+                                            when {
+                                                isPosterWall -> BiliPosterCard(l, entry, Modifier.weight(1f))
+                                                isFollowingList -> BiliCreatorCard(l, entry, Modifier.weight(1f))
+                                                else ->
+                                                    BiliVideoCard(
+                                                        l = l,
+                                                        e = entry,
+                                                        action = if (activeSection == "history") "play" else "detail",
+                                                        modifier = Modifier.weight(1f),
+                                                        showHistoryBadge = activeSection == "history" || activeSection == "toview",
+                                                    )
+                                            }
+                                        }
+                                    }
+                                    repeat(gridCols - row.size) { Spacer(Modifier.weight(1f)) }
+                                }
+                            }
+                        }
+
+                        if (p.next && f.loadingMore) {
+                            item {
+                                Box(Modifier.fillMaxWidth().padding(vertical = 16.dp), contentAlignment = Alignment.Center) {
+                                    CometSpinner(size = 18.dp)
+                                }
+                            }
                         }
                     }
                 }
