@@ -885,3 +885,107 @@ class VideoResolutionTracker(
     fun sourceInfo(colorLabel: String): String =
         formatVideoSourceInfo(sourceW, sourceH, decodedW, decodedH, colorLabel)
 }
+
+/**
+ * Classifies an Android MediaCodec decoder name into hardware ("硬解") vs software ("软解")
+ * as a pure-JVM fallback when [android.media.MediaCodecList] metadata isn't available.
+ */
+fun classifyMediaCodecAccelerator(decoderName: String): String {
+    val lower = decoderName.trim().lowercase()
+    if (lower.isEmpty() || lower == "未确认") return ""
+    return when {
+        lower.startsWith("c2.android.") ||
+            lower.startsWith("omx.google.") ||
+            "dav1d" in lower ||
+            "libgav1" in lower ||
+            "ffmpeg" in lower ||
+            ".sw." in lower ||
+            lower.endsWith(".sw") -> "软解"
+        lower.startsWith("c2.qti.") ||
+            lower.startsWith("c2.dolby.") ||
+            lower.startsWith("omx.qcom.") ||
+            lower.startsWith("c2.mtk.") ||
+            lower.startsWith("c2.exynos.") ||
+            lower.startsWith("c2.nvidia.") -> "硬解"
+        else -> ""
+    }
+}
+
+/** Formats the right-wing diagnostic video decoder row (e.g. `c2.qti.vp9.decoder · 硬解`). */
+fun formatVideoDecoderDiagnostic(
+    decoderName: String,
+    isHardwareAccelerated: Boolean? = null,
+): String {
+    val clean = decoderName.trim()
+    if (clean.isEmpty() || clean == "未确认") return "未确认"
+    val tag =
+        when (isHardwareAccelerated) {
+            true -> "硬解"
+            false -> "软解"
+            null -> classifyMediaCodecAccelerator(clean)
+        }
+    return if (tag.isNotEmpty() && tag !in clean) "$clean · $tag" else clean
+}
+
+/** Formats the right-wing diagnostic video format row (`codecs / itag / declared fps`). */
+fun formatVideoFormatDiagnostic(
+    codecs: String?,
+    mimeType: String?,
+    itag: Int = 0,
+    fps: Float = 0f,
+): String {
+    val codecPart =
+        codecs?.trim()?.takeIf { it.isNotEmpty() }
+            ?: mimeType?.trim()?.substringAfter('/')?.uppercase()?.takeIf { it.isNotEmpty() }
+            ?: ""
+    val itagPart = if (itag > 0) "itag $itag" else ""
+    val fpsPart =
+        when {
+            !fps.isFinite() || fps <= 0f -> "帧率未知"
+            kotlin.math.abs(fps - kotlin.math.round(fps)) < 0.05f -> "${kotlin.math.round(fps).toInt()} fps"
+            else -> "%.2f fps".format(java.util.Locale.US, fps)
+        }
+    val parts = listOf(codecPart, itagPart, fpsPart).filter { it.isNotEmpty() }
+    return if (parts.isEmpty() || (parts.size == 1 && parts[0] == "帧率未知")) "未确认"
+    else parts.joinToString(" · ")
+}
+
+/** Formats a single bitrate value (`>= 1 Mbps` as `20.4 Mbps`, otherwise `128 kbps`). */
+fun formatBitrateBps(bps: Long): String =
+    when {
+        bps >= 1_000_000L -> "%.1f Mbps".format(java.util.Locale.US, bps / 1_000_000.0)
+        bps >= 1_000L -> "${bps / 1_000L} kbps"
+        else -> ""
+    }
+
+/** Formats the right-wing diagnostic bitrate row (`20.4 Mbps · 音频 128 kbps`, `20.4 Mbps`, or `未确认`). */
+fun formatVideoBitrateDiagnostic(
+    videoBitrateBps: Long,
+    audioBitrateBps: Long = 0L,
+): String {
+    val v = formatBitrateBps(videoBitrateBps)
+    val a = formatBitrateBps(audioBitrateBps)
+    return when {
+        v.isNotEmpty() && a.isNotEmpty() -> "$v · 音频 $a"
+        v.isNotEmpty() -> v
+        a.isNotEmpty() -> "音频 $a"
+        else -> "未确认"
+    }
+}
+
+/** Formats the right-wing diagnostic render pipeline label clearly distinguishing direct Surface vs Eyes GPU. */
+fun formatRenderPipelineDiagnostic(
+    isNativeSurface: Boolean,
+    stereoModeLabel: String,
+    eyesSurfaceFormatLabel: String?,
+    pureBlackZeroCopyFeather: Boolean,
+): String {
+    if (isNativeSurface) return "直通 SurfaceView · $stereoModeLabel"
+    return if (eyesSurfaceFormatLabel != null) {
+        "Eyes GPU · $stereoModeLabel · $eyesSurfaceFormatLabel"
+    } else if (pureBlackZeroCopyFeather) {
+        "直通 Surface · $stereoModeLabel · 零拷贝 P010（纯黑无损羽化）"
+    } else {
+        "直通 Surface · $stereoModeLabel · 零拷贝 P010"
+    }
+}
