@@ -18,7 +18,7 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Resolve release tag
         id: meta
@@ -64,12 +64,12 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
-          java-version: 17
+          java-version: 21
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v5
 
       - name: Ensure Android SDK, NDK & CMake (reuse preinstalled)
         run: |
@@ -208,8 +208,8 @@ jobs:
             --build-cache
             --parallel
             --stacktrace
-            "-Dorg.gradle.jvmargs=-Xmx6g -XX:+UseParallelGC -Dfile.encoding=UTF-8"
-            "-Pkotlin.daemon.jvmargs=-Xmx3g -XX:+UseParallelGC"
+            "-Dorg.gradle.jvmargs=-Xms2g -Xmx6g -XX:MetaspaceSize=512m -XX:+UseParallelGC -Dfile.encoding=UTF-8"
+            "-Pkotlin.daemon.jvmargs=-Xms1g -Xmx3g -XX:MetaspaceSize=256m -XX:+UseParallelGC"
             -Dorg.gradle.vfs.watch=false
           )
           if [ -n "${NDK_PROP:-}" ]; then

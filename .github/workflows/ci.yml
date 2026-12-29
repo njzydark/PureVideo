@@ -19,7 +19,7 @@ jobs:
       website: ${{ steps.filter.outputs.website }}
       android: ${{ steps.filter.outputs.android }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -72,9 +72,9 @@ jobs:
       run:
         working-directory: website
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -91,7 +91,7 @@ jobs:
 
       - name: Upload PR static site artifact
         if: github.event_name == 'pull_request'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: PureVideo-pr-${{ github.event.pull_request.number }}-website-dist
           path: website/dist
@@ -102,14 +102,14 @@ jobs:
     if: needs.changes.outputs.android == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
-          java-version: 17
+          java-version: 21
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v5
 
       - name: Ensure Android SDK, NDK & CMake (reuse preinstalled)
         env:
@@ -219,8 +219,8 @@ jobs:
             --build-cache
             --parallel
             --stacktrace
-            "-Dorg.gradle.jvmargs=-Xmx6g -XX:+UseParallelGC -Dfile.encoding=UTF-8"
-            "-Pkotlin.daemon.jvmargs=-Xmx3g -XX:+UseParallelGC"
+            "-Dorg.gradle.jvmargs=-Xms2g -Xmx6g -XX:MetaspaceSize=512m -XX:+UseParallelGC -Dfile.encoding=UTF-8"
+            "-Pkotlin.daemon.jvmargs=-Xms1g -Xmx3g -XX:MetaspaceSize=256m -XX:+UseParallelGC"
             -Dorg.gradle.vfs.watch=false
           )
           if [ -n "${NDK_PROP:-}" ]; then
@@ -252,8 +252,8 @@ jobs:
             --build-cache \
             --parallel \
             --stacktrace \
-            "-Dorg.gradle.jvmargs=-Xmx6g -XX:+UseParallelGC -Dfile.encoding=UTF-8" \
-            "-Pkotlin.daemon.jvmargs=-Xmx3g -XX:+UseParallelGC" \
+            "-Dorg.gradle.jvmargs=-Xms2g -Xmx6g -XX:MetaspaceSize=512m -XX:+UseParallelGC -Dfile.encoding=UTF-8" \
+            "-Pkotlin.daemon.jvmargs=-Xms1g -Xmx3g -XX:MetaspaceSize=256m -XX:+UseParallelGC" \
             -Dorg.gradle.vfs.watch=false
 
           GRADLE_END="$(date +%s)"
@@ -381,7 +381,7 @@ jobs:
 
       - name: Upload PR Preview APK artifact
         if: github.event_name == 'pull_request'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: PureVideo-pr-${{ github.event.pull_request.number }}-preview-apk
           path: |
