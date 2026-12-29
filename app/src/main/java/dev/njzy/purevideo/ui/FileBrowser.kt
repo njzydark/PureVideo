@@ -205,7 +205,9 @@ internal fun resolvePullReleaseOutcome(
     pullPx: Float,
     triggerPx: Float,
     minVisiblePx: Float = 0.5f,
+    justReleasedPull: Boolean = false,
 ): PullReleaseOutcome {
+    if (justReleasedPull) return PullReleaseOutcome.NONE
     if (!pullPx.isFinite() || pullPx <= minVisiblePx) return PullReleaseOutcome.NONE
     if (!enabled || isRefreshing) return PullReleaseOutcome.REBOUND_ONLY
     return if (triggerPx.isFinite() && triggerPx > 1f && pullPx >= triggerPx) {
@@ -733,6 +735,8 @@ internal fun SpatialPullToRefreshBox(
     }
 
     fun handleRelease(): Boolean {
+        // Pointer-up and pre-fling can both arrive before the rebound has finished.
+        if (runtime.justReleasedPull) return true
         val cur = maxOf(runtime.rawPullPx, pullAnim.value)
         if (!cur.isFinite() || cur <= 0.5f) {
             runtime.rawPullPx = 0f
@@ -851,10 +855,7 @@ internal fun SpatialPullToRefreshBox(
                 }
 
                 override suspend fun onPreFling(available: Velocity): Velocity {
-                    val released = handleRelease()
-                    val shouldConsume = released || runtime.justReleasedPull
-                    runtime.justReleasedPull = false
-                    return if (shouldConsume) Velocity(0f, available.y) else Velocity.Zero
+                    return if (handleRelease()) Velocity(0f, available.y) else Velocity.Zero
                 }
             }
         }

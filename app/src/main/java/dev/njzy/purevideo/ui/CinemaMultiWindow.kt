@@ -231,21 +231,23 @@ fun isSameEntryAsActiveTarget(
 }
 
 const val DEFAULT_BROWSE_PLACEMENT_OFFSET_DP = 28
-const val BILI_RIGHT_BROWSE_PLACEMENT_OFFSET_DP = 220
+const val LEFT_RAIL_RIGHT_BROWSE_PLACEMENT_OFFSET_DP = 220
+const val BILI_RIGHT_BROWSE_PLACEMENT_OFFSET_DP = LEFT_RAIL_RIGHT_BROWSE_PLACEMENT_OFFSET_DP
 
 /**
  * Pure JVM spatial clearance policy between the Cinema window and the independent Browse window:
- * - When Browse is summoned to the RIGHT of Cinema while browsing Bilibili (`Kind.BILI`), widens
- *   the offset to `220 dp` so the left-floating spatial `Augment` rail on `热门` (`168 dp`) /
- *   `我的` (`196 dp`) plus its `14 dp` gap never overlaps Cinema's right edge.
- * - All other sources (Emby/Jellyfin/SMB/WebDAV/Local/Offline) and placements keep `28 dp`.
+ * - When Browse is summoned to the RIGHT of Cinema while browsing a source with a floating left
+ *   spatial `Augment` rail (`Kind.BILI` or any source/plugin declaring [hasLeftRail]), widens the
+ *   offset to `220 dp` so the `168–196 dp` rail plus its `14 dp` gap never overlaps Cinema's right edge.
+ * - All other sources and placements keep `28 dp`.
  */
 fun resolveBrowsePlacementOffsetDp(
     placement: BrowsePlacementPreference,
     sourceKind: Kind?,
+    hasLeftRail: Boolean = false,
 ): Int =
-    if (placement == BrowsePlacementPreference.RIGHT && sourceKind == Kind.BILI) {
-        BILI_RIGHT_BROWSE_PLACEMENT_OFFSET_DP
+    if (placement == BrowsePlacementPreference.RIGHT && (sourceKind == Kind.BILI || hasLeftRail)) {
+        LEFT_RAIL_RIGHT_BROWSE_PLACEMENT_OFFSET_DP
     } else {
         DEFAULT_BROWSE_PLACEMENT_OFFSET_DP
     }

@@ -71,7 +71,8 @@ fun mainApp(scope: SpatialAppScope) =
                     val forceCentered = CinemaWindowHub.preferCenteredBrowse
                     val pref = CinemaWindowHub.browsePlacement
                     val sourceKind = lib?.s?.kind
-                    val offsetDp = resolveBrowsePlacementOffsetDp(pref, sourceKind)
+                    val hasLeftRail = lib?.activeSourceHasLeftRail == true
+                    val offsetDp = resolveBrowsePlacementOffsetDp(pref, sourceKind, hasLeftRail)
                     val chosen =
                         if (forceCentered || cinemaProxy == null) {
                             Placement.none()

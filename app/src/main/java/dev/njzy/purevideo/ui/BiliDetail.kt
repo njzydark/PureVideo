@@ -438,7 +438,7 @@ fun BiliUgcDetailView(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    BiliDetailBackButton { l.back() }
+                    VideoDetailBackButton { l.back() }
                     if (feedbackToast.isNotBlank()) {
                         Box(
                             Modifier.clip(CircleShape)
@@ -462,19 +462,7 @@ fun BiliUgcDetailView(
                     Modifier.fillMaxWidth().padding(horizontal = 42.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
-                    Text(
-                        text = hero.name,
-                        color = Color.White,
-                        style =
-                            PicoTheme.typography.displaySmall.copy(
-                                fontSize = 26.sp,
-                                lineHeight = 34.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = (-0.4).sp,
-                            ),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    VideoDetailTitle(hero.name)
 
                     val normalizedDesc = remember(hero.note) { normalizeVideoDescription(hero.note) }
                     val metaItems =
@@ -551,82 +539,14 @@ fun BiliUgcDetailView(
                             }
                         }
 
-                        val coverHover = remember { SpatialHoverEffectGroup.obtain() }
-                        val coverShape = RoundedCornerShape(16.dp)
-                        val coverWidth = (winW * 0.29f).coerceIn(248.dp, 320.dp)
-                        Box(
-                            Modifier.width(coverWidth)
-                                .aspectRatio(16f / 9f)
-                                .spatialHoverEffectGroup(coverHover)
-                                .silentClick("播放 ${hero.name}") {
-                                    l.play(hero, at = hero.progress.takeIf { it > 0L })
-                                }
-                                .spatialHoverEffect {
-                                    animation(tween(durationMillis = 170, easing = FastOutSlowInEasing)) {
-                                        scale(if (it.isActive) 1.03f else 1f)
-                                    }
-                                }
+                        VideoDetailCover(
+                            hero = hero,
+                            winW = winW,
+                            onPlay = {
+                                l.play(hero, at = hero.progress.takeIf { it > 0L })
+                            },
                         ) {
-                            Box(
-                                Modifier.matchParentSize()
-                                    .clip(coverShape)
-                                    .border(0.85.dp, PVColors.specularRim, coverShape)
-                            ) {
-                                Art(l.s, hero.art.ifBlank { hero.banner }, Modifier.fillMaxSize(), wideCard = true)
-                                Box(
-                                    Modifier.fillMaxWidth()
-                                        .height(50.dp)
-                                        .align(Alignment.BottomCenter)
-                                        .background(
-                                            Brush.verticalGradient(listOf(Color.Transparent, Color(0xBB060709)))
-                                        )
-                                )
-                                if (hero.duration > 0L) {
-                                    Box(
-                                        Modifier.align(Alignment.BottomEnd)
-                                            .padding(10.dp)
-                                            .clip(RoundedCornerShape(7.dp))
-                                            .background(Color(0xC808090C))
-                                            .border(0.6.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(7.dp))
-                                            .padding(horizontal = 8.dp, vertical = 3.dp)
-                                    ) {
-                                        PVText(
-                                            clock(hero.duration),
-                                            style =
-                                                PicoTheme.typography.labelMedium.copy(
-                                                    fontSize = 12.sp,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    fontFeatureSettings = "tnum",
-                                                ),
-                                        )
-                                    }
-                                }
-                                Box(
-                                    Modifier.align(Alignment.Center)
-                                        .size(54.dp)
-                                        .spatialHoverEffect {
-                                            animation(tween(durationMillis = 150, easing = FastOutSlowInEasing)) {
-                                                alpha(if (it.isActive) 1f else 0.72f)
-                                            }
-                                        }
-                                        .clip(CircleShape)
-                                        .background(Color(0x9E08090C))
-                                        .border(0.85.dp, Color.White.copy(alpha = 0.34f), CircleShape),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Glyph(icons.PlayArrow, color = Color.White, size = 28.dp)
-                                }
-                            }
-                            Box(
-                                Modifier.matchParentSize()
-                                    .spatialHoverEffect {
-                                        animation(tween(durationMillis = 150, easing = FastOutSlowInEasing)) {
-                                            alpha(if (it.isActive) 1f else 0f)
-                                        }
-                                    }
-                                    .clip(coverShape)
-                                    .border(BorderStroke(1.5.dp, cardHoverRimBrush), coverShape)
-                            )
+                            Art(l.s, hero.art.ifBlank { hero.banner }, Modifier.fillMaxSize(), wideCard = true)
                         }
                     }
 
@@ -761,7 +681,7 @@ fun BiliUgcDetailView(
             ugcSeasons.forEachIndexed { sIdx, sec ->
                 item(key = "detail_ugc_season_$sIdx") {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        BiliDetailSectionHeader(sec.name.ifBlank { "合集" }, "共 ${sec.entries.size} 集")
+                        VideoDetailSectionHeader(sec.name.ifBlank { "合集" }, "共 ${sec.entries.size} 集")
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = 42.dp),
                             horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -783,7 +703,7 @@ fun BiliUgcDetailView(
             if (meta.related.isNotEmpty()) {
                 item(key = "detail_related") {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        BiliDetailSectionHeader("推荐")
+                        VideoDetailSectionHeader("推荐")
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = 42.dp),
                             horizontalArrangement = Arrangement.spacedBy(16.dp),
@@ -805,7 +725,7 @@ fun BiliUgcDetailView(
             if (meta.tags.isNotEmpty()) {
                 item(key = "detail_tags") {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        BiliDetailSectionHeader("标签")
+                        VideoDetailSectionHeader("标签")
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = 42.dp),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -988,40 +908,6 @@ fun BiliUgcDetailView(
 }
 
 @Composable
-private fun BiliDetailBackButton(onClick: () -> Unit) {
-    val group = remember { SpatialHoverEffectGroup.obtain() }
-    Box(
-        Modifier.height(40.dp)
-            .spatialHoverEffectGroup(group)
-            .silentClick("返回", onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        Box(Modifier.matchParentSize().obsidianGlass(CircleShape))
-        Box(
-            Modifier.matchParentSize()
-                .spatialHoverEffect {
-                    animation(tween(durationMillis = 140, easing = FastOutSlowInEasing)) {
-                        alpha(if (it.isActive) 1f else 0f)
-                    }
-                }
-                .clip(CircleShape)
-                .background(Color.White.copy(alpha = 0.12f))
-        )
-        Row(
-            Modifier.padding(start = 13.dp, end = 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Glyph(icons.ArrowBack, color = Color.White.copy(alpha = 0.92f), size = 17.dp)
-            PVText(
-                "返回",
-                style = PicoTheme.typography.labelLarge.copy(fontSize = 13.5.sp, fontWeight = FontWeight.Medium),
-            )
-        }
-    }
-}
-
-@Composable
 private fun BiliDetailUpChip(
     s: SourceInstance,
     name: String,
@@ -1078,32 +964,6 @@ private fun BiliDetailUpChip(
                 )
             }
             Glyph(icons.KeyboardArrowRight, color = PVColors.textTertiary, size = 16.dp)
-        }
-    }
-}
-
-@Composable
-private fun BiliDetailSectionHeader(title: String, countLabel: String = "") {
-    Row(
-        Modifier.fillMaxWidth().padding(horizontal = 42.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        PVText(
-            title,
-            style =
-                PicoTheme.typography.headlineMedium.copy(
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = (-0.2).sp,
-                ),
-        )
-        if (countLabel.isNotBlank()) {
-            PVText(
-                countLabel,
-                style = PicoTheme.typography.labelMedium.copy(fontSize = 12.sp, fontFeatureSettings = "tnum"),
-                color = PVColors.textTertiary,
-            )
         }
     }
 }

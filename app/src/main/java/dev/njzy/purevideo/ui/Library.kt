@@ -81,6 +81,15 @@ fun buildStableEntrySlotKeys(
     }
 }
 
+/** Deduplicates pagination results preserving first-seen order without temporary pair allocations. */
+internal fun mergePageEntries(previous: List<Entry>, incoming: List<Entry>): List<Entry> {
+    val seen = HashSet<String>(previous.size + incoming.size)
+    return buildList(previous.size + incoming.size) {
+        previous.filterTo(this) { seen.add(it.id) }
+        incoming.filterTo(this) { seen.add(it.id) }
+    }
+}
+
 /** Builds a stable row key for chunked grid rows from the row's per-entry slot keys. */
 fun buildStableEntryRowKey(
     sectionIndex: Int,
@@ -221,6 +230,10 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
     var requestNotificationPermission: (() -> Unit)? = null
     val s
         get() = shelf.source
+
+    /** True when the active Browse source mounts a floating left spatial Augment rail. */
+    val activeSourceHasLeftRail: Boolean
+        get() = s.kind == Kind.BILI || frame.page.leftRailItems.isNotEmpty()
 
     val frame
         get() = shelf.frames.last()
@@ -1166,9 +1179,6 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         val f = frame
         if (more) {
             if (f.loadingMore || f.refreshing || busy || !f.page.next) return
-            val nowMs = android.os.SystemClock.elapsedRealtime()
-            if (nowMs - f.lastAutoLoadAtMs < 450L) return
-            f.lastAutoLoadAtMs = nowMs
             val id = f.node.id
             val p = f.number + 1
             val sortSnapshot = sh.sort
@@ -1180,34 +1190,40 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
             f.moreJob =
                 scope.launch {
                     try {
+                        // A fast response may leave the end visible without another scroll event.
+                        val waitMs = f.lastAutoLoadAtMs + 450L - android.os.SystemClock.elapsedRealtime()
+                        if (waitMs > 0L) delay(waitMs)
+                        f.lastAutoLoadAtMs = android.os.SystemClock.elapsedRealtime()
                         val page =
                             withContext(Dispatchers.IO) {
-                                when (src.kind) {
-                                    Kind.BILI ->
-                                        sh.bili.feed(
-                                            id,
-                                            p,
-                                            previous,
-                                            cursor = f.cursor,
-                                            filterId = f.filterId,
-                                            refreshSeq = f.refreshSeq,
-                                        )
-                                    Kind.EMBY,
-                                    Kind.JELLYFIN -> Emby(src).page(id, p, f.node.type, sortSnapshot)
-                                    else -> f.page
-                                }
+                                val next =
+                                    when (src.kind) {
+                                        Kind.BILI ->
+                                            sh.bili.feed(
+                                                id,
+                                                p,
+                                                previous,
+                                                cursor = f.cursor,
+                                                filterId = f.filterId,
+                                                refreshSeq = f.refreshSeq,
+                                            )
+                                        Kind.EMBY,
+                                        Kind.JELLYFIN -> Emby(src).page(id, p, f.node.type, sortSnapshot)
+                                        else -> f.page
+                                    }
+                                next.copy(
+                                    sections =
+                                        next.sections.map { section ->
+                                            section.copy(
+                                                entries = mergePageEntries(previous, section.entries)
+                                            )
+                                        }
+                                )
                             }
                         if (frame === f && f.requestGate.isLoadMoreCurrent(anchorSeq)) {
                             f.number = p
                             f.cursor = page.cursor
-                            val mergedSections =
-                                page.sections.map {
-                                    it.copy(
-                                        entries =
-                                            (previous + it.entries).distinctBy { e -> e.id }
-                                    )
-                                }
-                            val newCount = mergedSections.firstOrNull()?.entries?.size ?: previous.size
+                            val newCount = page.sections.firstOrNull()?.entries?.size ?: previous.size
                             if (newCount <= previous.size) {
                                 f.consecutiveEmptyLoads++
                             } else {
@@ -1215,7 +1231,6 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
                             }
                             f.page =
                                 page.copy(
-                                    sections = mergedSections,
                                     next = page.next && f.consecutiveEmptyLoads < 2,
                                     profileHeader = page.profileHeader ?: f.page.profileHeader,
                                     upList = page.upList.ifEmpty { f.page.upList },

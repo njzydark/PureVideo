@@ -945,10 +945,11 @@ fun BiliLiveRoomCard(
 }
 
 @Composable
-fun BiliCreatorCard(
+internal fun CreatorCard(
     l: Library,
     e: Entry,
     modifier: Modifier = Modifier,
+    label: String = "UP 主",
 ) {
     val hoverGroup = remember { SpatialHoverEffectGroup.obtain() }
     val shape = RoundedCornerShape(16.dp)
@@ -956,12 +957,13 @@ fun BiliCreatorCard(
         modifier
             .height(78.dp)
             .spatialHoverEffectGroup(hoverGroup)
-            .silentClick("UP 主 ${e.name}") { l.open(e, "detail") }
             .spatialHoverEffect {
                 animation(tween(durationMillis = 150, easing = FastOutSlowInEasing)) {
                     scale(if (it.isActive) 1.02f else 1f)
                 }
             }
+            .clip(shape)
+            .silentClick("$label ${e.name}") { l.open(e, "detail") }
     ) {
         Box(
             Modifier.matchParentSize()
@@ -1316,23 +1318,15 @@ fun BiliLiveView(l: Library, winW: Dp) {
         }
 
         // 4. 4-Column 16:9 Live Room Grid
-        val slotKeys = buildStableEntrySlotKeys(0, "live", rooms)
-        val keyed = rooms.zip(slotKeys)
-        items(
-            items = keyed.chunked(cols),
-            key = { row -> buildStableEntryRowKey(0, "live", row.map { it.second }) },
-        ) { row ->
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
-                row.forEach { (room, slotKey) ->
-                    key(slotKey) {
-                        BiliLiveRoomCard(l, room, Modifier.weight(1f))
-                    }
-                }
-                repeat(cols - row.size) { Spacer(Modifier.weight(1f)) }
-            }
+        entryGrid(
+            sectionIndex = 0,
+            sectionName = "live",
+            entries = rooms,
+            columns = cols,
+            spacing = 16.dp,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 4.dp),
+        ) { room ->
+            BiliLiveRoomCard(l, room, Modifier.weight(1f))
         }
 
         if (rooms.isEmpty() && l.busy) {
@@ -1395,7 +1389,7 @@ fun computeBrowseLeftRailHeightDp(windowHeightDp: Float): Float {
 }
 
 @Composable
-private fun BiliBrowseLeftRailAugment(
+internal fun BrowseLeftRailAugment(
     width: Dp,
     height: Dp,
     horizontalPad: Dp,
@@ -1452,7 +1446,7 @@ fun BiliPopularView(l: Library, winW: Dp, winH: Dp = 900.dp) {
     val railHeight = computeBrowseLeftRailHeightDp(winH.value).dp
 
     // Floating Left Spatial Augment Rail (168dp wide, +10deg subtle inward wrap, z = 18dp)
-    BiliBrowseLeftRailAugment(
+    BrowseLeftRailAugment(
         width = 168.dp,
         height = railHeight,
         horizontalPad = 11.dp,
@@ -1463,7 +1457,7 @@ fun BiliPopularView(l: Library, winW: Dp, winH: Dp = 900.dp) {
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             BILI_POPULAR_PRIMARY_NAV.forEach { item ->
-                BiliSideRailItem(
+                PersonalRailItem(
                     label = item.name,
                     selected = activeId == item.id,
                     height = 42.dp,
@@ -1486,7 +1480,7 @@ fun BiliPopularView(l: Library, winW: Dp, winH: Dp = 900.dp) {
                 color = Color.White.copy(alpha = 0.38f),
             )
             BILI_POPULAR_RANK_NAV.forEach { item ->
-                BiliSideRailItem(
+                PersonalRailItem(
                     label = item.name,
                     selected = activeId == item.id,
                     height = 38.dp,
@@ -1564,23 +1558,14 @@ fun BiliPopularView(l: Library, winW: Dp, winH: Dp = 900.dp) {
                         }
                     }
                 }
-                val slotKeys = buildStableEntrySlotKeys(0, activeId, entries)
-                val keyed = entries.zip(slotKeys)
-                items(
-                    items = keyed.chunked(cols),
-                    key = { row -> buildStableEntryRowKey(0, activeId, row.map { it.second }) },
-                ) { row ->
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(15.dp),
-                    ) {
-                        row.forEach { (entry, slotKey) ->
-                            key(slotKey) {
-                                BiliVideoCard(l, entry, "detail", Modifier.weight(1f))
-                            }
-                        }
-                        repeat(cols - row.size) { Spacer(Modifier.weight(1f)) }
-                    }
+                entryGrid(
+                    sectionIndex = 0,
+                    sectionName = activeId,
+                    entries = entries,
+                    columns = cols,
+                    spacing = 15.dp,
+                ) { entry ->
+                    BiliVideoCard(l, entry, "detail", Modifier.weight(1f))
                 }
 
                 if (p.next && f.loadingMore) {
@@ -1596,7 +1581,7 @@ fun BiliPopularView(l: Library, winW: Dp, winH: Dp = 900.dp) {
 }
 
 @Composable
-private fun BiliSideRailItem(
+internal fun PersonalRailItem(
     label: String,
     selected: Boolean,
     height: Dp = 42.dp,
@@ -1938,7 +1923,7 @@ fun BiliPersonalView(l: Library, winW: Dp, winH: Dp = 900.dp) {
 
     // Mount floating Left Spatial Augment Rail ONLY when logged in (no duplicate guest login rail)
     if (profile.isLoggedIn) {
-        BiliBrowseLeftRailAugment(
+        BrowseLeftRailAugment(
             width = 196.dp,
             height = railHeight,
             horizontalPad = 12.dp,
@@ -1998,7 +1983,7 @@ fun BiliPersonalView(l: Library, winW: Dp, winH: Dp = 900.dp) {
                         val isSelected = activeSection == item.id
                         val resolvedIcon =
                             if (item.id == "fav" && isSelected) BiliSpatialIcons.StarFilled else item.icon
-                        BiliSideRailItem(
+                        PersonalRailItem(
                             label = item.label,
                             selected = isSelected,
                             height = 42.dp,
@@ -2007,7 +1992,7 @@ fun BiliPersonalView(l: Library, winW: Dp, winH: Dp = 900.dp) {
                             l.selectFilter(item.id)
                         }
                     }
-                    BiliSideRailItem(
+                    PersonalRailItem(
                         label = "我的关注",
                         selected = activeSection == "following",
                         height = 42.dp,
@@ -2201,33 +2186,24 @@ fun BiliPersonalView(l: Library, winW: Dp, winH: Dp = 900.dp) {
                                 }
                             }
                         } else {
-                            val slotKeys = buildStableEntrySlotKeys(0, rawFilter, entries)
-                            val keyed = entries.zip(slotKeys)
-                            items(
-                                items = keyed.chunked(gridCols),
-                                key = { row -> buildStableEntryRowKey(0, rawFilter, row.map { it.second }) },
-                            ) { row ->
-                                Row(
-                                    Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                                ) {
-                                    row.forEach { (entry, slotKey) ->
-                                        key(slotKey) {
-                                            when {
-                                                isPosterWall -> BiliPosterCard(l, entry, Modifier.weight(1f))
-                                                isFollowingList -> BiliCreatorCard(l, entry, Modifier.weight(1f))
-                                                else ->
-                                                    BiliVideoCard(
-                                                        l = l,
-                                                        e = entry,
-                                                        action = if (activeSection == "history") "play" else "detail",
-                                                        modifier = Modifier.weight(1f),
-                                                        showHistoryBadge = activeSection == "history" || activeSection == "toview",
-                                                    )
-                                            }
-                                        }
-                                    }
-                                    repeat(gridCols - row.size) { Spacer(Modifier.weight(1f)) }
+                            entryGrid(
+                                sectionIndex = 0,
+                                sectionName = rawFilter,
+                                entries = entries,
+                                columns = gridCols,
+                                spacing = 14.dp,
+                            ) { entry ->
+                                when {
+                                    isPosterWall -> BiliPosterCard(l, entry, Modifier.weight(1f))
+                                    isFollowingList -> CreatorCard(l, entry, Modifier.weight(1f))
+                                    else ->
+                                        BiliVideoCard(
+                                            l = l,
+                                            e = entry,
+                                            action = if (activeSection == "history") "play" else "detail",
+                                            modifier = Modifier.weight(1f),
+                                            showHistoryBadge = activeSection == "history" || activeSection == "toview",
+                                        )
                                 }
                             }
                         }
