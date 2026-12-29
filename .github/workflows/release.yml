@@ -71,15 +71,87 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      - name: Install Android SDK, NDK 27 & CMake 3.22.1
+      - name: Ensure Android SDK, NDK & CMake (reuse preinstalled)
         run: |
-          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          yes | "$SDKMANAGER" --licenses >/dev/null || true
-          "$SDKMANAGER" \
-            "platforms;android-35" \
-            "build-tools;35.0.0" \
-            "ndk;27.0.12077973" \
-            "cmake;3.22.1"
+          set -euo pipefail
+          STEP_START="$(date +%s)"
+          MISSING=()
+
+          echo "Preinstalled Android SDK inventory:"
+          echo "  platforms:   $(ls -1 "${ANDROID_HOME}/platforms" 2>/dev/null | tr '\n' ' ' || true)"
+          echo "  build-tools: $(ls -1 "${ANDROID_HOME}/build-tools" 2>/dev/null | tr '\n' ' ' || true)"
+          echo "  ndk:         $(ls -1 "${ANDROID_HOME}/ndk" 2>/dev/null | tr '\n' ' ' || true)"
+          echo "  cmake:       $(ls -1 "${ANDROID_HOME}/cmake" 2>/dev/null | tr '\n' ' ' || true)"
+
+          if [ ! -d "${ANDROID_HOME}/platforms/android-35" ]; then
+            MISSING+=("platforms;android-35")
+          fi
+          if [ ! -x "${ANDROID_HOME}/build-tools/35.0.0/aapt2" ]; then
+            MISSING+=("build-tools;35.0.0")
+          fi
+
+          SELECTED_NDK=""
+          if [ -f "${ANDROID_HOME}/ndk/27.0.12077973/source.properties" ]; then
+            SELECTED_NDK="27.0.12077973"
+          else
+            SELECTED_NDK="$(find "${ANDROID_HOME}/ndk" -maxdepth 1 -mindepth 1 -type d -name '27.*' 2>/dev/null | while read -r d; do
+              if [ -f "${d}/source.properties" ]; then basename "${d}"; fi
+            done | sort -V | tail -n 1 || true)"
+          fi
+
+          if [ -n "${SELECTED_NDK}" ]; then
+            echo "Reusing preinstalled NDK: ${SELECTED_NDK}"
+            NDK_PROP="-Ppurevideo.ndkVersion=${SELECTED_NDK}"
+          else
+            echo "No preinstalled NDK 27.* found; installing ndk;27.0.12077973"
+            MISSING+=("ndk;27.0.12077973")
+            SELECTED_NDK="27.0.12077973"
+            NDK_PROP="-Ppurevideo.ndkVersion=27.0.12077973"
+          fi
+
+          SELECTED_CMAKE=""
+          CMAKE_PROP=""
+          if [ -x "${ANDROID_HOME}/cmake/3.22.1/bin/cmake" ] && [ -x "${ANDROID_HOME}/cmake/3.22.1/bin/ninja" ]; then
+            SELECTED_CMAKE="3.22.1"
+          else
+            SELECTED_CMAKE="$(find "${ANDROID_HOME}/cmake" -maxdepth 1 -mindepth 1 -type d -name '3.*' 2>/dev/null | while read -r d; do
+              ver="$(basename "${d}")"
+              minor="$(printf '%s' "${ver}" | cut -d. -f2)"
+              if [[ "${minor}" =~ ^[0-9]+$ ]] && [ "${minor}" -ge 22 ] && [ -x "${d}/bin/cmake" ] && [ -x "${d}/bin/ninja" ]; then
+                echo "${ver}"
+              fi
+            done | sort -V | tail -n 1 || true)"
+          fi
+
+          if [ -n "${SELECTED_CMAKE}" ]; then
+            echo "Reusing preinstalled CMake: ${SELECTED_CMAKE}"
+            CMAKE_PROP="-Ppurevideo.cmakeVersion=${SELECTED_CMAKE}"
+          else
+            echo "No preinstalled SDK CMake 3.22+ found; installing cmake;3.22.1"
+            MISSING+=("cmake;3.22.1")
+          fi
+
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+            echo "Installing missing SDK components: ${MISSING[*]}"
+            yes | "${SDKMANAGER}" --licenses >/dev/null || true
+            "${SDKMANAGER}" "${MISSING[@]}"
+          else
+            if [ ! -f "${ANDROID_HOME}/licenses/android-sdk-license" ]; then
+              SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+              yes | "${SDKMANAGER}" --licenses >/dev/null || true
+            fi
+            echo "All required Android SDK components already preinstalled; skipping sdkmanager."
+          fi
+
+          {
+            echo "NDK_PROP=${NDK_PROP}"
+            echo "CMAKE_PROP=${CMAKE_PROP}"
+            echo "SELECTED_NDK=${SELECTED_NDK}"
+          } >> "$GITHUB_ENV"
+
+          STEP_END="$(date +%s)"
+          echo "SDK/NDK/CMake preparation finished in $((STEP_END - STEP_START))s"
 
       - name: Prepare temporary signing config
         env:
@@ -124,8 +196,33 @@ jobs:
 
       - name: Run release unit tests & build signed APK
         run: |
+          set -euo pipefail
           chmod +x gradlew
-          ./gradlew :app:testReleaseUnitTest :app:assembleRelease -Ppurevideo.selfUpdate=true --stacktrace
+          GRADLE_START="$(date +%s)"
+
+          # Full release build: intentionally keeps lintVitalRelease and compileReleaseArtProfile (Baseline Profile).
+          GRADLE_ARGS=(
+            :app:testReleaseUnitTest
+            :app:assembleRelease
+            -Ppurevideo.selfUpdate=true
+            --build-cache
+            --parallel
+            --stacktrace
+            "-Dorg.gradle.jvmargs=-Xmx6g -XX:+UseParallelGC -Dfile.encoding=UTF-8"
+            "-Pkotlin.daemon.jvmargs=-Xmx3g -XX:+UseParallelGC"
+            -Dorg.gradle.vfs.watch=false
+          )
+          if [ -n "${NDK_PROP:-}" ]; then
+            GRADLE_ARGS+=("${NDK_PROP}")
+          fi
+          if [ -n "${CMAKE_PROP:-}" ]; then
+            GRADLE_ARGS+=("${CMAKE_PROP}")
+          fi
+
+          ./gradlew "${GRADLE_ARGS[@]}"
+
+          GRADLE_END="$(date +%s)"
+          echo "Release Gradle build + unit tests finished in $((GRADLE_END - GRADLE_START))s"
 
       - name: Verify signature, 16 KiB alignment & stage artifacts
         env:
@@ -138,7 +235,13 @@ jobs:
           fi
 
           BT="${ANDROID_HOME}/build-tools/35.0.0"
-          READELF="$(find "${ANDROID_HOME}/ndk" -name llvm-readelf | sort -V | tail -n 1)"
+          READELF=""
+          if [ -n "${SELECTED_NDK:-}" ] && [ -d "${ANDROID_HOME}/ndk/${SELECTED_NDK}" ]; then
+            READELF="$(find "${ANDROID_HOME}/ndk/${SELECTED_NDK}" -name llvm-readelf | head -n 1 || true)"
+          fi
+          if [ -z "${READELF}" ]; then
+            READELF="$(find "${ANDROID_HOME}/ndk" -name llvm-readelf | sort -V | tail -n 1 || true)"
+          fi
           if [ -z "${READELF}" ]; then
             echo "::error::llvm-readelf not found under ${ANDROID_HOME}/ndk."
             exit 1
