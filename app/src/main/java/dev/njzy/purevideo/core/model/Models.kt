@@ -585,6 +585,7 @@ data class Entry(
     val name: String,
     val art: String = "",
     val banner: String = art,
+    val artFallback: String = "",
     val note: String = "",
     val folder: Boolean = false,
     val version: String = "",

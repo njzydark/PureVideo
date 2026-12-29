@@ -8,6 +8,8 @@ import dev.njzy.purevideo.ui.LEFT_RAIL_RIGHT_BROWSE_PLACEMENT_OFFSET_DP
 import dev.njzy.purevideo.ui.PullReleaseOutcome
 import dev.njzy.purevideo.ui.SharedArtLoads
 import dev.njzy.purevideo.ui.mergePageEntries
+import dev.njzy.purevideo.ui.resolveArtCandidateUrls
+import dev.njzy.purevideo.ui.resolveArtDecodeMaxDim
 import dev.njzy.purevideo.ui.resolveBrowsePlacementOffsetDp
 import dev.njzy.purevideo.ui.resolvePullReleaseOutcome
 import java.util.concurrent.atomic.AtomicInteger
@@ -128,5 +130,56 @@ class MainlineFixesTest {
             DEFAULT_BROWSE_PLACEMENT_OFFSET_DP,
             resolveBrowsePlacementOffsetDp(BrowsePlacementPreference.LEFT, Kind.EMBY, hasLeftRail = true),
         )
+    }
+
+    @Test
+    fun artDecodeMaxDim_upgradesGeneralWideAndBackdropCovers() {
+        assertEquals(2048, resolveArtDecodeMaxDim("https://emby.local/Items/1/Images/Backdrop/0"))
+        assertEquals(2048, resolveArtDecodeMaxDim("https://cdn.example/banner_1600w.jpg"))
+        assertEquals(1280, resolveArtDecodeMaxDim("https://i.ytimg.com/vi/abc/hq720.jpg"))
+        assertEquals(1280, resolveArtDecodeMaxDim("https://i.ytimg.com/vi/abc/maxresdefault.jpg"))
+        assertEquals(1280, resolveArtDecodeMaxDim("https://i.ytimg.com/vi/abc/hq720_live.jpg?sqp=1"))
+        assertEquals(1280, resolveArtDecodeMaxDim("https://cdn.example/sddefault.jpg"))
+        assertEquals(960, resolveArtDecodeMaxDim("https://example.com/poster.jpg"))
+        assertEquals(960, resolveArtDecodeMaxDim("https://i0.hdslb.com/bfs/archive/cover.jpg"))
+    }
+
+    @Test
+    fun artFallbackCandidates_deduplicateAndFallbackCleanlyWithSharedArtLoads() = runBlocking {
+        val defaultEntry = Entry(id = "e1", name = "Default")
+        assertEquals("", defaultEntry.artFallback)
+
+        val fallbackEntry =
+            Entry(
+                id = "e2",
+                name = "HD Cover",
+                art = "https://cdn.example/cover_hd.jpg",
+                artFallback = "https://cdn.example/cover_sd.jpg",
+            )
+        assertEquals(
+            "https://cdn.example/cover_hd.jpg" to "https://cdn.example/cover_sd.jpg",
+            resolveArtCandidateUrls(fallbackEntry.art, fallbackEntry.artFallback),
+        )
+        assertEquals(
+            "https://cdn.example/cover_sd.jpg" to "",
+            resolveArtCandidateUrls("", fallbackEntry.artFallback),
+        )
+        assertEquals(
+            "https://cdn.example/same.jpg" to "",
+            resolveArtCandidateUrls("https://cdn.example/same.jpg", "https://cdn.example/same.jpg"),
+        )
+        assertEquals("" to "", resolveArtCandidateUrls("", ""))
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val loads = SharedArtLoads<String?>(scope)
+            val (primary, secondary) = resolveArtCandidateUrls(fallbackEntry.art, fallbackEntry.artFallback)
+            val resolved =
+                loads.await(primary) { null }
+                    ?: secondary.takeIf { it.isNotBlank() }?.let { fb -> loads.await(fb) { "fallback-bitmap" } }
+            assertEquals("fallback-bitmap", resolved)
+        } finally {
+            scope.cancel()
+        }
     }
 }
