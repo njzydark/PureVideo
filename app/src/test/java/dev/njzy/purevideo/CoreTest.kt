@@ -11102,4 +11102,325 @@ class CoreTest {
             )
         )
     }
+
+    @Test
+    fun preEndAutoNextCountdownRespectsSpeedShortVideosDismissalAndSkipExclusivity() {
+        // 1.0x speed on 120s video
+        assertEquals(
+            0,
+            dev.njzy.purevideo.ui.resolvePreEndAutoNextCountdownSec(
+                positionMs = 114_999L,
+                durationMs = 120_000L,
+                playSpeed = 1.0f,
+                enabled = true,
+                hasCandidate = true,
+                dismissed = false,
+                isLive = false,
+                hasError = false,
+                isLoading = false,
+            ),
+        )
+        assertEquals(
+            5,
+            dev.njzy.purevideo.ui.resolvePreEndAutoNextCountdownSec(
+                positionMs = 115_000L,
+                durationMs = 120_000L,
+                playSpeed = 1.0f,
+                enabled = true,
+                hasCandidate = true,
+                dismissed = false,
+                isLive = false,
+                hasError = false,
+                isLoading = false,
+            ),
+        )
+        assertEquals(
+            4,
+            dev.njzy.purevideo.ui.resolvePreEndAutoNextCountdownSec(
+                positionMs = 116_000L,
+                durationMs = 120_000L,
+                playSpeed = 1.0f,
+                enabled = true,
+                hasCandidate = true,
+                dismissed = false,
+                isLive = false,
+                hasError = false,
+                isLoading = false,
+            ),
+        )
+        assertEquals(
+            1,
+            dev.njzy.purevideo.ui.resolvePreEndAutoNextCountdownSec(
+                positionMs = 119_500L,
+                durationMs = 120_000L,
+                playSpeed = 1.0f,
+                enabled = true,
+                hasCandidate = true,
+                dismissed = false,
+                isLive = false,
+                hasError = false,
+                isLoading = false,
+            ),
+        )
+        assertEquals(
+            0,
+            dev.njzy.purevideo.ui.resolvePreEndAutoNextCountdownSec(
+                positionMs = 120_000L,
+                durationMs = 120_000L,
+                playSpeed = 1.0f,
+                enabled = true,
+                hasCandidate = true,
+                dismissed = false,
+                isLive = false,
+                hasError = false,
+                isLoading = false,
+            ),
+        )
+
+        // 2.0x speed: 10s of content remaining == 5s real time -> starts countdown at 5
+        assertEquals(
+            0,
+            dev.njzy.purevideo.ui.resolvePreEndAutoNextCountdownSec(
+                positionMs = 109_000L,
+                durationMs = 120_000L,
+                playSpeed = 2.0f,
+                enabled = true,
+                hasCandidate = true,
+                dismissed = false,
+                isLive = false,
+                hasError = false,
+                isLoading = false,
+            ),
+        )
+        assertEquals(
+            5,
+            dev.njzy.purevideo.ui.resolvePreEndAutoNextCountdownSec(
+                positionMs = 110_000L,
+                durationMs = 120_000L,
+                playSpeed = 2.0f,
+                enabled = true,
+                hasCandidate = true,
+                dismissed = false,
+                isLive = false,
+                hasError = false,
+                isLoading = false,
+            ),
+        )
+        assertEquals(
+            1,
+            dev.njzy.purevideo.ui.resolvePreEndAutoNextCountdownSec(
+                positionMs = 118_000L,
+                durationMs = 120_000L,
+                playSpeed = 2.0f,
+                enabled = true,
+                hasCandidate = true,
+                dismissed = false,
+                isLive = false,
+                hasError = false,
+                isLoading = false,
+            ),
+        )
+
+        // 0.5x speed: 2.5s of content remaining == 5s real time -> 5; 3s content == 6s real -> 0
+        assertEquals(
+            0,
+            dev.njzy.purevideo.ui.resolvePreEndAutoNextCountdownSec(
+                positionMs = 117_000L,
+                durationMs = 120_000L,
+                playSpeed = 0.5f,
+                enabled = true,
+                hasCandidate = true,
+                dismissed = false,
+                isLive = false,
+                hasError = false,
+                isLoading = false,
+            ),
+        )
+        assertEquals(
+            5,
+            dev.njzy.purevideo.ui.resolvePreEndAutoNextCountdownSec(
+                positionMs = 117_500L,
+                durationMs = 120_000L,
+                playSpeed = 0.5f,
+                enabled = true,
+                hasCandidate = true,
+                dismissed = false,
+                isLive = false,
+                hasError = false,
+                isLoading = false,
+            ),
+        )
+
+        // Short videos (< 8s) do NOT trigger pre-end countdown (use brief post-end fallback instead)
+        assertEquals(
+            0,
+            dev.njzy.purevideo.ui.resolvePreEndAutoNextCountdownSec(
+                positionMs = 5_000L,
+                durationMs = 7_999L,
+                playSpeed = 1.0f,
+                enabled = true,
+                hasCandidate = true,
+                dismissed = false,
+                isLive = false,
+                hasError = false,
+                isLoading = false,
+            ),
+        )
+
+        // Guard flags suppress countdown cleanly
+        assertEquals(0, dev.njzy.purevideo.ui.resolvePreEndAutoNextCountdownSec(117_000L, 120_000L, 1f, false, true, false, false, false, false))
+        assertEquals(0, dev.njzy.purevideo.ui.resolvePreEndAutoNextCountdownSec(117_000L, 120_000L, 1f, true, false, false, false, false, false))
+        assertEquals(0, dev.njzy.purevideo.ui.resolvePreEndAutoNextCountdownSec(117_000L, 120_000L, 1f, true, true, true, false, false, false))
+        assertEquals(0, dev.njzy.purevideo.ui.resolvePreEndAutoNextCountdownSec(117_000L, 120_000L, 1f, true, true, false, true, false, false))
+        assertEquals(0, dev.njzy.purevideo.ui.resolvePreEndAutoNextCountdownSec(117_000L, 120_000L, 1f, true, true, false, false, true, false))
+        assertEquals(0, dev.njzy.purevideo.ui.resolvePreEndAutoNextCountdownSec(117_000L, 120_000L, 1f, true, true, false, false, false, true))
+
+        // Seek dismissal reset policy
+        assertTrue(dev.njzy.purevideo.ui.shouldResetAutoNextDismissalOnSeek(targetMs = 0L, durationMs = 120_000L, playSpeed = 1.0f))
+        assertTrue(dev.njzy.purevideo.ui.shouldResetAutoNextDismissalOnSeek(targetMs = 90_000L, durationMs = 120_000L, playSpeed = 1.0f))
+        assertFalse(dev.njzy.purevideo.ui.shouldResetAutoNextDismissalOnSeek(targetMs = 117_000L, durationMs = 120_000L, playSpeed = 1.0f))
+        assertFalse(dev.njzy.purevideo.ui.shouldResetAutoNextDismissalOnSeek(targetMs = 112_000L, durationMs = 120_000L, playSpeed = 2.0f))
+        assertTrue(dev.njzy.purevideo.ui.shouldResetAutoNextDismissalOnSeek(targetMs = 108_000L, durationMs = 120_000L, playSpeed = 2.0f))
+        assertTrue(dev.njzy.purevideo.ui.shouldResetAutoNextDismissalOnSeek(targetMs = 3_000L, durationMs = 6_000L, playSpeed = 1.0f))
+
+        // Mutual exclusivity with credits skip pill:
+        // At -12s: skip-credits pill is active while pre-end countdown is 0.
+        // At -4s: pre-end countdown becomes 4 (> 0), suppressing the skip-credits pill cleanly.
+        val chapters = listOf(Chapter("片头", 0L), Chapter("正片", 90_000L), Chapter("片尾", 1_100_000L))
+        val dur = 1_200_000L
+        val preWindowCountdown =
+            dev.njzy.purevideo.ui.resolvePreEndAutoNextCountdownSec(
+                positionMs = dur - 12_000L,
+                durationMs = dur,
+                playSpeed = 1.0f,
+                enabled = true,
+                hasCandidate = true,
+                dismissed = false,
+                isLive = false,
+                hasError = false,
+                isLoading = false,
+            )
+        assertEquals(0, preWindowCountdown)
+        val creditsSkip = dev.njzy.purevideo.ui.detectActiveSkipSegment(dur - 12_000L, dur, chapters)
+        assertEquals("跳过片尾", creditsSkip?.label)
+
+        val insideWindowCountdown =
+            dev.njzy.purevideo.ui.resolvePreEndAutoNextCountdownSec(
+                positionMs = dur - 4_000L,
+                durationMs = dur,
+                playSpeed = 1.0f,
+                enabled = true,
+                hasCandidate = true,
+                dismissed = false,
+                isLive = false,
+                hasError = false,
+                isLoading = false,
+            )
+        assertEquals(4, insideWindowCountdown)
+        // Cinema.kt gates skipSeg on `a.autoNextCountdownSec <= 0`, ensuring zero overlap during final 5s
+        assertFalse(insideWindowCountdown <= 0)
+    }
+
+    @Test
+    fun browseWindowSpatialSoundsGenerateCleanNonClippingPcm() {
+        val openPcm = dev.njzy.purevideo.ui.generateSpatialSoundPcm(dev.njzy.purevideo.ui.SpatialSoundKind.BROWSE_WINDOW_OPEN)
+        val closePcm = dev.njzy.purevideo.ui.generateSpatialSoundPcm(dev.njzy.purevideo.ui.SpatialSoundKind.BROWSE_WINDOW_CLOSE)
+        val triplePcm = dev.njzy.purevideo.ui.generateSpatialSoundPcm(dev.njzy.purevideo.ui.SpatialSoundKind.TRIPLE_COMBO)
+
+        // Expected durations (~175 ms open, ~115 ms close at 48 kHz)
+        assertTrue("Open sound should be ~175ms, got ${openPcm.size}", openPcm.size in 7_600..9_000)
+        assertTrue("Close sound should be ~115ms, got ${closePcm.size}", closePcm.size in 4_800..6_200)
+
+        val openPeak = openPcm.maxOf { kotlin.math.abs(it.toInt()) }
+        val closePeak = closePcm.maxOf { kotlin.math.abs(it.toInt()) }
+        val triplePeak = triplePcm.maxOf { kotlin.math.abs(it.toInt()) }
+
+        assertTrue("Open sound must be audible non-silent PCM, peak=$openPeak", openPeak in 2_000..20_000)
+        assertTrue("Close sound must be audible non-silent PCM, peak=$closePeak", closePeak in 1_500..18_000)
+        assertTrue("Window chimes must stay gentler than celebratory triple combo", openPeak < triplePeak && closePeak < triplePeak)
+    }
+
+    @Test
+    fun playlistReverseScopeKeysPersistAcrossPartsSeasonsAndSeries() {
+        // Bilibili multi-part scope key shares across P1/P2/P3 of same BV, isolates other BVs/sources
+        val pk1 = dev.njzy.purevideo.ui.biliPartsOrderScopeKey("bili-1", "BV1abc123456")
+        val pk2 = dev.njzy.purevideo.ui.biliPartsOrderScopeKey("bili-1", "BV1abc123456")
+        val pkOtherBv = dev.njzy.purevideo.ui.biliPartsOrderScopeKey("bili-1", "BV1zzz999999")
+        val pkOtherSrc = dev.njzy.purevideo.ui.biliPartsOrderScopeKey("bili-2", "BV1abc123456")
+        assertTrue(pk1.isNotBlank())
+        assertEquals(pk1, pk2)
+        assertNotEquals(pk1, pkOtherBv)
+        assertNotEquals(pk1, pkOtherSrc)
+        assertEquals("", dev.njzy.purevideo.ui.biliPartsOrderScopeKey("", "BV1abc123456"))
+
+        // Bilibili PGC season scope key prioritizes seriesId across episodes
+        val pgcEps = listOf(Entry("ep:101", "第1话"), Entry("ep:102", "第2话"))
+        val pgcKey1 = dev.njzy.purevideo.ui.biliSeasonOrderScopeKey("bili-1", "ss:42", "正片选集", pgcEps)
+        val pgcKey2 = dev.njzy.purevideo.ui.biliSeasonOrderScopeKey("bili-1", "ss:42", "正片选集", pgcEps)
+        assertEquals(pgcKey1, pgcKey2)
+
+        // Bilibili UGC collection (blank seriesId) stays 100% invariant across episodes and list reversal
+        val ugcEps = listOf(Entry("BV1ep0000001", "合集1"), Entry("BV1ep0000002", "合集2"), Entry("BV1ep0000003", "合集3"))
+        val ugcKeyEp1 = dev.njzy.purevideo.ui.biliSeasonOrderScopeKey("bili-1", "", "空间计算合集", ugcEps)
+        val ugcKeyEp2 = dev.njzy.purevideo.ui.biliSeasonOrderScopeKey("bili-1", "", "空间计算合集", ugcEps.asReversed())
+        val ugcKeyOther = dev.njzy.purevideo.ui.biliSeasonOrderScopeKey("bili-1", "", "另一个合集", listOf(Entry("BV1other0001", "A")))
+        assertEquals(ugcKeyEp1, ugcKeyEp2)
+        assertNotEquals(ugcKeyEp1, ugcKeyOther)
+
+        // Emby / Jellyfin series scope key shares across episodes in the same season
+        val embyS1 = dev.njzy.purevideo.ui.seriesOrderScopeKey("emby-1", "season-1", "show-9")
+        val embyS2 = dev.njzy.purevideo.ui.seriesOrderScopeKey("emby-1", "season-2", "show-9")
+        val embyFallback = dev.njzy.purevideo.ui.seriesOrderScopeKey("emby-1", "", "show-9")
+        assertEquals(embyS1, dev.njzy.purevideo.ui.seriesOrderScopeKey("emby-1", "season-1", "show-9"))
+        assertNotEquals(embyS1, embyS2)
+        assertTrue(embyFallback.contains("show-9"))
+    }
+
+    @Test
+    fun wingActiveListIndexAndSmartViewportAutoScrollAvoidJoltingVisibleItems() {
+        val parts = (1..5).map { i -> Entry(id = "BV1multiPart", name = "P$i", version = "cid$i") }
+        val seasonEps = (1..10).map { i -> Entry(id = "BV1seasonE$i", name = "第${i}集", version = "scid$i") }
+
+        // Parts-only: header at 0, P1 at 1, P4 at 4
+        assertEquals(1, dev.njzy.purevideo.ui.resolveBiliWingActiveListIndex(parts, "cid1", emptyList(), "BV1multiPart"))
+        assertEquals(4, dev.njzy.purevideo.ui.resolveBiliWingActiveListIndex(parts, "cid4", emptyList(), "BV1multiPart"))
+        // Reversed parts: P4 is now index 1 in displayParts -> LazyColumn index 2
+        assertEquals(2, dev.njzy.purevideo.ui.resolveBiliWingActiveListIndex(parts.asReversed(), "cid4", emptyList(), "BV1multiPart"))
+
+        // Season-only: header at 0, Ep1 at 1, Ep8 at 8
+        assertEquals(8, dev.njzy.purevideo.ui.resolveBiliWingActiveListIndex(emptyList(), "", seasonEps, "BV1seasonE8"))
+
+        // Both parts block (1 hdr + 5 items + 1 sep = 7) and season block (hdr at 7, Ep1 at 8, Ep3 at 10)
+        assertEquals(10, dev.njzy.purevideo.ui.resolveBiliWingActiveListIndex(parts, "nonMatchingCid", seasonEps, "BV1seasonE3"))
+        // No match -> -1
+        assertEquals(-1, dev.njzy.purevideo.ui.resolveBiliWingActiveListIndex(parts, "missing", seasonEps, "missing"))
+
+        // Viewport visibility check: items 0..5 laid out in viewport [0, 600]
+        val visible =
+            listOf(
+                dev.njzy.purevideo.ui.ListItemVisibleBound(index = 0, offset = 0, size = 40),
+                dev.njzy.purevideo.ui.ListItemVisibleBound(index = 1, offset = 48, size = 100),
+                dev.njzy.purevideo.ui.ListItemVisibleBound(index = 2, offset = 156, size = 100),
+                dev.njzy.purevideo.ui.ListItemVisibleBound(index = 3, offset = 264, size = 100),
+                dev.njzy.purevideo.ui.ListItemVisibleBound(index = 4, offset = 372, size = 100),
+                dev.njzy.purevideo.ui.ListItemVisibleBound(index = 5, offset = 480, size = 140), // bottom=620 > 600 (clipped!)
+            )
+        // Fully visible items (0..4) MUST NOT trigger auto-scroll!
+        for (idx in 0..4) {
+            assertFalse(
+                "Item $idx is completely visible and must NOT auto-scroll",
+                dev.njzy.purevideo.ui.shouldAutoScrollToListItem(idx, visible, viewportStartOffset = 0, viewportEndOffset = 600),
+            )
+        }
+        // Partially clipped bottom item (index 5: 480+140=620 > 600) MUST trigger auto-scroll
+        assertTrue(dev.njzy.purevideo.ui.shouldAutoScrollToListItem(5, visible, viewportStartOffset = 0, viewportEndOffset = 600))
+        // Partially clipped top item (offset < viewportStartOffset) MUST trigger auto-scroll
+        val topClipped = listOf(dev.njzy.purevideo.ui.ListItemVisibleBound(index = 2, offset = -20, size = 100))
+        assertTrue(dev.njzy.purevideo.ui.shouldAutoScrollToListItem(2, topClipped, viewportStartOffset = 0, viewportEndOffset = 600))
+        // Off-screen item (index 12 not in visible list) MUST trigger auto-scroll
+        assertTrue(dev.njzy.purevideo.ui.shouldAutoScrollToListItem(12, visible, viewportStartOffset = 0, viewportEndOffset = 600))
+        // Invalid target or unlaid-out list returns false safely
+        assertFalse(dev.njzy.purevideo.ui.shouldAutoScrollToListItem(-1, visible, 0, 600))
+        assertFalse(dev.njzy.purevideo.ui.shouldAutoScrollToListItem(2, emptyList(), 0, 600))
+    }
 }

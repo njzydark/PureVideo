@@ -392,6 +392,24 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
      */
     val biliInteractionCache = mutableStateMapOf<String, EntryInteractionState>()
 
+    /**
+     * Session-scoped playlist sort direction (`scopeKey -> reversed`) preserved across episode/part
+     * transitions within the same Bilibili video/collection/season or Emby/Jellyfin season.
+     */
+    val playlistReversedByScope = mutableStateMapOf<String, Boolean>()
+
+    fun isPlaylistReversed(scopeKey: String): Boolean {
+        if (scopeKey.isBlank()) return false
+        return playlistReversedByScope[scopeKey] == true
+    }
+
+    fun togglePlaylistReversed(scopeKey: String): Boolean {
+        if (scopeKey.isBlank()) return false
+        val next = !(playlistReversedByScope[scopeKey] == true)
+        playlistReversedByScope[scopeKey] = next
+        return next
+    }
+
     fun cachedBiliInteraction(sourceId: String, bvid: String): EntryInteractionState? {
         if (sourceId.isBlank() || !bvid.startsWith("BV")) return null
         return biliInteractionCache["$sourceId:$bvid"]

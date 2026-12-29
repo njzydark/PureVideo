@@ -192,6 +192,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
     var barIdle by mutableStateOf(false)
     var autoNextCountdownSec by mutableIntStateOf(0)
     var autoNextDismissedForKey by mutableStateOf("")
+    var autoNextTriggeredForKey by mutableStateOf("")
     var locked by mutableStateOf(false)
     private val initialBiliDualWings =
         shouldAutoOpenBiliDualWings(
@@ -835,6 +836,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
     fun playAutoNext(candidate: AutoNextCandidate) {
         autoNextCountdownSec = 0
         autoNextDismissedForKey = ""
+        autoNextTriggeredForKey = autoNextSessionKey
         if (candidate.preserveEpisodeQueue) {
             switchEpisode(candidate.entry, queue = t.episodeQueue)
         } else {
@@ -867,6 +869,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
     fun switchEpisode(ep: Entry, queue: List<Entry> = t.episodeQueue) {
         autoNextCountdownSec = 0
         autoNextDismissedForKey = ""
+        autoNextTriggeredForKey = autoNextSessionKey
         cancelRetry()
         save()
         if (started) {
@@ -1461,6 +1464,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         if (t.source.kind != Kind.BILI) return
         autoNextCountdownSec = 0
         autoNextDismissedForKey = ""
+        autoNextTriggeredForKey = autoNextSessionKey
         reportBiliHistory(force = true)
         save()
         l.play(
@@ -1519,9 +1523,12 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
 
     fun seek(ms: Long) {
         autoNextCountdownSec = 0
-        autoNextDismissedForKey = ""
+        autoNextTriggeredForKey = ""
         val now = elapsedRealtime()
         val target = ms.coerceIn(0, duration.coerceAtLeast(0))
+        if (shouldResetAutoNextDismissalOnSeek(target, duration, p.playSpeed)) {
+            autoNextDismissedForKey = ""
+        }
         val origin =
             when {
                 exo != null -> exo?.currentPosition?.takeIf { it >= 0L } ?: time
@@ -1547,9 +1554,12 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
 
     fun seekChapter(chapterIndex: Int, atMs: Long) {
         autoNextCountdownSec = 0
-        autoNextDismissedForKey = ""
+        autoNextTriggeredForKey = ""
         val now = elapsedRealtime()
         val target = atMs.coerceIn(0, duration.coerceAtLeast(0))
+        if (shouldResetAutoNextDismissalOnSeek(target, duration, p.playSpeed)) {
+            autoNextDismissedForKey = ""
+        }
         val origin =
             when {
                 exo != null -> exo?.currentPosition?.takeIf { it >= 0L } ?: time
@@ -2666,6 +2676,24 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                         a.playing && !a.ended && !a.loading && !a.pendingSeekActive && !a.retrying && a.error.isEmpty()
                     else exoPlayer?.isPlaying == true && !a.loading && !a.pendingSeekActive && !a.retrying
                 a.retryController.onPlaybackTick(now, activePlaying)
+                if (!a.ended) {
+                    val sessionKey = a.autoNextSessionKey
+                    val preEndSec =
+                        resolvePreEndAutoNextCountdownSec(
+                            positionMs = a.time,
+                            durationMs = a.duration,
+                            playSpeed = a.p.playSpeed,
+                            enabled = a.p.autoPlayNext,
+                            hasCandidate = a.autoNextCandidate != null,
+                            dismissed = a.autoNextDismissedForKey == sessionKey,
+                            isLive = a.t.isLive,
+                            hasError = a.error.isNotEmpty(),
+                            isLoading = a.loading || a.pendingSeekActive || a.candidate != null,
+                        )
+                    if (a.autoNextCountdownSec != preEndSec) {
+                        a.autoNextCountdownSec = preEndSec
+                    }
+                }
                 if (
                     now - a.last > 3_500 &&
                         activePlaying &&
@@ -2680,10 +2708,14 @@ fun Cinema(l: Library, t: PlaybackTarget) {
             }
         }
     }
-    // Auto-next countdown for episode queues (Emby/Jellyfin/Bili PGC) and Bilibili parts/seasons/related
+    // Seamless auto-next completion handler:
+    // - Normal videos (>= 8s): pre-end 5s countdown already ran during the final 5s, so switch
+    //   immediately with zero pause upon playback completion.
+    // - Ultra-short (< 8s) videos: run a brief 3s post-end countdown before switching.
     val autoNext = a.autoNextCandidate
     val autoNextKey = a.autoNextSessionKey
     val autoNextDismissed = a.autoNextDismissedForKey == autoNextKey
+    val autoNextTriggered = a.autoNextTriggeredForKey == autoNextKey
     LaunchedEffect(
         a.ended,
         p.autoPlayNext,
@@ -2691,22 +2723,51 @@ fun Cinema(l: Library, t: PlaybackTarget) {
         autoNext?.entry?.version,
         autoNext?.kind,
         autoNextDismissed,
+        autoNextTriggered,
+        a.error,
     ) {
         val candidate = autoNext
-        if (a.ended && p.autoPlayNext && candidate != null && !autoNextDismissed) {
-            for (sec in 5 downTo 1) {
-                a.autoNextCountdownSec = sec
-                delay(1000L)
-                if (!a.ended || !a.p.autoPlayNext || a.autoNextDismissedForKey == autoNextKey) {
-                    a.autoNextCountdownSec = 0
-                    return@LaunchedEffect
+        if (
+            a.ended &&
+                p.autoPlayNext &&
+                candidate != null &&
+                !autoNextDismissed &&
+                !autoNextTriggered &&
+                a.error.isEmpty() &&
+                !a.t.isLive
+        ) {
+            if (a.duration >= PRE_END_AUTO_NEXT_MIN_DURATION_MS) {
+                a.autoNextCountdownSec = 0
+                a.autoNextTriggeredForKey = autoNextKey
+                a.playAutoNext(candidate)
+            } else {
+                for (sec in SHORT_VIDEO_POST_END_COUNTDOWN_SEC downTo 1) {
+                    a.autoNextCountdownSec = sec
+                    delay(1000L)
+                    if (
+                        !a.ended ||
+                            !a.p.autoPlayNext ||
+                            a.autoNextDismissedForKey == autoNextKey ||
+                            a.autoNextTriggeredForKey == autoNextKey ||
+                            a.error.isNotEmpty()
+                    ) {
+                        a.autoNextCountdownSec = 0
+                        return@LaunchedEffect
+                    }
+                }
+                a.autoNextCountdownSec = 0
+                if (
+                    a.ended &&
+                        a.p.autoPlayNext &&
+                        a.autoNextDismissedForKey != autoNextKey &&
+                        a.autoNextTriggeredForKey != autoNextKey &&
+                        a.error.isEmpty()
+                ) {
+                    a.autoNextTriggeredForKey = autoNextKey
+                    a.playAutoNext(candidate)
                 }
             }
-            a.autoNextCountdownSec = 0
-            if (a.ended && a.p.autoPlayNext && a.autoNextDismissedForKey != autoNextKey) {
-                a.playAutoNext(candidate)
-            }
-        } else {
+        } else if (a.ended) {
             a.autoNextCountdownSec = 0
         }
     }
@@ -3151,8 +3212,9 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                         compact = true,
                     ) {
                         dismissedSkipId = visibleSkipSeg.id
-                        if (visibleSkipSeg.label == "跳过片尾" && a.t.nextEpisode != null) {
-                            a.playNextEpisode()
+                        val skipAutoNext = a.autoNextCandidate
+                        if (visibleSkipSeg.label == "跳过片尾" && skipAutoNext != null) {
+                            a.playAutoNext(skipAutoNext)
                         } else {
                             a.seek(visibleSkipSeg.targetMs)
                         }

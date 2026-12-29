@@ -1231,3 +1231,51 @@ fun reduceActivationToastTimeout(
     if (!state.visible || state.showSeq != expectedShowSeq) return state
     return state.copy(visible = false)
 }
+
+internal const val PRE_END_AUTO_NEXT_MIN_DURATION_MS = 8_000L
+internal const val PRE_END_AUTO_NEXT_WINDOW_MS = 5_000L
+internal const val SHORT_VIDEO_POST_END_COUNTDOWN_SEC = 3
+
+/**
+ * Pure JVM pre-end auto-next countdown resolver:
+ * During the final 5 real-time seconds of playback (`durationMs >= 8s`), returns `5..1` (taking
+ * current [playSpeed] into account) so the countdown card appears seamlessly ahead of playback end
+ * and auto-suppresses the lower-right `跳过片尾` pill. Returns `0` otherwise.
+ */
+fun resolvePreEndAutoNextCountdownSec(
+    positionMs: Long,
+    durationMs: Long,
+    playSpeed: Float,
+    enabled: Boolean,
+    hasCandidate: Boolean,
+    dismissed: Boolean,
+    isLive: Boolean,
+    hasError: Boolean,
+    isLoading: Boolean,
+): Int {
+    if (!enabled || !hasCandidate || dismissed || isLive || hasError || isLoading) return 0
+    if (durationMs < PRE_END_AUTO_NEXT_MIN_DURATION_MS) return 0
+    val safePos = positionMs.coerceAtLeast(0L)
+    val remainingContentMs = (durationMs - safePos).coerceAtLeast(0L)
+    if (remainingContentMs <= 0L) return 0
+    val speed = dev.njzy.purevideo.core.model.sanitizePlaybackSpeed(playSpeed)
+    val realRemainingMs = kotlin.math.round(remainingContentMs.toDouble() / speed.toDouble()).toLong()
+    if (realRemainingMs !in 1L..PRE_END_AUTO_NEXT_WINDOW_MS) return 0
+    return kotlin.math.ceil(realRemainingMs / 1000.0).toInt().coerceIn(1, 5)
+}
+
+/**
+ * Returns `true` when an explicit user `seek(targetMs)` moves playback back out of the final 5s
+ * pre-end window (or back to `0ms` / short videos), resetting a prior "取消" dismissal cleanly.
+ */
+fun shouldResetAutoNextDismissalOnSeek(
+    targetMs: Long,
+    durationMs: Long,
+    playSpeed: Float,
+): Boolean {
+    if (targetMs <= 0L || durationMs < PRE_END_AUTO_NEXT_MIN_DURATION_MS) return true
+    val remContentMs = (durationMs - targetMs).coerceAtLeast(0L)
+    val speed = dev.njzy.purevideo.core.model.sanitizePlaybackSpeed(playSpeed)
+    val realRemMs = kotlin.math.round(remContentMs.toDouble() / speed.toDouble()).toLong()
+    return realRemMs > PRE_END_AUTO_NEXT_WINDOW_MS
+}

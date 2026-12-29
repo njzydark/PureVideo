@@ -10,9 +10,11 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -53,6 +55,8 @@ import dev.njzy.purevideo.core.source.*
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 private fun formatCompactCount(n: Int): String =
     when {
@@ -532,6 +536,104 @@ internal fun biliPartScrollIndex(displayParts: List<Entry>, currentCid: String):
     return if (partIndex > 0) partIndex + 1 else 0
 }
 
+internal fun biliPartsOrderScopeKey(sourceId: String, bvid: String): String {
+    val s = sourceId.trim()
+    val b = bvid.trim()
+    if (s.isEmpty() || b.isEmpty()) return ""
+    return "bili_parts:$s:$b"
+}
+
+internal fun biliSeasonOrderScopeKey(
+    sourceId: String,
+    seriesId: String,
+    seasonTitle: String,
+    episodes: List<Entry>,
+): String {
+    val s = sourceId.trim()
+    if (s.isEmpty()) return ""
+    val sid = seriesId.trim()
+    if (sid.isNotEmpty()) return "bili_season:$s:sid:$sid"
+    val title = seasonTitle.trim()
+    val epIds = episodes.mapNotNull { it.id.trim().takeIf(String::isNotEmpty) }
+    val firstId = epIds.firstOrNull().orEmpty()
+    val lastId = epIds.lastOrNull().orEmpty()
+    if (title.isNotEmpty() && epIds.isNotEmpty()) {
+        val lo = minOf(firstId, lastId)
+        val hi = maxOf(firstId, lastId)
+        return "bili_season:$s:title:$title:$lo:$hi:${epIds.size}"
+    }
+    if (title.isNotEmpty()) return "bili_season:$s:title:$title"
+    if (epIds.isNotEmpty()) {
+        val lo = minOf(firstId, lastId)
+        val hi = maxOf(firstId, lastId)
+        return "bili_season:$s:eps:$lo:$hi:${epIds.size}"
+    }
+    return ""
+}
+
+internal fun seriesOrderScopeKey(
+    sourceId: String,
+    seasonId: String,
+    seriesId: String,
+): String {
+    val s = sourceId.trim()
+    if (s.isEmpty()) return ""
+    val target = seasonId.trim().ifEmpty { seriesId.trim() }
+    if (target.isEmpty()) return ""
+    return "series:$s:$target"
+}
+
+internal data class ListItemVisibleBound(
+    val index: Int,
+    val offset: Int,
+    val size: Int,
+)
+
+/**
+ * Resolves the exact item index of the currently playing part or season episode inside
+ * `BiliDetailWingTab`'s lower scrollable `LazyColumn` (below the fixed top detail/UP/actions area).
+ */
+internal fun resolveBiliWingActiveListIndex(
+    displayParts: List<Entry>,
+    currentCid: String,
+    displaySeasonEps: List<Entry>,
+    currentItemId: String,
+): Int {
+    val hasPartsBlock = displayParts.size > 1
+    if (hasPartsBlock && currentCid.isNotBlank()) {
+        val partIdx = displayParts.indexOfFirst { it.version == currentCid }
+        if (partIdx >= 0) return 1 + partIdx
+    }
+    if (displaySeasonEps.isNotEmpty() && currentItemId.isNotBlank()) {
+        val epIdx = displaySeasonEps.indexOfFirst { it.id == currentItemId }
+        if (epIdx >= 0) {
+            val partsBlockCount = if (hasPartsBlock) 1 + displayParts.size + 1 else 0
+            return partsBlockCount + 1 + epIdx
+        }
+    }
+    return -1
+}
+
+/**
+ * Smart auto-scroll visibility check: returns `false` when [targetIndex] is already completely
+ * inside the current viewport (`[viewportStartOffset, viewportEndOffset]`) so short or visible
+ * lists never jolt unnecessarily.
+ */
+internal fun shouldAutoScrollToListItem(
+    targetIndex: Int,
+    visibleItemBounds: List<ListItemVisibleBound>,
+    viewportStartOffset: Int,
+    viewportEndOffset: Int,
+): Boolean {
+    if (targetIndex < 0 || visibleItemBounds.isEmpty()) return false
+    if (viewportEndOffset <= viewportStartOffset) return false
+    val visibleTarget = visibleItemBounds.firstOrNull { it.index == targetIndex } ?: return true
+    val fullyVisible =
+        visibleTarget.offset >= viewportStartOffset &&
+            visibleTarget.offset + visibleTarget.size <= viewportEndOffset
+    return !fullyVisible
+}
+
 private fun formatWingPubdate(sec: Long): String {
     if (sec <= 0L) return ""
     return SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(sec * 1000L))
@@ -549,6 +651,7 @@ private fun formatWingCountLong(n: Long): String =
 private fun BiliDetailWingTab(a: Session, modifier: Modifier = Modifier) {
     val ctx = LocalContext.current
     val navigator = LocalSpatialNavigator.current
+    val scrollScope = rememberCoroutineScope()
     val hero = a.biliDetailHero ?: a.t.item
     val meta = a.biliDetailMeta
     val isBiliUgc = a.t.source.kind == Kind.BILI && !a.t.isLive && a.t.item.id.startsWith("BV")
@@ -565,8 +668,19 @@ private fun BiliDetailWingTab(a: Session, modifier: Modifier = Modifier) {
     }
     var descExpanded by remember(a.t.item.id) { mutableStateOf(false) }
 
-    var episodesReversed by remember(a.t.item.seriesId, a.t.item.id) { mutableStateOf(false) }
-    var partsReversed by remember(a.t.item.id) { mutableStateOf(false) }
+    val partsScopeKey = remember(a.t.source.id, a.t.item.id) {
+        biliPartsOrderScopeKey(a.t.source.id, a.t.item.id)
+    }
+    val seasonScopeKey = remember(a.t.source.id, a.t.item.seriesId, a.biliSeasonTitle, a.biliSeasonEpisodes) {
+        biliSeasonOrderScopeKey(
+            sourceId = a.t.source.id,
+            seriesId = a.t.item.seriesId,
+            seasonTitle = a.biliSeasonTitle,
+            episodes = a.biliSeasonEpisodes,
+        )
+    }
+    val partsReversed = a.l.isPlaylistReversed(partsScopeKey)
+    val episodesReversed = a.l.isPlaylistReversed(seasonScopeKey)
     val displayParts = remember(a.biliParts, partsReversed) {
         if (partsReversed) a.biliParts.asReversed() else a.biliParts
     }
@@ -574,6 +688,35 @@ private fun BiliDetailWingTab(a: Session, modifier: Modifier = Modifier) {
         if (episodesReversed) a.biliSeasonEpisodes.asReversed() else a.biliSeasonEpisodes
     }
     val listState = rememberLazyListState()
+
+    // Smart auto-scroll for multi-part & season/collection playlists:
+    // Waits for first laid-out frame and scrolls ONLY when the active item is not completely visible.
+    LaunchedEffect(a.t.item.id, a.t.item.version, displayParts.size, displaySeasonEps.size) {
+        val targetIndex =
+            resolveBiliWingActiveListIndex(
+                displayParts = displayParts,
+                currentCid = a.t.item.version,
+                displaySeasonEps = displaySeasonEps,
+                currentItemId = a.t.item.id,
+            )
+        if (targetIndex < 0) return@LaunchedEffect
+        snapshotFlow { listState.layoutInfo.visibleItemsInfo.isNotEmpty() }.first { it }
+        val info = listState.layoutInfo
+        val bounds =
+            info.visibleItemsInfo.map { item ->
+                ListItemVisibleBound(index = item.index, offset = item.offset, size = item.size)
+            }
+        if (
+            shouldAutoScrollToListItem(
+                targetIndex = targetIndex,
+                visibleItemBounds = bounds,
+                viewportStartOffset = info.viewportStartOffset,
+                viewportEndOffset = info.viewportEndOffset,
+            )
+        ) {
+            listState.scrollToItem((targetIndex - 1).coerceAtLeast(0))
+        }
+    }
 
     val metaPieces =
         remember(meta, a.t.item) {
@@ -584,183 +727,275 @@ private fun BiliDetailWingTab(a: Session, modifier: Modifier = Modifier) {
             )
         }
 
-    LazyColumn(
-        state = listState,
+    Column(
         modifier = modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(bottom = 12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        // 1. Compact Side-by-Side Hero Header (16:9 cover thumbnail + title/stats) + inline expandable desc
-        item(key = "wing_detail_header") {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (coverUrl.isNotBlank()) {
-                        val coverShape = RoundedCornerShape(10.dp)
-                        Box(
-                            Modifier.width(108.dp)
-                                .aspectRatio(16f / 9f)
-                                .clip(coverShape)
-                                .border(0.65.dp, Color.White.copy(alpha = 0.16f), coverShape)
-                        ) {
-                            Art(a.t.source, coverUrl, Modifier.fillMaxSize(), wideCard = true)
-                            Box(
-                                Modifier.fillMaxWidth()
-                                    .height(24.dp)
-                                    .align(Alignment.BottomCenter)
-                                    .background(
-                                        Brush.verticalGradient(
-                                            listOf(Color.Transparent, Color.Black.copy(alpha = 0.68f))
-                                        )
-                                    )
-                            )
-                            if (durationMs > 0L) {
-                                Box(
-                                    Modifier.align(Alignment.BottomEnd)
-                                        .padding(4.dp)
-                                        .clip(RoundedCornerShape(4.dp))
-                                        .background(Color(0xC208090B))
-                                        .padding(horizontal = 4.dp, vertical = 1.dp)
-                                ) {
-                                    PVText(
-                                        clock(durationMs),
-                                        style =
-                                            PicoTheme.typography.labelSmall.copy(
-                                                fontSize = 9.5.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                fontFeatureSettings = "tnum",
-                                            ),
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    Column(
-                        Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+        // --- FIXED TOP REGION: Video Header + Description + UP主 Entry + Pure-Icon Actions ---
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (coverUrl.isNotBlank()) {
+                    val coverShape = RoundedCornerShape(10.dp)
+                    Box(
+                        Modifier.width(108.dp)
+                            .aspectRatio(16f / 9f)
+                            .clip(coverShape)
+                            .border(0.65.dp, Color.White.copy(alpha = 0.16f), coverShape)
                     ) {
-                        Text(
-                            text = title,
-                            color = Color.White,
-                            style =
-                                PicoTheme.typography.titleSmall.copy(
-                                    fontSize = 13.sp,
-                                    lineHeight = 17.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                ),
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
+                        Art(a.t.source, coverUrl, Modifier.fillMaxSize(), wideCard = true)
+                        Box(
+                            Modifier.fillMaxWidth()
+                                .height(24.dp)
+                                .align(Alignment.BottomCenter)
+                                .background(
+                                    Brush.verticalGradient(
+                                        listOf(Color.Transparent, Color.Black.copy(alpha = 0.68f))
+                                    )
+                                )
                         )
-                        if (metaPieces.isNotEmpty()) {
-                            PVText(
-                                metaPieces.joinToString(" · "),
-                                style =
-                                    PicoTheme.typography.labelSmall.copy(
-                                        fontSize = 10.5.sp,
-                                        fontFeatureSettings = "tnum",
-                                    ),
-                                color = PVColors.textTertiary,
-                            )
+                        if (durationMs > 0L) {
+                            Box(
+                                Modifier.align(Alignment.BottomEnd)
+                                    .padding(4.dp)
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(Color(0xC208090B))
+                                    .padding(horizontal = 4.dp, vertical = 1.dp)
+                            ) {
+                                PVText(
+                                    clock(durationMs),
+                                    style =
+                                        PicoTheme.typography.labelSmall.copy(
+                                            fontSize = 9.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            fontFeatureSettings = "tnum",
+                                        ),
+                                )
+                            }
                         }
                     }
                 }
-                if (descText.isNotEmpty()) {
-                    var descHasOverflow by remember(descText) { mutableStateOf(false) }
-                    val canToggleDesc = descExpanded || descHasOverflow
-                    val descGroup = remember { SpatialHoverEffectGroup.obtain() }
-                    val descShape = RoundedCornerShape(8.dp)
-                    Box(
-                        Modifier.fillMaxWidth()
-                            .let {
-                                if (canToggleDesc) {
-                                    it.spatialHoverEffectGroup(descGroup)
-                                        .clip(descShape)
-                                        .silentClick(if (descExpanded) "收起简介" else "展开完整简介") {
-                                            descExpanded = !descExpanded
-                                            a.touch()
-                                        }
-                                } else it
-                            }
-                    ) {
-                        if (canToggleDesc) {
-                            Box(
-                                Modifier.matchParentSize()
-                                    .spatialHoverEffect {
-                                        animation(tween(durationMillis = 140, easing = FastOutSlowInEasing)) {
-                                            alpha(if (it.isActive) 1f else 0f)
-                                        }
-                                    }
-                                    .background(Color.White.copy(alpha = 0.08f), descShape)
-                            )
-                        }
-                        Text(
-                            text = descText,
-                            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
-                            color = PVColors.textSecondary,
+                Column(
+                    Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = title,
+                        color = Color.White,
+                        style =
+                            PicoTheme.typography.titleSmall.copy(
+                                fontSize = 13.sp,
+                                lineHeight = 17.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (metaPieces.isNotEmpty()) {
+                        PVText(
+                            metaPieces.joinToString(" · "),
                             style =
-                                PicoTheme.typography.bodySmall.copy(
-                                    fontSize = 11.sp,
-                                    lineHeight = 15.5.sp,
+                                PicoTheme.typography.labelSmall.copy(
+                                    fontSize = 10.5.sp,
+                                    fontFeatureSettings = "tnum",
                                 ),
-                            maxLines = if (descExpanded) Int.MAX_VALUE else 2,
-                            overflow = TextOverflow.Ellipsis,
-                            onTextLayout = { layout ->
-                                if (!descExpanded && layout.hasVisualOverflow != descHasOverflow) {
-                                    descHasOverflow = layout.hasVisualOverflow
-                                }
-                            },
+                            color = PVColors.textTertiary,
                         )
                     }
+                }
+            }
+            if (descText.isNotEmpty()) {
+                var descHasOverflow by remember(descText) { mutableStateOf(false) }
+                val canToggleDesc = descExpanded || descHasOverflow
+                val descGroup = remember { SpatialHoverEffectGroup.obtain() }
+                val descShape = RoundedCornerShape(8.dp)
+                Box(
+                    Modifier.fillMaxWidth()
+                        .let {
+                            if (canToggleDesc) {
+                                it.spatialHoverEffectGroup(descGroup)
+                                    .clip(descShape)
+                                    .silentClick(if (descExpanded) "收起简介" else "展开完整简介") {
+                                        descExpanded = !descExpanded
+                                        a.touch()
+                                    }
+                            } else it
+                        }
+                ) {
+                    if (canToggleDesc) {
+                        Box(
+                            Modifier.matchParentSize()
+                                .spatialHoverEffect {
+                                    animation(tween(durationMillis = 140, easing = FastOutSlowInEasing)) {
+                                        alpha(if (it.isActive) 1f else 0f)
+                                    }
+                                }
+                                .background(Color.White.copy(alpha = 0.08f), descShape)
+                        )
+                    }
+                    Text(
+                        text = descText,
+                        modifier =
+                            Modifier.fillMaxWidth()
+                                .let {
+                                    if (descExpanded) {
+                                        it.heightIn(max = 132.dp).verticalScroll(rememberScrollState())
+                                    } else it
+                                }
+                                .padding(vertical = 2.dp),
+                        color = PVColors.textSecondary,
+                        style =
+                            PicoTheme.typography.bodySmall.copy(
+                                fontSize = 11.sp,
+                                lineHeight = 15.5.sp,
+                            ),
+                        maxLines = if (descExpanded) Int.MAX_VALUE else 2,
+                        overflow = TextOverflow.Ellipsis,
+                        onTextLayout = { layout ->
+                            if (!descExpanded && layout.hasVisualOverflow != descHasOverflow) {
+                                descHasOverflow = layout.hasVisualOverflow
+                            }
+                        },
+                    )
                 }
             }
         }
 
         // 2. Slim UP主 Space Entry + Follow Pill
         if (upName.isNotBlank()) {
-            item(key = "wing_detail_up") {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp),
-                ) {
-                    val upGroup = remember { SpatialHoverEffectGroup.obtain() }
-                    val upShape = RoundedCornerShape(11.dp)
-                    Box(
-                        Modifier.weight(1f)
-                            .spatialHoverEffectGroup(upGroup)
-                            .clip(upShape)
-                            .silentClick("进入 UP 主 $upName 空间") {
-                                if (upMid.isNotBlank()) {
-                                    a.l.visitInSource(
-                                        a.t.source,
-                                        NavigationNode("up:$upMid", upName, "bili_up"),
-                                    )
-                                    if (a.l.activePlaybackUsesSeparateWindow) {
-                                        val clearance =
-                                            resolveBrowseSummonWingClearance(
-                                                CinemaWindowHub.browsePlacement
-                                            )
-                                        if (clearance.clearRightWing) a.panel = ""
-                                        if (clearance.clearLeftWing) a.leftPanel = ""
-                                        CinemaWindowHub.showBrowseWindow(
-                                            ctx,
-                                            navigator,
-                                            reason = "cinema-up-space",
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                val upGroup = remember { SpatialHoverEffectGroup.obtain() }
+                val upShape = RoundedCornerShape(11.dp)
+                Box(
+                    Modifier.weight(1f)
+                        .spatialHoverEffectGroup(upGroup)
+                        .clip(upShape)
+                        .silentClick("进入 UP 主 $upName 空间") {
+                            if (upMid.isNotBlank()) {
+                                a.l.visitInSource(
+                                    a.t.source,
+                                    NavigationNode("up:$upMid", upName, "bili_up"),
+                                )
+                                if (a.l.activePlaybackUsesSeparateWindow) {
+                                    val clearance =
+                                        resolveBrowseSummonWingClearance(
+                                            CinemaWindowHub.browsePlacement
                                         )
-                                    } else {
-                                        a.exitCinema()
+                                    if (clearance.clearRightWing) a.panel = ""
+                                    if (clearance.clearLeftWing) a.leftPanel = ""
+                                    if (!CinemaWindowHub.isBrowseVisible) {
+                                        SpatialSoundEngine.play(
+                                            ctx,
+                                            SpatialSoundKind.BROWSE_WINDOW_OPEN,
+                                        )
                                     }
+                                    CinemaWindowHub.showBrowseWindow(
+                                        ctx,
+                                        navigator,
+                                        reason = "cinema-up-space",
+                                    )
+                                } else {
+                                    a.exitCinema()
                                 }
                             }
+                        }
+                ) {
+                    Box(
+                        Modifier.matchParentSize()
+                            .clip(upShape)
+                            .background(Color.White.copy(alpha = 0.06f))
+                            .border(0.6.dp, Color.White.copy(alpha = 0.13f), upShape)
+                    )
+                    Box(
+                        Modifier.matchParentSize()
+                            .spatialHoverEffect {
+                                animation(tween(durationMillis = 140, easing = FastOutSlowInEasing)) {
+                                    alpha(if (it.isActive) 1f else 0f)
+                                }
+                            }
+                            .clip(upShape)
+                            .background(Color.White.copy(alpha = 0.12f))
+                            .border(0.8.dp, Color.White.copy(alpha = 0.28f), upShape)
+                    )
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 7.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        Box(
+                            Modifier.size(26.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.08f))
+                                .border(0.6.dp, Color.White.copy(alpha = 0.20f), CircleShape)
+                        ) {
+                            Art(a.t.source, upAvatar, Modifier.fillMaxSize())
+                        }
+                        Column(
+                            Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(0.5.dp),
+                        ) {
+                            PVText(
+                                upName,
+                                style =
+                                    PicoTheme.typography.labelMedium.copy(
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                color = Color.White,
+                            )
+                            val subText =
+                                if (upFansCount > 0L) "${formatWingCountLong(upFansCount)}粉丝 · 空间"
+                                else "UP 主空间"
+                            PVText(
+                                subText,
+                                style =
+                                    PicoTheme.typography.labelSmall.copy(
+                                        fontSize = 10.sp,
+                                        fontFeatureSettings = "tnum",
+                                    ),
+                                color = PVColors.textTertiary,
+                            )
+                        }
+                        Glyph(
+                            icons.KeyboardArrowRight,
+                            color = PVColors.textSecondary,
+                            size = 15.dp,
+                        )
+                    }
+                }
+
+                if (upMid.isNotBlank() && upMid != a.t.source.accountScope) {
+                    val following = a.biliInteraction.following
+                    val followGroup = remember { SpatialHoverEffectGroup.obtain() }
+                    Box(
+                        Modifier.height(30.dp)
+                            .spatialHoverEffectGroup(followGroup)
+                            .clip(CircleShape)
+                            .silentClick(if (following) "取消关注 $upName" else "关注 $upName") {
+                                a.performBiliFollowCreator(upMid)
+                            },
+                        contentAlignment = Alignment.Center,
                     ) {
                         Box(
                             Modifier.matchParentSize()
-                                .clip(upShape)
-                                .background(Color.White.copy(alpha = 0.06f))
-                                .border(0.6.dp, Color.White.copy(alpha = 0.13f), upShape)
+                                .clip(CircleShape)
+                                .background(
+                                    if (following) Color.White.copy(alpha = 0.08f)
+                                    else Color.White.copy(alpha = 0.92f)
+                                )
+                                .border(
+                                    0.65.dp,
+                                    if (following) Color.White.copy(alpha = 0.22f)
+                                    else Color.White.copy(alpha = 0.95f),
+                                    CircleShape,
+                                )
                         )
                         Box(
                             Modifier.matchParentSize()
@@ -769,107 +1004,22 @@ private fun BiliDetailWingTab(a: Session, modifier: Modifier = Modifier) {
                                         alpha(if (it.isActive) 1f else 0f)
                                     }
                                 }
-                                .clip(upShape)
-                                .background(Color.White.copy(alpha = 0.12f))
-                                .border(0.8.dp, Color.White.copy(alpha = 0.28f), upShape)
-                        )
-                        Row(
-                            Modifier.fillMaxWidth().padding(horizontal = 7.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(7.dp),
-                        ) {
-                            Box(
-                                Modifier.size(26.dp)
-                                    .clip(CircleShape)
-                                    .background(Color.White.copy(alpha = 0.08f))
-                                    .border(0.6.dp, Color.White.copy(alpha = 0.20f), CircleShape)
-                            ) {
-                                Art(a.t.source, upAvatar, Modifier.fillMaxSize())
-                            }
-                            Column(
-                                Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(0.5.dp),
-                            ) {
-                                PVText(
-                                    upName,
-                                    style =
-                                        PicoTheme.typography.labelMedium.copy(
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                        ),
-                                    color = Color.White,
-                                )
-                                val subText =
-                                    if (upFansCount > 0L) "${formatWingCountLong(upFansCount)}粉丝 · 空间"
-                                    else "UP 主空间"
-                                PVText(
-                                    subText,
-                                    style =
-                                        PicoTheme.typography.labelSmall.copy(
-                                            fontSize = 10.sp,
-                                            fontFeatureSettings = "tnum",
-                                        ),
-                                    color = PVColors.textTertiary,
-                                )
-                            }
-                            Glyph(
-                                icons.KeyboardArrowRight,
-                                color = PVColors.textSecondary,
-                                size = 15.dp,
-                            )
-                        }
-                    }
-
-                    if (upMid.isNotBlank() && upMid != a.t.source.accountScope) {
-                        val following = a.biliInteraction.following
-                        val followGroup = remember { SpatialHoverEffectGroup.obtain() }
-                        Box(
-                            Modifier.height(30.dp)
-                                .spatialHoverEffectGroup(followGroup)
                                 .clip(CircleShape)
-                                .silentClick(if (following) "取消关注 $upName" else "关注 $upName") {
-                                    a.performBiliFollowCreator(upMid)
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Box(
-                                Modifier.matchParentSize()
-                                    .clip(CircleShape)
-                                    .background(
-                                        if (following) Color.White.copy(alpha = 0.08f)
-                                        else Color.White.copy(alpha = 0.92f)
-                                    )
-                                    .border(
-                                        0.65.dp,
-                                        if (following) Color.White.copy(alpha = 0.22f)
-                                        else Color.White.copy(alpha = 0.95f),
-                                        CircleShape,
-                                    )
-                            )
-                            Box(
-                                Modifier.matchParentSize()
-                                    .spatialHoverEffect {
-                                        animation(tween(durationMillis = 140, easing = FastOutSlowInEasing)) {
-                                            alpha(if (it.isActive) 1f else 0f)
-                                        }
-                                    }
-                                    .clip(CircleShape)
-                                    .background(
-                                        if (following) Color.White.copy(alpha = 0.14f)
-                                        else Color.Black.copy(alpha = 0.08f)
-                                    )
-                            )
-                            PVText(
-                                if (following) "已关注" else "+ 关注",
-                                modifier = Modifier.padding(horizontal = 9.dp),
-                                style =
-                                    PicoTheme.typography.labelSmall.copy(
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                    ),
-                                color = if (following) PVColors.textSecondary else Color(0xFF0A0B0E),
-                            )
-                        }
+                                .background(
+                                    if (following) Color.White.copy(alpha = 0.14f)
+                                    else Color.Black.copy(alpha = 0.08f)
+                                )
+                        )
+                        PVText(
+                            if (following) "已关注" else "+ 关注",
+                            modifier = Modifier.padding(horizontal = 9.dp),
+                            style =
+                                PicoTheme.typography.labelSmall.copy(
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                            color = if (following) PVColors.textSecondary else Color(0xFF0A0B0E),
+                        )
                     }
                 }
             }
@@ -877,112 +1027,118 @@ private fun BiliDetailWingTab(a: Session, modifier: Modifier = Modifier) {
 
         // 3. Pure-Icon Like / Coin / Favorite / Triple Action Bar (UGC)
         if (isBiliUgc) {
-            item(key = "wing_detail_actions") {
-                BiliWingInteractionBar(a = a)
-            }
+            BiliWingInteractionBar(a = a)
         }
 
-        item(key = "wing_detail_sep") {
-            HairlineHorizontalDivider()
-        }
+        HairlineHorizontalDivider()
 
-        // 5. Multi-part / Season Episodes & Related Recommendations
-        if (a.biliMetaLoading && !a.biliMetaLoaded && displayParts.isEmpty() && displaySeasonEps.isEmpty() && a.biliRelated.isEmpty()) {
-            item(key = "wing_detail_loading") {
-                Box(Modifier.fillMaxWidth().padding(vertical = 18.dp), contentAlignment = Alignment.Center) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        CometSpinner(size = 15.dp)
-                        PVText(
-                            "正在加载选集与相关推荐…",
-                            style = PicoTheme.typography.bodySmall.copy(fontSize = 12.5.sp),
-                            color = PVColors.textTertiary,
-                        )
-                    }
-                }
-            }
-        } else {
-            if (displayParts.size > 1) {
-                item(key = "bili_parts_hdr") {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        ObsidianSectionHeader("分 P 选集 (${displayParts.size})")
-                        Pill(
-                            name = if (partsReversed) "倒序" else "正序",
-                            icon = icons.SwapVert,
-                            compact = true,
+        // --- INDEPENDENT SCROLLABLE LOWER REGION: Parts / Season Episodes / Related ---
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            contentPadding = PaddingValues(bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (a.biliMetaLoading && !a.biliMetaLoaded && displayParts.isEmpty() && displaySeasonEps.isEmpty() && a.biliRelated.isEmpty()) {
+                item(key = "wing_detail_loading") {
+                    Box(Modifier.fillMaxWidth().padding(vertical = 18.dp), contentAlignment = Alignment.Center) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            partsReversed = !partsReversed
-                            a.touch()
+                            CometSpinner(size = 15.dp)
+                            PVText(
+                                "正在加载选集与相关推荐…",
+                                style = PicoTheme.typography.bodySmall.copy(fontSize = 12.5.sp),
+                                color = PVColors.textTertiary,
+                            )
                         }
                     }
                 }
-                items(displayParts, key = { "part_${it.version}_${it.name}" }) { part ->
-                    val isCurrent = part.version == a.t.item.version
-                    ObsidianOptionRow(
-                        title = part.name,
-                        leading = if (part.duration > 0L) clock(part.duration) else null,
-                        selected = isCurrent,
-                    ) {
-                        if (!isCurrent) a.switchToBiliEntry(part)
-                    }
-                }
-                item { HairlineHorizontalDivider(Modifier.padding(vertical = 4.dp)) }
-            }
-
-            if (displaySeasonEps.isNotEmpty()) {
-                item(key = "bili_season_hdr") {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        ObsidianSectionHeader(
-                            a.biliSeasonTitle.ifBlank { "选集" } + " (${displaySeasonEps.size})"
-                        )
-                        if (displaySeasonEps.size > 1) {
+            } else {
+                if (displayParts.size > 1) {
+                    item(key = "bili_parts_hdr") {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            ObsidianSectionHeader("分 P 选集 (${displayParts.size})")
                             Pill(
-                                name = if (episodesReversed) "倒序" else "正序",
+                                name = if (partsReversed) "倒序" else "正序",
                                 icon = icons.SwapVert,
                                 compact = true,
                             ) {
-                                episodesReversed = !episodesReversed
+                                a.l.togglePlaylistReversed(partsScopeKey)
+                                scrollScope.launch { listState.scrollToItem(0) }
                                 a.touch()
                             }
                         }
                     }
-                }
-                items(displaySeasonEps, key = { "sep_${it.id}_${it.version}" }) { ep ->
-                    val isCurrent = ep.id == a.t.item.id
-                    BiliEpisodeCompactRow(
-                        a = a,
-                        ep = ep,
-                        isCurrent = isCurrent,
-                    ) {
-                        if (!isCurrent) a.switchToBiliEntry(ep) else a.touch()
+                    items(displayParts, key = { "part_${it.version}_${it.name}" }) { part ->
+                        val isCurrent = part.version == a.t.item.version
+                        ObsidianOptionRow(
+                            title = part.name,
+                            leading = if (part.duration > 0L) clock(part.duration) else null,
+                            selected = isCurrent,
+                        ) {
+                            if (!isCurrent) a.switchToBiliEntry(part)
+                        }
                     }
+                    item(key = "bili_parts_sep") { HairlineHorizontalDivider(Modifier.padding(vertical = 4.dp)) }
                 }
-                item { HairlineHorizontalDivider(Modifier.padding(vertical = 4.dp)) }
-            }
 
-            if (a.biliRelated.isNotEmpty()) {
-                item(key = "bili_related_hdr") { ObsidianSectionHeader("相关推荐") }
-                items(a.biliRelated.take(18)) { rel ->
-                    RelatedVideoCompactRow(a, rel)
+                if (displaySeasonEps.isNotEmpty()) {
+                    val seasonHeaderIndex = if (displayParts.size > 1) 1 + displayParts.size + 1 else 0
+                    item(key = "bili_season_hdr") {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            ObsidianSectionHeader(
+                                a.biliSeasonTitle.ifBlank { "选集" } + " (${displaySeasonEps.size})"
+                            )
+                            if (displaySeasonEps.size > 1) {
+                                Pill(
+                                    name = if (episodesReversed) "倒序" else "正序",
+                                    icon = icons.SwapVert,
+                                    compact = true,
+                                ) {
+                                    a.l.togglePlaylistReversed(seasonScopeKey)
+                                    scrollScope.launch { listState.scrollToItem(seasonHeaderIndex) }
+                                    a.touch()
+                                }
+                            }
+                        }
+                    }
+                    items(displaySeasonEps, key = { "sep_${it.id}_${it.version}" }) { ep ->
+                        val isCurrent = ep.id == a.t.item.id
+                        BiliEpisodeCompactRow(
+                            a = a,
+                            ep = ep,
+                            isCurrent = isCurrent,
+                        ) {
+                            if (!isCurrent) a.switchToBiliEntry(ep) else a.touch()
+                        }
+                    }
+                    item(key = "bili_season_sep") { HairlineHorizontalDivider(Modifier.padding(vertical = 4.dp)) }
                 }
-            } else if (displayParts.size <= 1 && displaySeasonEps.isEmpty()) {
-                item(key = "bili_empty_playlist") {
-                    PVText(
-                        "暂无更多选集或相关推荐",
-                        style = PicoTheme.typography.bodySmall.copy(fontSize = 12.5.sp),
-                        color = PVColors.textTertiary,
-                        modifier = Modifier.padding(vertical = 12.dp),
-                    )
+
+                if (a.biliRelated.isNotEmpty()) {
+                    item(key = "bili_related_hdr") { ObsidianSectionHeader("相关推荐") }
+                    items(a.biliRelated.take(18)) { rel ->
+                        RelatedVideoCompactRow(a, rel)
+                    }
+                } else if (displayParts.size <= 1 && displaySeasonEps.isEmpty()) {
+                    item(key = "bili_empty_playlist") {
+                        PVText(
+                            "暂无更多选集或相关推荐",
+                            style = PicoTheme.typography.bodySmall.copy(fontSize = 12.5.sp),
+                            color = PVColors.textTertiary,
+                            modifier = Modifier.padding(vertical = 12.dp),
+                        )
+                    }
                 }
             }
         }
@@ -1003,6 +1159,7 @@ private fun BiliEpisodeCompactRow(
     Box(
         Modifier.fillMaxWidth()
             .spatialHoverEffectGroup(group)
+            .clip(cardShape)
             .silentClick(ep.name, onClick)
     ) {
         Box(
@@ -1138,6 +1295,7 @@ private fun RelatedVideoCompactRow(a: Session, entry: Entry) {
     Box(
         Modifier.fillMaxWidth()
             .spatialHoverEffectGroup(group)
+            .clip(rowShape)
             .silentClick(entry.name) { a.switchToBiliEntry(entry) }
     ) {
         Box(

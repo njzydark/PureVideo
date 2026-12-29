@@ -33,6 +33,8 @@ import com.pico.spatial.ui.foundation.hover.spatialHoverEffectGroup
 import com.pico.spatial.ui.foundation.hover.tween
 import com.pico.spatial.ui.foundation.window.Augment
 import com.pico.spatial.ui.foundation.window.AugmentContentAlignment
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 /**
  * Dedicated Left Concave Floating Episode Picker Wing (`+offsets.sideWingYawDegrees`, calibrated
@@ -47,23 +49,40 @@ fun SeriesEpisodeLeftWing(a: Session, offsets: PlayerAugmentOffsets) {
     val episodes = a.seasonEpisodes
     val seasons = a.t.seriesSeasons
     if (episodes.size <= 1 && seasons.size <= 1) return
-    var reversed by remember(a.activeSeasonId) { mutableStateOf(false) }
+    val scrollScope = rememberCoroutineScope()
+    val scopeKey =
+        remember(a.t.source.id, a.activeSeasonId, a.t.item.seriesId) {
+            seriesOrderScopeKey(a.t.source.id, a.activeSeasonId, a.t.item.seriesId)
+        }
+    val reversed = a.l.isPlaylistReversed(scopeKey)
     val displayEpisodes = remember(episodes, reversed) {
         if (reversed) episodes.asReversed() else episodes
     }
     val currentId = a.t.item.id
-    val currentIndex = remember(displayEpisodes, currentId) { displayEpisodes.indexOfFirst { it.id == currentId } }
     val listState = rememberLazyListState()
 
-    LaunchedEffect(a.activeSeasonId, episodes.size) {
-        if (currentIndex >= 0) {
-            listState.scrollToItem((currentIndex - 1).coerceAtLeast(0))
-        } else if (displayEpisodes.isNotEmpty()) {
-            listState.scrollToItem(0)
+    // Smart auto-scroll: wait for first laid-out frame and scroll ONLY if the active episode is
+    // not already completely visible in the viewport (never jolts short/visible seasons, and never
+    // overrides a preserved `reversed` sort order with a forced jump to index 0).
+    LaunchedEffect(a.activeSeasonId, currentId, displayEpisodes.size) {
+        val targetIndex = displayEpisodes.indexOfFirst { it.id == currentId }
+        if (targetIndex < 0) return@LaunchedEffect
+        snapshotFlow { listState.layoutInfo.visibleItemsInfo.isNotEmpty() }.first { it }
+        val info = listState.layoutInfo
+        val bounds =
+            info.visibleItemsInfo.map { item ->
+                ListItemVisibleBound(index = item.index, offset = item.offset, size = item.size)
+            }
+        if (
+            shouldAutoScrollToListItem(
+                targetIndex = targetIndex,
+                visibleItemBounds = bounds,
+                viewportStartOffset = info.viewportStartOffset,
+                viewportEndOffset = info.viewportEndOffset,
+            )
+        ) {
+            listState.scrollToItem((targetIndex - 1).coerceAtLeast(0))
         }
-    }
-    LaunchedEffect(reversed) {
-        listState.scrollToItem(0)
     }
 
     Augment(
@@ -126,7 +145,8 @@ fun SeriesEpisodeLeftWing(a: Session, offsets: PlayerAugmentOffsets) {
                             icon = icons.SwapVert,
                             compact = true,
                         ) {
-                            reversed = !reversed
+                            a.l.togglePlaylistReversed(scopeKey)
+                            scrollScope.launch { listState.scrollToItem(0) }
                             a.touch()
                         }
                     }
@@ -199,6 +219,7 @@ fun SeriesEpisodeLeftWing(a: Session, offsets: PlayerAugmentOffsets) {
                     Box(
                         Modifier.fillMaxWidth()
                             .spatialHoverEffectGroup(itemGroup)
+                            .clip(cardShape)
                             .silentClick(
                                 listOf(ep.subtitle, ep.name).filter { it.isNotBlank() }.joinToString(" ")
                             ) {

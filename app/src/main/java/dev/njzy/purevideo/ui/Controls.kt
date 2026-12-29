@@ -435,6 +435,9 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                                         )
                                     if (clearance.clearRightWing) a.panel = ""
                                     if (clearance.clearLeftWing) a.leftPanel = ""
+                                    SpatialSoundEngine.play(ctx, SpatialSoundKind.BROWSE_WINDOW_OPEN)
+                                } else {
+                                    SpatialSoundEngine.play(ctx, SpatialSoundKind.BROWSE_WINDOW_CLOSE)
                                 }
                                 CinemaWindowHub.toggleBrowseWindowFromCinema(ctx, navigator)
                                 a.touch()

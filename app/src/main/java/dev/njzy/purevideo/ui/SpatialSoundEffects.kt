@@ -22,6 +22,8 @@ enum class SpatialSoundKind {
     UPDATE_DISCOVERY,
     PORTAL_ENTER,
     PORTAL_FOCUS_TICK,
+    BROWSE_WINDOW_OPEN,
+    BROWSE_WINDOW_CLOSE,
 }
 
 private const val SPATIAL_SFX_SAMPLE_RATE = 48_000
@@ -37,6 +39,8 @@ fun generateSpatialSoundPcm(kind: SpatialSoundKind): ShortArray {
             SpatialSoundKind.UPDATE_DISCOVERY -> 0.18f
             SpatialSoundKind.PORTAL_ENTER -> 0.24f
             SpatialSoundKind.PORTAL_FOCUS_TICK -> 0.095f
+            SpatialSoundKind.BROWSE_WINDOW_OPEN -> 0.175f
+            SpatialSoundKind.BROWSE_WINDOW_CLOSE -> 0.115f
             SpatialSoundKind.LIKE_THUMB -> 0.24f
             SpatialSoundKind.FAVORITE_HEART -> 0.36f
             SpatialSoundKind.COIN_SINGLE -> 0.34f
@@ -141,6 +145,17 @@ fun generateSpatialSoundPcm(kind: SpatialSoundKind): ShortArray {
             // Crisp restrained spatial detent tick when stepping between sleeves
             addTone(0.000f, 0.09f, 932.33f, 0.18f, 28.0f, attackSec = 0.002f, overtoneRatio = 2.0f, overtoneAmp = 0.14f)
         }
+        SpatialSoundKind.BROWSE_WINDOW_OPEN -> {
+            // Light, warm ascending dual-tone glass refraction (~175 ms, refined low loudness)
+            addTone(0.000f, 0.125f, 880.00f, 0.15f, 16.5f, attackSec = 0.006f, overtoneRatio = 2.0f, overtoneAmp = 0.16f)
+            addTone(0.044f, 0.130f, 1318.51f, 0.17f, 14.5f, attackSec = 0.006f, overtoneRatio = 2.0f, overtoneAmp = 0.18f)
+            addTone(0.048f, 0.115f, 2637.02f, 0.05f, 22.0f, attackSec = 0.004f, overtoneRatio = 1.5f, overtoneAmp = 0.08f)
+        }
+        SpatialSoundKind.BROWSE_WINDOW_CLOSE -> {
+            // Soft, understated descending fold-away harmonic (~115 ms, never overpowers cinema audio)
+            addTone(0.000f, 0.085f, 1174.66f, 0.13f, 22.0f, attackSec = 0.004f, overtoneRatio = 2.0f, overtoneAmp = 0.12f, pitchSlideEndRatio = 0.88f)
+            addTone(0.028f, 0.085f, 783.99f, 0.12f, 24.0f, attackSec = 0.004f, overtoneRatio = 2.0f, overtoneAmp = 0.10f)
+        }
     }
 
     val out = ShortArray(totalSamples)
@@ -199,6 +214,8 @@ object SpatialSoundEngine {
                                 SpatialSoundKind.UPDATE_DISCOVERY -> 0.42f
                                 SpatialSoundKind.PORTAL_ENTER -> 0.36f
                                 SpatialSoundKind.PORTAL_FOCUS_TICK -> 0.26f
+                                SpatialSoundKind.BROWSE_WINDOW_OPEN -> 0.38f
+                                SpatialSoundKind.BROWSE_WINDOW_CLOSE -> 0.34f
                                 else -> 0.72f
                             }
                         )
