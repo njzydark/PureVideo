@@ -114,6 +114,7 @@ jobs:
           # Allow same-repo PRs to save isolated PR-scoped build caches (including compile & R8)
           # while keeping fork PRs strictly read-only.
           cache-read-only: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          cache-cleanup: never
 
       - name: Ensure Android SDK, NDK & CMake (reuse preinstalled)
         id: sdk
