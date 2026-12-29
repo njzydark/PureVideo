@@ -28,6 +28,7 @@ import dev.njzy.purevideo.ui.CinemaWindowRoot
 import dev.njzy.purevideo.ui.HomePage
 import dev.njzy.purevideo.ui.PureVideoAppStore
 import dev.njzy.purevideo.ui.computeTargetPlayerWindowSize
+import dev.njzy.purevideo.ui.resolveBrowsePlacementOffsetDp
 
 private val PureVideoObsidianScheme =
     defaultColorScheme(
@@ -69,21 +70,23 @@ fun mainApp(scope: SpatialAppScope) =
                     val cinemaProxy = containers.firstOrNull { it.id == CINEMA_WINDOW_ID }
                     val forceCentered = CinemaWindowHub.preferCenteredBrowse
                     val pref = CinemaWindowHub.browsePlacement
+                    val sourceKind = lib?.s?.kind
+                    val offsetDp = resolveBrowsePlacementOffsetDp(pref, sourceKind)
                     val chosen =
                         if (forceCentered || cinemaProxy == null) {
                             Placement.none()
                         } else {
                             when (pref) {
-                                BrowsePlacementPreference.RIGHT -> Placement.right(cinemaProxy, offset = 28.dp)
-                                BrowsePlacementPreference.LEFT -> Placement.left(cinemaProxy, offset = 28.dp)
-                                BrowsePlacementPreference.BOTTOM -> Placement.bottom(cinemaProxy, offset = 28.dp)
-                                BrowsePlacementPreference.TOP -> Placement.top(cinemaProxy, offset = 28.dp)
+                                BrowsePlacementPreference.RIGHT -> Placement.right(cinemaProxy, offset = offsetDp.dp)
+                                BrowsePlacementPreference.LEFT -> Placement.left(cinemaProxy, offset = offsetDp.dp)
+                                BrowsePlacementPreference.BOTTOM -> Placement.bottom(cinemaProxy, offset = offsetDp.dp)
+                                BrowsePlacementPreference.TOP -> Placement.top(cinemaProxy, offset = offsetDp.dp)
                                 BrowsePlacementPreference.NONE -> Placement.none()
                             }
                         }
                     Log.i(
                         "PureVideoMultiWin",
-                        "Browse placement evaluated: forceCentered=$forceCentered pref=$pref cinemaProxy=${cinemaProxy?.id}:${cinemaProxy?.tag} containers=${containers.map { "${it.id}:${it.tag}" }}",
+                        "Browse placement evaluated: forceCentered=$forceCentered pref=$pref sourceKind=$sourceKind offsetDp=$offsetDp cinemaProxy=${cinemaProxy?.id}:${cinemaProxy?.tag} containers=${containers.map { "${it.id}:${it.tag}" }}",
                     )
                     chosen
                 }

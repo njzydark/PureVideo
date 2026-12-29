@@ -25,6 +25,7 @@ import com.pico.spatial.ui.platform.resize.ContainerResizeRestriction
 import com.pico.spatial.ui.platform.resize.SpatialContainerUtils
 import dev.njzy.purevideo.core.model.CinemaEnvMode
 import dev.njzy.purevideo.core.model.Entry
+import dev.njzy.purevideo.core.model.Kind
 import dev.njzy.purevideo.core.model.PlaybackTarget
 import dev.njzy.purevideo.core.model.SourceInstance
 import kotlin.math.roundToInt
@@ -228,6 +229,26 @@ fun isSameEntryAsActiveTarget(
     if (preferredTitleId.isNotBlank() && current.title?.id != preferredTitleId) return false
     return true
 }
+
+const val DEFAULT_BROWSE_PLACEMENT_OFFSET_DP = 28
+const val BILI_RIGHT_BROWSE_PLACEMENT_OFFSET_DP = 220
+
+/**
+ * Pure JVM spatial clearance policy between the Cinema window and the independent Browse window:
+ * - When Browse is summoned to the RIGHT of Cinema while browsing Bilibili (`Kind.BILI`), widens
+ *   the offset to `220 dp` so the left-floating spatial `Augment` rail on `热门` (`168 dp`) /
+ *   `我的` (`196 dp`) plus its `14 dp` gap never overlaps Cinema's right edge.
+ * - All other sources (Emby/Jellyfin/SMB/WebDAV/Local/Offline) and placements keep `28 dp`.
+ */
+fun resolveBrowsePlacementOffsetDp(
+    placement: BrowsePlacementPreference,
+    sourceKind: Kind?,
+): Int =
+    if (placement == BrowsePlacementPreference.RIGHT && sourceKind == Kind.BILI) {
+        BILI_RIGHT_BROWSE_PLACEMENT_OFFSET_DP
+    } else {
+        DEFAULT_BROWSE_PLACEMENT_OFFSET_DP
+    }
 
 /**
  * Pure JVM guard preventing Emby/Jellyfin Detail Page `ThemeMedia` background music from playing

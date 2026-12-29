@@ -10771,4 +10771,51 @@ class CoreTest {
         tracker.clear("emby-c")
         assertFalse(tracker.isDirty("emby-c"))
     }
+
+    @Test
+    fun browseLeftRailAugmentHeightAndDualWindowRightOffsetAdaptCleanly() {
+        // Invalid / non-positive heights fall back safely to 580dp
+        assertEquals(580f, dev.njzy.purevideo.ui.computeBrowseLeftRailHeightDp(Float.NaN), 0.001f)
+        assertEquals(580f, dev.njzy.purevideo.ui.computeBrowseLeftRailHeightDp(Float.POSITIVE_INFINITY), 0.001f)
+        assertEquals(580f, dev.njzy.purevideo.ui.computeBrowseLeftRailHeightDp(0f), 0.001f)
+        assertEquals(580f, dev.njzy.purevideo.ui.computeBrowseLeftRailHeightDp(-200f), 0.001f)
+
+        // Tracks 80% of Browse window height clamped into [440, 700] dp
+        assertEquals(440f, dev.njzy.purevideo.ui.computeBrowseLeftRailHeightDp(500f), 0.001f)
+        assertEquals(480f, dev.njzy.purevideo.ui.computeBrowseLeftRailHeightDp(600f), 0.001f)
+        assertEquals(576f, dev.njzy.purevideo.ui.computeBrowseLeftRailHeightDp(720f), 0.001f)
+        assertEquals(700f, dev.njzy.purevideo.ui.computeBrowseLeftRailHeightDp(900f), 0.001f)
+        assertEquals(700f, dev.njzy.purevideo.ui.computeBrowseLeftRailHeightDp(1200f), 0.001f)
+
+        // Dual-window right placement widens offset to 220dp ONLY for Bilibili (zero overlap with 196dp left rail)
+        assertEquals(
+            220,
+            dev.njzy.purevideo.ui.resolveBrowsePlacementOffsetDp(
+                dev.njzy.purevideo.ui.BrowsePlacementPreference.RIGHT,
+                Kind.BILI,
+            ),
+        )
+        // Non-Bilibili sources on RIGHT stay at 28dp
+        for (kind in listOf(Kind.EMBY, Kind.JELLYFIN, Kind.SMB, Kind.DAV, Kind.LOCAL, Kind.OFFLINE, null)) {
+            assertEquals(
+                28,
+                dev.njzy.purevideo.ui.resolveBrowsePlacementOffsetDp(
+                    dev.njzy.purevideo.ui.BrowsePlacementPreference.RIGHT,
+                    kind,
+                ),
+            )
+        }
+        // Bilibili on non-RIGHT placements (LEFT/TOP/BOTTOM/NONE) stays at 28dp
+        for (pref in listOf(
+            dev.njzy.purevideo.ui.BrowsePlacementPreference.LEFT,
+            dev.njzy.purevideo.ui.BrowsePlacementPreference.TOP,
+            dev.njzy.purevideo.ui.BrowsePlacementPreference.BOTTOM,
+            dev.njzy.purevideo.ui.BrowsePlacementPreference.NONE,
+        )) {
+            assertEquals(
+                28,
+                dev.njzy.purevideo.ui.resolveBrowsePlacementOffsetDp(pref, Kind.BILI),
+            )
+        }
+    }
 }

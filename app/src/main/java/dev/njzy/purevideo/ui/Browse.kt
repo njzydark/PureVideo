@@ -3071,11 +3071,11 @@ fun Browse(l: Library) {
                 return@BoxWithConstraints
             }
             if (!detail && f.node.id == "me") {
-                BiliPersonalView(l = l, winW = winW)
+                BiliPersonalView(l = l, winW = winW, winH = winH)
                 return@BoxWithConstraints
             }
             if (!detail && f.node.id == "hot") {
-                BiliPopularView(l = l, winW = winW)
+                BiliPopularView(l = l, winW = winW, winH = winH)
                 return@BoxWithConstraints
             }
             if (!detail && f.node.id == "live") {
