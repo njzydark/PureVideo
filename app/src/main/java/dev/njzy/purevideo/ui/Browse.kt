@@ -679,13 +679,13 @@ fun TopNavBar(
             Box(
                 Modifier.height(48.dp)
                     .spatialHoverEffectGroup(switcherGroup)
-                    .silentClick("切换来源") { l.modal("切换来源") }
                     .spatialHoverEffect {
                         animation(tween(durationMillis = 150, easing = FastOutSlowInEasing)) {
                             scale(if (it.isActive) 1.035f else 1f)
                         }
                     }
-                    .frostedGlassIsland(CircleShape, PVColors.navIslandGradient),
+                    .frostedGlassIsland(CircleShape, PVColors.navIslandGradient)
+                    .silentClick("切换来源 · ${sourcePillTitle(s)}") { l.modal("切换来源") },
                 contentAlignment = Alignment.Center,
             ) {
                 Box(
@@ -699,21 +699,16 @@ fun TopNavBar(
                         .background(Color.White.copy(alpha = 0.12f))
                 )
                 Row(
-                    Modifier.padding(start = 15.dp, end = 12.dp),
+                    Modifier.padding(start = 15.dp, end = 11.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Glyph(sourceIcon(s.kind), color = PVColors.textPrimary, size = 16.dp)
-                    PVText(
-                        sourcePillTitle(s),
-                        style =
-                            PicoTheme.typography.titleSmall.copy(
-                                fontSize = 13.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            ),
-                        modifier = Modifier.widthIn(max = 132.dp),
+                    Glyph(sourceIcon(s.kind), color = PVColors.textPrimary, size = 18.5.dp)
+                    Glyph(
+                        icons.KeyboardArrowDown,
+                        color = Color.White.copy(alpha = 0.58f),
+                        size = 14.dp,
                     )
-                    Glyph(icons.KeyboardArrowDown, color = PVColors.textSecondary, size = 16.dp)
                 }
             }
 
