@@ -107,7 +107,7 @@ jobs:
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
-          java-version: 21
+          java-version: 17
 
       - uses: gradle/actions/setup-gradle@v5
 
@@ -219,8 +219,8 @@ jobs:
             --build-cache
             --parallel
             --stacktrace
-            "-Dorg.gradle.jvmargs=-Xms2g -Xmx6g -XX:MetaspaceSize=512m -XX:+UseParallelGC -Dfile.encoding=UTF-8"
-            "-Pkotlin.daemon.jvmargs=-Xms1g -Xmx3g -XX:MetaspaceSize=256m -XX:+UseParallelGC"
+            "-Dorg.gradle.jvmargs=-Xmx6g -XX:+UseParallelGC -Dfile.encoding=UTF-8"
+            "-Pkotlin.daemon.jvmargs=-Xmx3g -XX:+UseParallelGC"
             -Dorg.gradle.vfs.watch=false
           )
           if [ -n "${NDK_PROP:-}" ]; then
@@ -252,8 +252,8 @@ jobs:
             --build-cache \
             --parallel \
             --stacktrace \
-            "-Dorg.gradle.jvmargs=-Xms2g -Xmx6g -XX:MetaspaceSize=512m -XX:+UseParallelGC -Dfile.encoding=UTF-8" \
-            "-Pkotlin.daemon.jvmargs=-Xms1g -Xmx3g -XX:MetaspaceSize=256m -XX:+UseParallelGC" \
+            "-Dorg.gradle.jvmargs=-Xmx6g -XX:+UseParallelGC -Dfile.encoding=UTF-8" \
+            "-Pkotlin.daemon.jvmargs=-Xmx3g -XX:+UseParallelGC" \
             -Dorg.gradle.vfs.watch=false
 
           GRADLE_END="$(date +%s)"
