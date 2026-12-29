@@ -33,17 +33,24 @@ val explicitSelfUpdateProp =
 val enableInAppUpdater =
     explicitSelfUpdateProp ?: releaseSigningProps.containsKey("storeFile")
 val enableDebugInAppUpdater = explicitSelfUpdateProp == true
+val explicitNdkVersion =
+    (project.findProperty("purevideo.ndkVersion") as? String)?.takeIf { it.isNotBlank() }
+val explicitCmakeVersion =
+    (project.findProperty("purevideo.cmakeVersion") as? String)?.takeIf { it.isNotBlank() }
 
 android {
     namespace = "dev.njzy.purevideo"
     compileSdk = 35
+    if (explicitNdkVersion != null) {
+        ndkVersion = explicitNdkVersion
+    }
     // Instrumented tests compile and run against the signed R8 release app so device verification
     // exercises the exact production code path and bundled Mono2Stereo native pipeline.
     testBuildType = "release"
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
-            version = "3.22.1"
+            version = explicitCmakeVersion ?: "3.22.1"
         }
     }
 
