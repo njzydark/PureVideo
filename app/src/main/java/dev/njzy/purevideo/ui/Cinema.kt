@@ -3377,7 +3377,10 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                     .frostedGlassIsland(RoundedCornerShape(20.dp), PVColors.navIslandGradient)
                     .padding(horizontal = 18.dp, vertical = 14.dp)
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = Modifier.widthIn(min = 240.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
                     PVText(
                         "${autoNextCard.countdownTitlePrefix} · ${a.autoNextCountdownSec}s",
                         style = PicoTheme.typography.labelMedium.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
@@ -3392,12 +3395,16 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                         maxLines = 1,
                         modifier = Modifier.widthIn(max = 360.dp),
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Pill("立即播放", icons.PlayArrow, white = true, compact = true) {
-                            a.playAutoNext(autoNextCard)
-                        }
+                    Row(
+                        modifier = Modifier.align(Alignment.End),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Pill("取消", compact = true) {
                             a.dismissAutoNext()
+                        }
+                        Pill("立即播放", icons.PlayArrow, white = true, compact = true) {
+                            a.playAutoNext(autoNextCard)
                         }
                     }
                 }
