@@ -123,6 +123,14 @@ android {
             )
             signingConfigs.findByName("release")?.let { signingConfig = it }
         }
+        create("preview") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".preview"
+            versionNameSuffix = "-preview"
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += listOf("release")
+            buildConfigField("boolean", "IN_APP_UPDATE_ENABLED", "false")
+        }
     }
     sourceSets {
         if (enableInAppUpdater) {
