@@ -26,6 +26,7 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -40,6 +41,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.*
@@ -104,16 +106,16 @@ import java.nio.ByteBuffer
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Request
@@ -127,7 +129,7 @@ private val artMemCache =
 private val artScope =
     CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(12))
 
-private val artInFlight = ConcurrentHashMap<String, Deferred<ImageBitmap?>>()
+private val artInFlight = SharedArtLoads<ImageBitmap?>(artScope)
 
 private val heroTintCache = ConcurrentHashMap<String, Color>()
 
@@ -385,7 +387,7 @@ internal fun rememberHeroAtmosphereColor(s: SourceInstance, url: String): Color 
 private fun decodeArtBitmapWithFallback(
     source: ImageDecoder.Source,
     maxDim: Int,
-    bitmapFactoryFallback: () -> Bitmap?,
+    bitmapFactoryFallback: (BitmapFactory.Options) -> Bitmap?,
 ): Bitmap? {
     val decoded =
         runCatching {
@@ -402,7 +404,17 @@ private fun decodeArtBitmapWithFallback(
                 }
             }
         }.getOrNull()
-    return decoded ?: runCatching { bitmapFactoryFallback() }.getOrNull()
+    return decoded ?: runCatching {
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        bitmapFactoryFallback(options)
+        options.inJustDecodeBounds = false
+        var sample = 1
+        while (options.outWidth / sample > maxDim || options.outHeight / sample > maxDim) {
+            sample *= 2
+        }
+        options.inSampleSize = sample
+        bitmapFactoryFallback(options)
+    }.getOrNull()
 }
 
 private suspend fun loadArtBitmap(
@@ -413,85 +425,93 @@ private suspend fun loadArtBitmap(
 ): ImageBitmap? {
     artMemCache.get(key)?.let { return it }
     if (url.isBlank()) return null
-    val deferred =
-        artInFlight.computeIfAbsent(key) {
-            artScope.async {
-                try {
-                    if (url.startsWith("file:", ignoreCase = true) || url.startsWith("/")) {
-                        val localPath =
-                            if (url.startsWith("file:", ignoreCase = true)) Uri.parse(url).path.orEmpty()
-                            else url
-                        val localFile = File(localPath)
-                        if (!localFile.isFile || localFile.length() <= 0L) return@async null
-                        return@async decodeArtBitmapWithFallback(
-                            source = ImageDecoder.createSource(localFile),
-                            maxDim = 960,
-                        ) {
-                            val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                            BitmapFactory.decodeFile(localFile.absolutePath, options)
-                            options.inJustDecodeBounds = false
-                            var sample = 1
-                            while (options.outWidth / sample > 960 || options.outHeight / sample > 960) {
-                                sample *= 2
-                            }
-                            options.inSampleSize = sample
-                            BitmapFactory.decodeFile(localFile.absolutePath, options)
-                        }
-                            ?.asImageBitmap()
-                            ?.also { artMemCache.put(key, it) }
+    return try {
+        artInFlight.await(key) {
+            artMemCache.get(key)
+                ?: decodeArt(ctx, s, url)?.let { bitmap ->
+                    bitmap.prepareToDraw()
+                    bitmap.asImageBitmap().also { artMemCache.put(key, it) }
+                }
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private suspend fun decodeArt(ctx: Context, s: SourceInstance, url: String): Bitmap? {
+    if (url.startsWith("file:", ignoreCase = true) || url.startsWith("/")) {
+        val localPath =
+            if (url.startsWith("/")) url else Uri.parse(url).path.orEmpty()
+        val localFile = File(localPath)
+        if (!localFile.isFile || localFile.length() <= 0L) return null
+        return decodeArtBitmapWithFallback(ImageDecoder.createSource(localFile), 960) { options ->
+            BitmapFactory.decodeFile(localFile.absolutePath, options)
+        }
+    }
+    val u = safe(url)
+    val headers = if (s.isMediaServer) s.headersForUrl(u) else browser
+    val http = artClient(ctx)
+    val maxDim =
+        when {
+            "1600" in url || "/Backdrop/" in url -> 2048
+            url.endsWith("/maxresdefault.jpg") -> 1280
+            else -> 720
+        }
+    val req =
+        Request.Builder()
+            .url(u)
+            .apply { headers.forEach { (k, v) -> header(k, v) } }
+            .build()
+    for (attempt in 1..3) {
+        try {
+            val bytes = http.newCall(req).readArtwork() ?: return null
+            if (bytes.isNotEmpty()) {
+                decodeArtBitmapWithFallback(
+                    source = ImageDecoder.createSource(ByteBuffer.wrap(bytes)),
+                    maxDim = maxDim,
+                ) { options ->
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+                }?.let { return it }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Retry transient network or decode failures
+        }
+        if (attempt < 3) delay(attempt * 260L)
+    }
+    return null
+}
+
+/** Keeps synchronous OkHttp reads on the bounded artwork dispatcher while cancelling abandoned calls. */
+private suspend fun okhttp3.Call.readArtwork(): ByteArray? =
+    suspendCancellableCoroutine { continuation ->
+        continuation.invokeOnCancellation { cancel() }
+        continuation.resumeWith(
+            runCatching {
+                execute().use { r ->
+                    when (r.code) {
+                        401, 403, 404 -> null
+                        in 200..299 -> r.body?.bytes() ?: byteArrayOf()
+                        else -> throw java.io.IOException("HTTP ${r.code}")
                     }
-                    val u = safe(url)
-                    val headers =
-                        if (s.isMediaServer) s.headersForUrl(u) else browser
-                    val http = artClient(ctx)
-                    val maxDim = if ("1600" in url || "/Backdrop/" in url) 2048 else 720
-                    var attempt = 0
-                    while (attempt < 3) {
-                        attempt++
-                        val result =
-                            runCatching {
-                                val req =
-                                    Request.Builder()
-                                        .url(u)
-                                        .apply { headers.forEach { (k, v) -> header(k, v) } }
-                                        .build()
-                                http.newCall(req).execute().use { r ->
-                                    if (r.code == 404 || r.code == 403 || r.code == 401) {
-                                        return@async null
-                                    }
-                                    if (!r.isSuccessful) throw java.io.IOException("HTTP ${r.code}")
-                                    val bytes = r.body?.bytes() ?: return@use null
-                                    if (bytes.isEmpty()) return@use null
-                                    decodeArtBitmapWithFallback(
-                                        source = ImageDecoder.createSource(ByteBuffer.wrap(bytes)),
-                                        maxDim = maxDim,
-                                    ) {
-                                        val options =
-                                            BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
-                                        options.inJustDecodeBounds = false
-                                        var sample = 1
-                                        while (options.outWidth / sample > maxDim || options.outHeight / sample > maxDim) {
-                                            sample *= 2
-                                        }
-                                        options.inSampleSize = sample
-                                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
-                                    }
-                                        ?.asImageBitmap()
-                                        ?.also { artMemCache.put(key, it) }
-                                }
-                            }
-                        val bmp = result.getOrNull()
-                        if (bmp != null) return@async bmp
-                        if (attempt < 3) delay(attempt * 260L)
-                    }
-                    null
-                } finally {
-                    artInFlight.remove(key)
                 }
             }
-        }
-    return runCatching { deferred.await() }.getOrNull()
+        )
+    }
+
+@Composable
+internal fun rememberArt(s: SourceInstance, url: String): ImageBitmap? {
+    if (url.isBlank()) return null
+    val ctx = LocalContext.current
+    val key = remember(s.id, url) { historyKey(s.id, url) }
+    var image by remember(key) { mutableStateOf(artMemCache.get(key)) }
+    if (image == null) {
+        LaunchedEffect(key) { image = loadArtBitmap(ctx, s, url, key) }
+    }
+    return image
 }
 
 @Composable
@@ -502,20 +522,7 @@ fun Art(
     alignment: Alignment = Alignment.Center,
     wideCard: Boolean = false,
 ) {
-    val ctx = LocalContext.current
-    val key = remember(s.id, url) { historyKey(s.id, url) }
-    val image by
-        produceState<ImageBitmap?>(if (url.isNotBlank()) artMemCache.get(key) else null, key, url) {
-            if (url.isBlank()) {
-                value = null
-                return@produceState
-            }
-            val cached = artMemCache.get(key)
-            value = cached
-            if (cached == null) {
-                value = loadArtBitmap(ctx, s, url, key)
-            }
-        }
+    val image = rememberArt(s, url)
     Box(m.background(PVColors.artPlaceholder), contentAlignment = Alignment.Center) {
         val bmp = image
         if (bmp != null) {
@@ -956,10 +963,9 @@ private fun ExtendedHomeHeroBackdrop(
     e: Entry,
     tintColor: Color,
     height: Dp,
-    scrollOffsetPx: Float,
-    scrollFrac: Float,
+    scrollOffsetPx: State<Float>,
+    scrollFrac: State<Float>,
 ) {
-    val ctx = LocalContext.current
     val lowerTone =
         if (tintColor.alpha > 0.01f) lerp(Color(0xFF08090B), tintColor, 0.54f)
         else Color(0xFF08090B)
@@ -967,8 +973,8 @@ private fun ExtendedHomeHeroBackdrop(
         Modifier.fillMaxWidth()
             .height(height)
             .graphicsLayer {
-                translationY = -scrollOffsetPx * 0.36f
-                alpha = (1f - scrollFrac * 0.96f).coerceIn(0f, 1f)
+                translationY = -scrollOffsetPx.value * 0.36f
+                alpha = (1f - scrollFrac.value * 0.96f).coerceIn(0f, 1f)
                 compositingStrategy = CompositingStrategy.Offscreen
             }
             .drawWithContent {
@@ -992,23 +998,7 @@ private fun ExtendedHomeHeroBackdrop(
             label = "homeHeroBackdropCrossfade",
         ) { cur ->
             val bannerUrl = cur.banner.ifBlank { cur.art }
-            val bannerKey = remember(l.s.id, bannerUrl) { historyKey(l.s.id, bannerUrl) }
-            val loadedBmp by
-                produceState<ImageBitmap?>(
-                    if (bannerUrl.isNotBlank()) artMemCache.get(bannerKey) else null,
-                    bannerKey,
-                    bannerUrl,
-                ) {
-                    if (bannerUrl.isBlank()) {
-                        value = null
-                        return@produceState
-                    }
-                    val cached = artMemCache.get(bannerKey)
-                    value = cached
-                    if (cached == null) {
-                        value = loadArtBitmap(ctx, l.s, bannerUrl, bannerKey)
-                    }
-                }
+            val loadedBmp = rememberArt(l.s, bannerUrl)
             val portraitFallback =
                 shouldUsePortraitHeroLayout(
                     entry = cur,
@@ -1073,25 +1063,7 @@ private fun HeroArtTitle(
     detail: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val ctx = LocalContext.current
-    val key = remember(s.id, logoUrl) { historyKey(s.id, logoUrl) }
-    val logoBmp by
-        produceState<ImageBitmap?>(
-            initialValue = if (logoUrl.isNotBlank()) artMemCache.get(key) else null,
-            key,
-            logoUrl,
-        ) {
-            if (logoUrl.isBlank()) {
-                value = null
-                return@produceState
-            }
-            val cached = artMemCache.get(key)
-            value = cached
-            if (cached == null) {
-                value = loadArtBitmap(ctx, s, logoUrl, key)
-            }
-        }
-    val bmp = logoBmp
+    val bmp = rememberArt(s, logoUrl)
     if (bmp != null) {
         Image(
             bitmap = bmp,
@@ -1340,23 +1312,7 @@ fun Hero(
     val liveOnHover by rememberUpdatedState(onHeroHoverChanged)
 
     val bannerUrl = e.banner.ifBlank { e.art }
-    val bannerKey = remember(l.s.id, bannerUrl) { historyKey(l.s.id, bannerUrl) }
-    val bannerBmp by
-        produceState<ImageBitmap?>(
-            if (bannerUrl.isNotBlank()) artMemCache.get(bannerKey) else null,
-            bannerKey,
-            bannerUrl,
-        ) {
-            if (bannerUrl.isBlank()) {
-                value = null
-                return@produceState
-            }
-            val cached = artMemCache.get(bannerKey)
-            value = cached
-            if (cached == null) {
-                value = loadArtBitmap(ctx, l.s, bannerUrl, bannerKey)
-            }
-        }
+    val bannerBmp = rememberArt(l.s, bannerUrl)
     val portraitFallback =
         shouldUsePortraitHeroLayout(
             entry = e,
@@ -1873,23 +1829,7 @@ fun Hero(
                 label = "heroForegroundCrossfade",
             ) { cur ->
                 val curBannerUrl = cur.banner.ifBlank { cur.art }
-                val curBannerKey = remember(l.s.id, curBannerUrl) { historyKey(l.s.id, curBannerUrl) }
-                val curBmp by
-                    produceState<ImageBitmap?>(
-                        if (curBannerUrl.isNotBlank()) artMemCache.get(curBannerKey) else null,
-                        curBannerKey,
-                        curBannerUrl,
-                    ) {
-                        if (curBannerUrl.isBlank()) {
-                            value = null
-                            return@produceState
-                        }
-                        val cached = artMemCache.get(curBannerKey)
-                        value = cached
-                        if (cached == null) {
-                            value = loadArtBitmap(ctx, l.s, curBannerUrl, curBannerKey)
-                        }
-                    }
+                val curBmp = rememberArt(l.s, curBannerUrl)
                 HeroForeground(
                     cur = cur,
                     usePortraitCard =
@@ -2324,7 +2264,7 @@ fun MediaCard(l: Library, e: Entry, sec: Section, m: Modifier) {
     }
 
     if (l.s.kind == Kind.BILI && e.itemType == "bili_up") {
-        BiliCreatorCard(l, e, m)
+        CreatorCard(l, e, m)
         return
     }
     if (l.s.kind == Kind.BILI && sec.wide && !(l.frame.detail != null && sec.action == "play")) {
@@ -3175,7 +3115,7 @@ fun Browse(l: Library) {
             if (detail) (winH * 0.54f).coerceIn(360.dp, 510.dp)
             else (winH * 0.46f).coerceIn(320.dp, 420.dp)
         val heroSlotHeightPx = with(density) { heroSlotHeightDp.toPx() }.coerceAtLeast(1f)
-        val scrollOffsetPx by
+        val scrollOffsetPx =
             remember(f.scroll, heroSlotHeightPx) {
                 derivedStateOf {
                     when (f.scroll.firstVisibleItemIndex) {
@@ -3185,7 +3125,10 @@ fun Browse(l: Library) {
                     }
                 }
             }
-        val scrollFrac = (scrollOffsetPx / (heroSlotHeightPx * 1.15f)).coerceIn(0f, 1f)
+        val scrollFrac =
+            remember(scrollOffsetPx, heroSlotHeightPx) {
+                derivedStateOf { (scrollOffsetPx.value / (heroSlotHeightPx * 1.15f)).coerceIn(0f, 1f) }
+            }
 
         // Preload next hero backdrop & ClearLogo so carousel crossfades stay 100% instant
         LaunchedEffect(homeHeroes, safeHeroIdx, detail) {
@@ -3202,15 +3145,19 @@ fun Browse(l: Library) {
         }
 
         // Smooth 8.5s auto-rotation with automatic pause on hover, scroll away, manual switch, or overlay
-        val canAutoAdvance =
-            shouldAutoAdvanceHeroCarousel(
-                heroCount = homeHeroes.size,
-                isDetail = detail,
-                isPlayerActive = l.target != null,
-                hasOverlay = l.sheet.isNotEmpty() || l.error.isNotEmpty() || l.navOverflowOpen,
-                isHeroHovered = isHeroHovered,
-                scrollFrac = scrollFrac,
-            )
+        val canAutoAdvance by
+            remember(homeHeroes.size, detail, l, scrollFrac) {
+                derivedStateOf {
+                    shouldAutoAdvanceHeroCarousel(
+                        heroCount = homeHeroes.size,
+                        isDetail = detail,
+                        isPlayerActive = l.target != null,
+                        hasOverlay = l.sheet.isNotEmpty() || l.error.isNotEmpty() || l.navOverflowOpen,
+                        isHeroHovered = isHeroHovered,
+                        scrollFrac = scrollFrac.value,
+                    )
+                }
+            }
         LaunchedEffect(homeHeroes, safeHeroIdx, canAutoAdvance, manualSwitchSeq) {
             if (!canAutoAdvance) return@LaunchedEffect
             delay(if (justManuallySwitched) 12_500L else 8_500L)
@@ -3220,10 +3167,10 @@ fun Browse(l: Library) {
 
         // Layer 1: Adaptive restrained cinema atmosphere wash over PICO OS 6 translucent smoked glass
         if (heroTint.alpha > 0.004f) {
-            val washGain = (1f - 0.56f * scrollFrac).coerceIn(0.30f, 1f)
             Box(
-                Modifier.fillMaxSize()
-                    .background(
+                Modifier.fillMaxSize().drawBehind {
+                    val washGain = (1f - 0.56f * scrollFrac.value).coerceIn(0.30f, 1f)
+                    drawRect(
                         Brush.verticalGradient(
                             0.00f to Color.Transparent,
                             0.36f to heroTint.copy(alpha = 0.16f * washGain),
@@ -3232,6 +3179,7 @@ fun Browse(l: Library) {
                             1.00f to heroTint.copy(alpha = 0.12f * washGain),
                         )
                     )
+                }
             )
         }
 
@@ -3817,62 +3765,54 @@ fun Browse(l: Library) {
                         val displayEntries =
                             if (isReversibleEpisodeSection && detailEpisodesReversed) sec.entries.asReversed()
                             else sec.entries
-                        val slotKeys = buildStableEntrySlotKeys(idx, sec.name, displayEntries)
-                        val keyedEntries = displayEntries.zip(slotKeys)
 
                         when {
                             files && l.fileViewMode == FileViewMode.GRID -> {
                                 val fileCols = computeFileGridColumns(winW.value)
                                 val canOfflineFile = l.s.kind == Kind.SMB || l.s.kind == Kind.DAV
-                                items(
-                                    items = keyedEntries.chunked(fileCols),
-                                    key = { row ->
-                                        buildStableEntryRowKey(idx, sec.name, row.map { it.second })
-                                    },
-                                ) { row ->
-                                    Row(
+                                entryGrid(
+                                    sectionIndex = idx,
+                                    sectionName = sec.name,
+                                    entries = displayEntries,
+                                    columns = fileCols,
+                                    spacing = 14.dp,
+                                    modifier =
                                         Modifier.fillMaxWidth()
                                             .padding(horizontal = 32.dp, vertical = 7.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(14.dp),
-                                    ) {
-                                        row.forEach { (entry, slotKey) ->
-                                            key(slotKey) {
-                                                val fileTask =
-                                                    if (canOfflineFile && !entry.folder) {
-                                                        offlineTasks.firstOrNull {
-                                                            it.sourceId == l.s.id && it.itemId == entry.id
-                                                        }
-                                                    } else null
-                                                FileGridCard(
-                                                    e = entry,
-                                                    modifier = Modifier.weight(1f),
-                                                    offlineTask = fileTask,
-                                                    onDownload =
-                                                        if (canOfflineFile && !entry.folder) {
-                                                            {
-                                                                when (fileTask?.status) {
-                                                                    null -> l.enqueueFileDownload(entry)
-                                                                    OfflineStatus.PAUSED,
-                                                                    OfflineStatus.FAILED -> l.offline.resume(fileTask.taskId)
-                                                                    else -> l.openOfflineDownloads(fileTask.taskId)
-                                                                }
-                                                            }
-                                                        } else null,
-                                                    onClick = { l.open(entry, "play") },
-                                                )
+                                ) { entry ->
+                                    val fileTask =
+                                        if (canOfflineFile && !entry.folder) {
+                                            offlineTasks.firstOrNull {
+                                                it.sourceId == l.s.id && it.itemId == entry.id
                                             }
-                                        }
-                                        repeat(fileCols - row.size) { Spacer(Modifier.weight(1f)) }
-                                    }
+                                        } else null
+                                    FileGridCard(
+                                        e = entry,
+                                        modifier = Modifier.weight(1f),
+                                        offlineTask = fileTask,
+                                        onDownload =
+                                            if (canOfflineFile && !entry.folder) {
+                                                {
+                                                    when (fileTask?.status) {
+                                                        null -> l.enqueueFileDownload(entry)
+                                                        OfflineStatus.PAUSED,
+                                                        OfflineStatus.FAILED -> l.offline.resume(fileTask.taskId)
+                                                        else -> l.openOfflineDownloads(fileTask.taskId)
+                                                    }
+                                                }
+                                            } else null,
+                                        onClick = { l.open(entry, "play") },
+                                    )
                                 }
                             }
 
                             files -> {
+                                val slotKeys = buildStableEntrySlotKeys(idx, sec.name, displayEntries)
                                 val canOfflineFile = l.s.kind == Kind.SMB || l.s.kind == Kind.DAV
                                 itemsIndexed(
-                                    items = keyedEntries,
-                                    key = { _, item -> item.second },
-                                ) { fileIdx, (e, _) ->
+                                    items = displayEntries,
+                                    key = { index, _ -> slotKeys[index] },
+                                ) { fileIdx, e ->
                                     val fileTask =
                                         if (canOfflineFile && !e.folder) {
                                             offlineTasks.firstOrNull {
@@ -3900,6 +3840,7 @@ fun Browse(l: Library) {
                             }
 
                             isDetailParts -> {
+                                val slotKeys = buildStableEntrySlotKeys(idx, sec.name, displayEntries)
                                 item(key = "parts_row:$idx:${sec.name}") {
                                     val rowState = f.horizontal.getOrPut(idx) { LazyListState() }
                                     LaunchedEffect(detailEpisodesReversed) {
@@ -3911,9 +3852,9 @@ fun Browse(l: Library) {
                                         horizontalArrangement = Arrangement.spacedBy(14.dp),
                                     ) {
                                         itemsIndexed(
-                                            items = keyedEntries,
-                                            key = { _, item -> item.second },
-                                        ) { epIdx, (entry, _) ->
+                                            items = displayEntries,
+                                            key = { index, _ -> slotKeys[index] },
+                                        ) { epIdx, entry ->
                                             EpisodeCard(l, entry, epIdx, sec.action)
                                         }
                                     }
@@ -3921,6 +3862,7 @@ fun Browse(l: Library) {
                             }
 
                             sec.name.isNotEmpty() && !sec.grid -> {
+                                val slotKeys = buildStableEntrySlotKeys(idx, sec.name, displayEntries)
                                 item(key = "shelf_row:$idx:${sec.name}") {
                                     val rowState = f.horizontal.getOrPut(idx) { LazyListState() }
                                     LaunchedEffect(detailEpisodesReversed) {
@@ -3931,10 +3873,10 @@ fun Browse(l: Library) {
                                         contentPadding = PaddingValues(horizontal = 38.dp),
                                         horizontalArrangement = Arrangement.spacedBy(16.dp),
                                     ) {
-                                        items(
-                                            items = keyedEntries,
-                                            key = { it.second },
-                                        ) { (entry, _) ->
+                                        itemsIndexed(
+                                            items = displayEntries,
+                                            key = { index, _ -> slotKeys[index] },
+                                        ) { _, entry ->
                                             MediaCard(
                                                 l,
                                                 entry,
@@ -3973,26 +3915,18 @@ fun Browse(l: Library) {
                                                 else -> 4
                                             }
                                     }
-                                items(
-                                    items = keyedEntries.chunked(cols),
-                                    key = { row ->
-                                        buildStableEntryRowKey(idx, sec.name, row.map { it.second })
-                                    },
-                                ) { row ->
-                                    val dimForFilterReload = isBiliPgcIndex && l.busy
-                                    Row(
+                                entryGrid(
+                                    sectionIndex = idx,
+                                    sectionName = sec.name,
+                                    entries = displayEntries,
+                                    columns = cols,
+                                    spacing = 16.dp,
+                                    modifier =
                                         Modifier.fillMaxWidth()
                                             .padding(horizontal = 32.dp, vertical = 9.dp)
-                                            .let { m -> if (dimForFilterReload) m.alpha(0.45f) else m },
-                                        horizontalArrangement = Arrangement.spacedBy(16.dp),
-                                    ) {
-                                        row.forEach { (entry, slotKey) ->
-                                            key(slotKey) {
-                                                MediaCard(l, entry, sec, Modifier.weight(1f))
-                                            }
-                                        }
-                                        repeat(cols - row.size) { Spacer(Modifier.weight(1f)) }
-                                    }
+                                            .let { m -> if (isBiliPgcIndex && l.busy) m.alpha(0.45f) else m },
+                                ) { entry ->
+                                    MediaCard(l, entry, sec, Modifier.weight(1f))
                                 }
                             }
                         }
@@ -5020,5 +4954,41 @@ fun WindowContainerScope.HomePage() {
 
         if (l.sheet != "" || l.error != "") Dialogs(l, local)
     }
+    }
+}
+
+internal fun LazyListScope.entryGrid(
+    sectionIndex: Int,
+    sectionName: String,
+    entries: List<Entry>,
+    columns: Int,
+    spacing: Dp,
+    modifier: Modifier = Modifier.fillMaxWidth(),
+    card: @Composable RowScope.(Entry) -> Unit,
+) {
+    val safeCols = columns.coerceAtLeast(1)
+    val keys = buildStableEntrySlotKeys(sectionIndex, sectionName, entries)
+    items(
+        count = (entries.size + safeCols - 1) / safeCols,
+        key = { row ->
+            val start = row * safeCols
+            buildStableEntryRowKey(
+                sectionIndex,
+                sectionName,
+                keys.subList(start, minOf(start + safeCols, keys.size)),
+            )
+        },
+    ) { row ->
+        Row(modifier, horizontalArrangement = Arrangement.spacedBy(spacing)) {
+            val start = row * safeCols
+            repeat(safeCols) { column ->
+                val index = start + column
+                if (index < entries.size) {
+                    key(keys[index]) { card(entries[index]) }
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
+            }
+        }
     }
 }

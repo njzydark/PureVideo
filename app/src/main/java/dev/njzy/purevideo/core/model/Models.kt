@@ -650,6 +650,7 @@ data class Page(
     val selectedLiveSubAreaId: Int = 0,
     val pgcIndexCondition: BiliPgcIndexCondition? = null,
     val rawViews: List<NavigationNode> = emptyList(),
+    val leftRailItems: List<NavigationNode> = emptyList(),
 )
 
 data class BiliCodecVariant(
