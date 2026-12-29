@@ -4725,7 +4725,7 @@ class CoreTest {
 
     @Test
     fun screenSettingsVisibilityStrictlyIsolates2dAnd3d() {
-        // 1. Pure 2D video: ZERO 3D options in Screen tab, rescue toggle only in Diagnostics
+        // 1. Pure 2D video: ZERO 3D options in Screen tab
         val vis2d =
             resolveScreenSettingsVisibility(
                 isMvcDisc = false,
@@ -4739,7 +4739,6 @@ class CoreTest {
         assertTrue(vis2d.showHdrToneMapInScreenTab)
         assertTrue(vis2d.showPlaybackSpeedControl)
         assertTrue(vis2d.showAssRichRenderToggle)
-        assertTrue(vis2d.showManual3dRescueInDiagnostics)
 
         // 2. 3D MVC Blu-ray: focused 3D controls, ZERO 2D-only HDR/speed/ASS clutter
         val visMvc =
@@ -4755,7 +4754,6 @@ class CoreTest {
         assertFalse(visMvc.showHdrToneMapInScreenTab)
         assertFalse(visMvc.showPlaybackSpeedControl)
         assertFalse(visMvc.showAssRichRenderToggle)
-        assertFalse(visMvc.showManual3dRescueInDiagnostics)
 
         // 3. Auto-detected SDR 3D HSBS: shows 3D controls, hides irrelevant 2D HDR tone-map
         val visSdr3d =
@@ -4768,7 +4766,6 @@ class CoreTest {
             )
         assertTrue(visSdr3d.show3dSectionInScreenTab)
         assertFalse(visSdr3d.showHdrToneMapInScreenTab)
-        assertFalse(visSdr3d.showManual3dRescueInDiagnostics)
 
         // 4. Auto-detected HDR 3D FSBS: keeps both 3D controls and HDR tone-map
         val visHdr3d =
@@ -4781,7 +4778,6 @@ class CoreTest {
             )
         assertTrue(visHdr3d.show3dSectionInScreenTab)
         assertTrue(visHdr3d.showHdrToneMapInScreenTab)
-        assertFalse(visHdr3d.showManual3dRescueInDiagnostics)
     }
 
     @Test
@@ -11422,5 +11418,122 @@ class CoreTest {
         // Invalid target or unlaid-out list returns false safely
         assertFalse(dev.njzy.purevideo.ui.shouldAutoScrollToListItem(-1, visible, 0, 600))
         assertFalse(dev.njzy.purevideo.ui.shouldAutoScrollToListItem(2, emptyList(), 0, 600))
+    }
+
+    @Test
+    fun videoDiagnosticsFormatDecoderFormatBitrateAndPipelineCleanly() {
+        assertEquals("硬解", dev.njzy.purevideo.player.classifyMediaCodecAccelerator("c2.qti.vp9.decoder"))
+        assertEquals("硬解", dev.njzy.purevideo.player.classifyMediaCodecAccelerator("c2.dolby.decoder.hevc"))
+        assertEquals("软解", dev.njzy.purevideo.player.classifyMediaCodecAccelerator("c2.android.av1-dav1d.decoder"))
+        assertEquals("", dev.njzy.purevideo.player.classifyMediaCodecAccelerator("未确认"))
+
+        assertEquals(
+            "c2.qti.vp9.decoder · 硬解",
+            dev.njzy.purevideo.player.formatVideoDecoderDiagnostic("c2.qti.vp9.decoder", true),
+        )
+        assertEquals(
+            "c2.android.av1-dav1d.decoder · 软解",
+            dev.njzy.purevideo.player.formatVideoDecoderDiagnostic("c2.android.av1-dav1d.decoder", false),
+        )
+        assertEquals(
+            "c2.qti.hevc.decoder · 硬解",
+            dev.njzy.purevideo.player.formatVideoDecoderDiagnostic("c2.qti.hevc.decoder", null),
+        )
+        assertEquals("未确认", dev.njzy.purevideo.player.formatVideoDecoderDiagnostic("未确认", null))
+
+        assertEquals(
+            "vp09.02.51.10 · itag 337 · 60 fps",
+            dev.njzy.purevideo.player.formatVideoFormatDiagnostic("vp09.02.51.10", "video/x-vnd.on2.vp9", 337, 60f),
+        )
+        assertEquals(
+            "hev1.2.4.L153.B0 · 24 fps",
+            dev.njzy.purevideo.player.formatVideoFormatDiagnostic("hev1.2.4.L153.B0", "video/hevc", 0, 23.976f),
+        )
+        assertEquals(
+            "hev1.2.4.L153.B0 · 59.94 fps",
+            dev.njzy.purevideo.player.formatVideoFormatDiagnostic("hev1.2.4.L153.B0", "video/hevc", 0, 59.94f),
+        )
+        assertEquals(
+            "HEVC · 帧率未知",
+            dev.njzy.purevideo.player.formatVideoFormatDiagnostic(null, "video/hevc", 0, 0f),
+        )
+        assertEquals("未确认", dev.njzy.purevideo.player.formatVideoFormatDiagnostic(null, null, 0, 0f))
+
+        assertEquals(
+            "20.4 Mbps · 音频 138 kbps",
+            dev.njzy.purevideo.player.formatVideoBitrateDiagnostic(20_435_242L, 138_150L),
+        )
+        assertEquals(
+            "4.5 Mbps",
+            dev.njzy.purevideo.player.formatVideoBitrateDiagnostic(4_543_000L, 0L),
+        )
+        assertEquals(
+            "850 kbps",
+            dev.njzy.purevideo.player.formatVideoBitrateDiagnostic(850_000L, 0L),
+        )
+        assertEquals(
+            "音频 192 kbps",
+            dev.njzy.purevideo.player.formatVideoBitrateDiagnostic(0L, 192_000L),
+        )
+        assertEquals("未确认", dev.njzy.purevideo.player.formatVideoBitrateDiagnostic(0L, 0L))
+
+        assertEquals(
+            "直通 Surface · 2D · 零拷贝 P010",
+            dev.njzy.purevideo.player.formatRenderPipelineDiagnostic(false, "2D", null, false),
+        )
+        assertEquals(
+            "直通 Surface · 2D · 零拷贝 P010（纯黑无损羽化）",
+            dev.njzy.purevideo.player.formatRenderPipelineDiagnostic(false, "2D", null, true),
+        )
+        assertEquals(
+            "Eyes GPU · 2D · RGBA16F",
+            dev.njzy.purevideo.player.formatRenderPipelineDiagnostic(false, "2D", "RGBA16F", false),
+        )
+        assertEquals(
+            "直通 SurfaceView · 2D",
+            dev.njzy.purevideo.player.formatRenderPipelineDiagnostic(true, "2D", null, false),
+        )
+    }
+
+    @Test
+    fun formatLiveControlMeta_preservesBiliStyleAndAvoidsMalformedSuffixOnOtherLiveSources() {
+        // Bilibili live retains original author · area · N人看过 formatting
+        assertEquals(
+            "主播A  ·  影音馆  ·  1.2万人看过",
+            dev.njzy.purevideo.ui.formatLiveControlMeta(
+                sourceKind = Kind.BILI,
+                authorName = "主播A",
+                areaName = "影音馆",
+                subtitle = "1.2万",
+            ),
+        )
+        // Non-Bilibili live sources must NOT append "人看过" or duplicate authorName already in subtitle
+        assertEquals(
+            "NASA Live · 632人正在观看 · 直播中",
+            dev.njzy.purevideo.ui.formatLiveControlMeta(
+                sourceKind = Kind.EMBY,
+                authorName = "NASA Live",
+                areaName = "Live",
+                subtitle = "NASA Live · 632人正在观看 · 直播中",
+            ),
+        )
+        assertEquals(
+            "News Channel  ·  直播中",
+            dev.njzy.purevideo.ui.formatLiveControlMeta(
+                sourceKind = Kind.JELLYFIN,
+                authorName = "News Channel",
+                areaName = "新闻",
+                subtitle = "直播中",
+            ),
+        )
+        assertEquals(
+            "News Channel  ·  新闻",
+            dev.njzy.purevideo.ui.formatLiveControlMeta(
+                sourceKind = Kind.DAV,
+                authorName = "News Channel",
+                areaName = "新闻",
+                subtitle = "",
+            ),
+        )
     }
 }

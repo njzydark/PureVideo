@@ -57,7 +57,11 @@ import dev.njzy.purevideo.core.model.stereoModeDisplayLabel
 import dev.njzy.purevideo.player.ColorMappingMode
 import dev.njzy.purevideo.player.EyesSurfaceFormat
 import dev.njzy.purevideo.player.HdrBadgeKind
+import dev.njzy.purevideo.player.formatRenderPipelineDiagnostic
 import dev.njzy.purevideo.player.formatSpeed
+import dev.njzy.purevideo.player.formatVideoBitrateDiagnostic
+import dev.njzy.purevideo.player.formatVideoDecoderDiagnostic
+import dev.njzy.purevideo.player.formatVideoFormatDiagnostic
 import dev.njzy.purevideo.player.formatVideoResolutionBadge
 import dev.njzy.purevideo.player.tracks
 import androidx.compose.ui.platform.LocalContext
@@ -77,7 +81,6 @@ data class ScreenSettingsVisibility(
     val showHdrToneMapInScreenTab: Boolean,
     val showPlaybackSpeedControl: Boolean,
     val showAssRichRenderToggle: Boolean,
-    val showManual3dRescueInDiagnostics: Boolean,
 )
 
 fun resolveScreenSettingsVisibility(
@@ -95,7 +98,6 @@ fun resolveScreenSettingsVisibility(
         showHdrToneMapInScreenTab = !isMvc3d && (!is3dActive || isHdr),
         showPlaybackSpeedControl = !isMvc3d,
         showAssRichRenderToggle = !isMvc3d,
-        showManual3dRescueInDiagnostics = !is3dContext,
     )
 }
 
@@ -478,14 +480,12 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                             )
                         }
                         val liveMeta =
-                            listOf(
-                                    a.t.item.authorName,
-                                    a.t.item.areaName,
-                                    a.t.item.subtitle.takeIf { it.isNotBlank() }?.let { "${it}人看过" },
-                                )
-                                .filterNotNull()
-                                .filter { it.isNotBlank() }
-                                .joinToString("  ·  ")
+                            formatLiveControlMeta(
+                                sourceKind = a.t.source.kind,
+                                authorName = a.t.item.authorName,
+                                areaName = a.t.item.areaName,
+                                subtitle = a.t.item.subtitle,
+                            )
                         if (liveMeta.isNotBlank()) {
                             PVText(
                                 liveMeta,
@@ -2192,6 +2192,22 @@ fun Adjust(a: Session, offsets: PlayerAugmentOffsets) {
                                     }
                                     DiagnosticRow("片源信息", a.info)
                                     DiagnosticRow(
+                                        "视频格式",
+                                        formatVideoFormatDiagnostic(
+                                            codecs = a.activeVideoCodecs,
+                                            mimeType = a.activeVideoMime,
+                                            fps = a.sourceFps,
+                                        ),
+                                    )
+                                    DiagnosticRow(
+                                        "视频码率",
+                                        formatVideoBitrateDiagnostic(
+                                            videoBitrateBps = a.activeVideoBitrateBps,
+                                            audioBitrateBps = a.activeAudioBitrateBps,
+                                        ),
+                                        accent = a.activeVideoBitrateBps >= 10_000_000L,
+                                    )
+                                    DiagnosticRow(
                                         "HDR 色调映射",
                                         a.toneMapDecision.pipelineLabel,
                                         accent = a.toneMapDecision.useGpuToneMap,
@@ -2202,17 +2218,24 @@ fun Adjust(a: Session, offsets: PlayerAugmentOffsets) {
                                         accent = !a.isLocalPlayback && a.speedBps >= 1024L * 1024L,
                                     )
                                     DiagnosticRow(
-                                        "渲染后端",
-                                        run {
-                                            val fmtTag =
-                                                a.eyesSurfaceFormat?.label
-                                                    ?: if (p.pureBlack && p.feather > 0 && a.hdrColor.isHdr)
-                                                        "零拷贝 P010 直出（纯黑无损羽化）"
-                                                    else "零拷贝 P010 直出"
-                                            "VideoComponent · ${stereoModeDisplayLabel(p.mode)} · $fmtTag"
-                                        },
+                                        "渲染管线",
+                                        formatRenderPipelineDiagnostic(
+                                            isNativeSurface = p.native,
+                                            stereoModeLabel = stereoModeDisplayLabel(p.mode),
+                                            eyesSurfaceFormatLabel = a.eyesSurfaceFormat?.label,
+                                            pureBlackZeroCopyFeather = p.pureBlack && p.feather > 0 && a.hdrColor.isHdr,
+                                        ),
                                     )
-                                    DiagnosticRow("视频解码", a.vd)
+                                    DiagnosticRow(
+                                        "视频解码",
+                                        formatVideoDecoderDiagnostic(a.vd, a.vdHardwareAccelerated),
+                                        accent = a.vdHardwareAccelerated == true,
+                                    )
+                                    DiagnosticRow(
+                                        "累计丢帧",
+                                        "${a.droppedVideoFrames} 帧",
+                                        accent = a.droppedVideoFrames > 0L,
+                                    )
                                     DiagnosticRow("音频解码", a.ad)
                                     DiagnosticRow("音频输出", a.pcm)
                                     DiagnosticRow("空间音频", a.spatialDiag)
@@ -2235,91 +2258,6 @@ fun Adjust(a: Session, offsets: PlayerAugmentOffsets) {
                                 color = PVColors.textMuted,
                                 maxLines = 2,
                             )
-
-                            // Discreet rescue toggle at bottom of Diagnostics ONLY for untagged 2D files
-                            val diagVis =
-                                resolveScreenSettingsVisibility(
-                                    isMvcDisc = t.title?.stereo == true,
-                                    isMvc3d = a.isMvc3d,
-                                    stereoMode = p.mode,
-                                    detected3dFromMetadata = a.autoStereo.detectedFromMetadata,
-                                    isHdr = a.hdrColor.isHdr,
-                                )
-                            if (diagVis.showManual3dRescueInDiagnostics) {
-                                var rescueExpanded by remember(t.key) { mutableStateOf(false) }
-                                HairlineHorizontalDivider()
-                                val rescueGroup = remember { SpatialHoverEffectGroup.obtain() }
-                                val rescueShape = RoundedCornerShape(10.dp)
-                                Box(
-                                    Modifier.fillMaxWidth()
-                                        .spatialHoverEffectGroup(rescueGroup)
-                                        .silentClick("手动切换 3D 格式（仅无标签片源）") {
-                                            rescueExpanded = !rescueExpanded
-                                            a.touch()
-                                        }
-                                ) {
-                                    Box(
-                                        Modifier.matchParentSize()
-                                            .spatialHoverEffect {
-                                                animation(
-                                                    tween(durationMillis = 120, easing = FastOutSlowInEasing)
-                                                ) {
-                                                    alpha(if (it.isActive) 1f else 0f)
-                                                }
-                                            }
-                                            .clip(rescueShape)
-                                            .background(Color.White.copy(alpha = 0.08f))
-                                    )
-                                    Row(
-                                        Modifier.fillMaxWidth()
-                                            .padding(horizontal = 4.dp, vertical = 6.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                    ) {
-                                        PVText(
-                                            "手动切换 3D 格式（仅无标签片源）",
-                                            style =
-                                                PicoTheme.typography.bodySmall.copy(
-                                                    fontSize = 12.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                ),
-                                            color = PVColors.textTertiary,
-                                        )
-                                        Glyph(
-                                            if (rescueExpanded) PVIcons.ChevronUp else PVIcons.ChevronDown,
-                                            color = PVColors.textMuted,
-                                            size = 15.dp,
-                                        )
-                                    }
-                                }
-                                if (rescueExpanded) {
-                                    val opts = NON_MVC_STEREO_LAYOUT_OPTIONS.drop(1) // HSBS, FSBS, HOU, FOU
-                                    val r1 = opts.take(2)
-                                    val r2 = opts.drop(2)
-                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        ObsidianSegmentedControl(
-                                            options = r1.map { it.label },
-                                            selectedIndex = r1.indexOfFirst { it.modeKey == p.mode },
-                                            onSelect = { idx ->
-                                                a.userSelectedStereoMode = true
-                                                a.p = a.p.copy(mode = r1[idx].modeKey, swap = false)
-                                                a.panel = "银幕"
-                                                a.touch()
-                                            },
-                                        )
-                                        ObsidianSegmentedControl(
-                                            options = r2.map { it.label },
-                                            selectedIndex = r2.indexOfFirst { it.modeKey == p.mode },
-                                            onSelect = { idx ->
-                                                a.userSelectedStereoMode = true
-                                                a.p = a.p.copy(mode = r2[idx].modeKey, swap = false)
-                                                a.panel = "银幕"
-                                                a.touch()
-                                            },
-                                        )
-                                    }
-                                }
-                            }
                         }
                     }
                 }
@@ -2327,4 +2265,34 @@ fun Adjust(a: Session, offsets: PlayerAugmentOffsets) {
             }
         }
     }
+}
+
+/**
+ * Pure JVM formatter for the live cinema bottom bar metadata line beside the red `LIVE` badge:
+ * - Bilibili live rooms store bare viewer counts in `subtitle`, so append `"人看过"`.
+ * - Other live sources already format descriptive subtitles, so avoid duplicating `authorName`
+ *   or appending a Bilibili-only `"人看过"` suffix.
+ */
+internal fun formatLiveControlMeta(
+    sourceKind: Kind,
+    authorName: String,
+    areaName: String,
+    subtitle: String,
+): String {
+    val parts =
+        if (sourceKind == Kind.BILI) {
+            listOf(
+                authorName,
+                areaName,
+                subtitle.takeIf { it.isNotBlank() }?.let { "${it}人看过" },
+            )
+        } else {
+            val cleanSub = subtitle.trim()
+            val cleanAuthor = authorName.trim()
+            listOf(
+                cleanAuthor.takeIf { it.isNotBlank() && !cleanSub.contains(it, ignoreCase = true) },
+                cleanSub.ifBlank { areaName.trim() },
+            )
+        }
+    return parts.filterNotNull().map { it.trim() }.filter { it.isNotBlank() }.joinToString("  ·  ")
 }

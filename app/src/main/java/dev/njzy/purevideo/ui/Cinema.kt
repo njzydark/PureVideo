@@ -291,6 +291,12 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
     private var decodedColorRange = Format.NO_VALUE
     private var codecToneMappedToSdr = false
     var vd by mutableStateOf("未确认")
+    var vdHardwareAccelerated by mutableStateOf<Boolean?>(null)
+    var droppedVideoFrames by mutableLongStateOf(0L)
+    var activeVideoCodecs by mutableStateOf("")
+    var activeVideoMime by mutableStateOf("")
+    var activeVideoBitrateBps by mutableLongStateOf(0L)
+    var activeAudioBitrateBps by mutableLongStateOf(0L)
     var ad by mutableStateOf("未确认")
     var pcm by mutableStateOf("未确认")
     var spatialDiag by mutableStateOf("未确认")
@@ -417,6 +423,14 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         decodedH = resolutionTracker.decodedH
     }
 
+    private fun seededVideoBitrateBps(): Long =
+        t.activeVideoOption?.bandwidth?.takeIf { it > 0L }
+            ?: t.item.versionSpec?.bitrateBps?.takeIf { it > 0L }
+            ?: 0L
+
+    private fun seededAudioBitrateBps(): Long =
+        t.activeAudioOption?.bandwidth?.takeIf { it > 0L } ?: 0L
+
     fun resetVideoStreamMetrics(seedSourceW: Int = 0, seedSourceH: Int = 0) {
         lastVideoFormat = null
         decodedColorSpace = Format.NO_VALUE
@@ -424,6 +438,12 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         decodedColorRange = Format.NO_VALUE
         codecToneMappedToSdr = false
         sourceFps = 0f
+        vdHardwareAccelerated = null
+        droppedVideoFrames = 0L
+        activeVideoCodecs = ""
+        activeVideoMime = ""
+        activeVideoBitrateBps = seededVideoBitrateBps()
+        activeAudioBitrateBps = seededAudioBitrateBps()
         resolutionTracker.reset(seedSourceW, seedSourceH)
         syncResolutionStateFromTracker()
         info = resolutionTracker.sourceInfo("未确认")
@@ -444,6 +464,21 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         }
         syncResolutionStateFromTracker()
         val f = fmt ?: lastVideoFormat
+        if (f != null) {
+            if (!f.codecs.isNullOrBlank()) activeVideoCodecs = f.codecs.orEmpty()
+            if (!f.sampleMimeType.isNullOrBlank()) activeVideoMime = f.sampleMimeType.orEmpty()
+            val fmtBr =
+                f.averageBitrate.takeIf { it > 0 }?.toLong()
+                    ?: f.peakBitrate.takeIf { it > 0 }?.toLong()
+                    ?: 0L
+            if (fmtBr > 0L) activeVideoBitrateBps = fmtBr
+        }
+        if (activeVideoBitrateBps <= 0L) {
+            activeVideoBitrateBps = seededVideoBitrateBps()
+        }
+        if (activeAudioBitrateBps <= 0L) {
+            activeAudioBitrateBps = seededAudioBitrateBps()
+        }
         val fps =
             when {
                 f != null && f.frameRate.isFinite() && f.frameRate > 0f -> f.frameRate
@@ -1970,6 +2005,44 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                     initializationDurationMs: Long,
                 ) {
                     vd = decoderName
+                    val isHw =
+                        runCatching {
+                            android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS)
+                                .codecInfos
+                                ?.firstOrNull { !it.isEncoder && it.name.equals(decoderName, ignoreCase = true) }
+                                ?.let { it.isHardwareAccelerated && !it.isSoftwareOnly }
+                        }.getOrNull()
+                    vdHardwareAccelerated = isHw
+                    runCatching {
+                        val vf = player.videoFormat
+                        val renderPath = eyesSurfaceFormat?.label?.let { "Eyes($it)" } ?: "DirectSurface"
+                        android.util.Log.i(
+                            "PureVideoPerf",
+                            "videoDecoder=${formatVideoDecoderDiagnostic(decoderName, isHw)} mime=${vf?.sampleMimeType.orEmpty()} " +
+                                "codecs=${vf?.codecs.orEmpty()} size=${vf?.width ?: 0}x${vf?.height ?: 0} " +
+                                "fps=${vf?.frameRate ?: 0f} renderPath=$renderPath initMs=$initializationDurationMs",
+                        )
+                    }
+                }
+
+                override fun onDroppedVideoFrames(
+                    eventTime: AnalyticsListener.EventTime,
+                    droppedFrames: Int,
+                    elapsedMs: Long,
+                ) {
+                    if (droppedFrames > 0) {
+                        droppedVideoFrames += droppedFrames.toLong()
+                    }
+                    runCatching {
+                        val bufMs = (player.bufferedPosition - player.currentPosition).coerceAtLeast(0L)
+                        val renderPath = eyesSurfaceFormat?.label?.let { "Eyes($it)" } ?: "DirectSurface"
+                        android.util.Log.w(
+                            "PureVideoPerf",
+                            "droppedFrames=$droppedFrames totalDropped=$droppedVideoFrames elapsedMs=$elapsedMs " +
+                                "decoder=${formatVideoDecoderDiagnostic(vd, vdHardwareAccelerated)} " +
+                                "fps=$sourceFps renderPath=$renderPath posMs=${player.currentPosition} bufAheadMs=$bufMs",
+                        )
+                    }
                 }
 
                 override fun onVideoInputFormatChanged(
@@ -1978,6 +2051,18 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                     decoderReuseEvaluation: DecoderReuseEvaluation?,
                 ) {
                     refreshVideoColorFromFormat(format)
+                }
+
+                override fun onAudioInputFormatChanged(
+                    eventTime: AnalyticsListener.EventTime,
+                    format: Format,
+                    decoderReuseEvaluation: DecoderReuseEvaluation?,
+                ) {
+                    val abr =
+                        format.averageBitrate.takeIf { it > 0 }?.toLong()
+                            ?: format.peakBitrate.takeIf { it > 0 }?.toLong()
+                            ?: 0L
+                    if (abr > 0L) activeAudioBitrateBps = abr
                 }
 
                 override fun onAudioTrackInitialized(
@@ -2056,6 +2141,22 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                             ?: player.videoFormat
                     if (selectedVideoFmt != null) {
                         refreshVideoColorFromFormat(selectedVideoFmt)
+                    }
+                    val selectedAudioFmt =
+                        tracks.groups
+                            .firstOrNull { it.type == C.TRACK_TYPE_AUDIO && it.isSelected }
+                            ?.let { g ->
+                                (0 until g.length).firstOrNull { g.isTrackSelected(it) }?.let {
+                                    g.getTrackFormat(it)
+                                }
+                            }
+                            ?: player.audioFormat
+                    val selectedAudioBr =
+                        selectedAudioFmt?.averageBitrate?.takeIf { it > 0 }?.toLong()
+                            ?: selectedAudioFmt?.peakBitrate?.takeIf { it > 0 }?.toLong()
+                            ?: 0L
+                    if (selectedAudioBr > 0L) {
+                        activeAudioBitrateBps = selectedAudioBr
                     }
                     if (
                         p.text == "off" &&
