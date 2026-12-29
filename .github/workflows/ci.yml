@@ -117,7 +117,7 @@ jobs:
           yes | "$SDKMANAGER" --licenses >/dev/null || true
           "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
 
-      - name: Install NDK 27 & CMake 3.22.1 (PR Debug APK)
+      - name: Install NDK 27 & CMake 3.22.1 (PR Preview APK)
         if: github.event_name == 'pull_request'
         run: |
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
@@ -131,9 +131,10 @@ jobs:
 
       - name: Verify Vibe Lab compliance (keyless merged manifests have zero REQUEST_INSTALL_PACKAGES)
         run: |
-          ./gradlew :app:processDebugManifest :app:processReleaseManifest --stacktrace
+          ./gradlew :app:processDebugManifest :app:processPreviewManifest :app:processReleaseManifest --stacktrace
           for MANIFEST in \
             app/build/intermediates/merged_manifests/debug/processDebugManifest/AndroidManifest.xml \
+            app/build/intermediates/merged_manifests/preview/processPreviewManifest/AndroidManifest.xml \
             app/build/intermediates/merged_manifests/release/processReleaseManifest/AndroidManifest.xml; do
             if [ ! -f "${MANIFEST}" ]; then
               echo "::error::Merged manifest not found at ${MANIFEST}"
@@ -150,28 +151,73 @@ jobs:
             echo "COMPLIANCE_OK: ${MANIFEST} has 0 REQUEST_INSTALL_PACKAGES & 0 update FileProvider."
           done
 
-      - name: Build PR Debug APK
+      - name: Build & verify PR Preview APK (Release-grade R8, non-debuggable)
         if: github.event_name == 'pull_request'
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          ./gradlew :app:assembleDebug --stacktrace
-          APK="app/build/outputs/apk/debug/app-debug.apk"
+          ./gradlew :app:assemblePreview --stacktrace
+          APK="app/build/outputs/apk/preview/app-preview.apk"
           if [ ! -f "${APK}" ]; then
-            echo "::error::Debug APK not found at ${APK}."
+            echo "::error::Preview APK not found at ${APK}."
             exit 1
           fi
 
           BT="${ANDROID_HOME}/build-tools/35.0.0"
+          NDK_READELF="$(find "${ANDROID_HOME}/ndk" -name 'llvm-readelf' | sort -V | tail -n 1)"
+          if [ -z "${NDK_READELF}" ] || [ ! -x "${NDK_READELF}" ]; then
+            echo "::error::llvm-readelf not found under ${ANDROID_HOME}/ndk."
+            exit 1
+          fi
+
+          BADGING="$("${BT}/aapt2" dump badging "${APK}")"
+          echo "${BADGING}" | head -n 5
+          if ! grep -q "package: name='dev.njzy.purevideo.preview'" <<< "${BADGING}"; then
+            echo "::error::Preview APK package name mismatch (expected dev.njzy.purevideo.preview)."
+            exit 1
+          fi
+          if grep -q "application-debuggable" <<< "${BADGING}"; then
+            echo "::error::Preview APK must NOT be application-debuggable."
+            exit 1
+          fi
+          echo "BADGING_OK: package=dev.njzy.purevideo.preview, non-debuggable."
+
           if "${BT}/aapt2" dump permissions "${APK}" | grep -q "REQUEST_INSTALL_PACKAGES"; then
-            echo "::error::Compliance failure: default PR Debug APK must NOT declare REQUEST_INSTALL_PACKAGES."
+            echo "::error::Compliance failure: PR Preview APK must NOT declare REQUEST_INSTALL_PACKAGES."
             exit 1
           fi
           echo "COMPLIANCE_OK: ${APK} has 0 REQUEST_INSTALL_PACKAGES."
 
+          "${BT}/apksigner" verify --verbose --min-sdk-version 35 "${APK}"
+          echo "APKSIGNER_OK: verified for minSdk 35."
+
+          "${BT}/zipalign" -c -P 16 4 "${APK}"
+          echo "ZIPALIGN_16K_OK: PASS."
+
+          TMPD="$(mktemp -d)"
+          trap 'rm -rf "${TMPD}"' EXIT
+          unzip -q "${APK}" 'lib/arm64-v8a/*.so' -d "${TMPD}"
+          SO_COUNT=0
+          for so in "${TMPD}"/lib/arm64-v8a/*.so; do
+            SO_COUNT=$((SO_COUNT + 1))
+            aligns="$("${NDK_READELF}" -l "${so}" | awk '/LOAD/{print $NF}' | tr '\n' ' ')"
+            echo "$(basename "${so}"): LOAD_ALIGN=${aligns}"
+            for a in ${aligns}; do
+              if [ "${a}" != "0x4000" ] && [ "${a}" != "0x10000" ]; then
+                echo "::error::$(basename "${so}") has non-16KiB PT_LOAD align: ${a}"
+                exit 1
+              fi
+            done
+          done
+          if [ "${SO_COUNT}" -eq 0 ]; then
+            echo "::error::No arm64-v8a .so libraries found in ${APK}."
+            exit 1
+          fi
+          echo "ELF_16K_OK: ${SO_COUNT} libraries verified."
+
           SHORT_SHA="${PR_HEAD_SHA:0:7}"
-          OUT_NAME="PureVideo-pr-${PR_NUMBER}-${SHORT_SHA}-debug.apk"
+          OUT_NAME="PureVideo-pr-${PR_NUMBER}-${SHORT_SHA}-preview.apk"
           mkdir -p dist-pr
           cp "${APK}" "dist-pr/${OUT_NAME}"
           (cd dist-pr && sha256sum "${OUT_NAME}" > SHA256SUMS.txt)
@@ -179,19 +225,22 @@ jobs:
           APK_SIZE="$(stat -c%s "dist-pr/${OUT_NAME}")"
           SHA256="$(awk '{print $1}' dist-pr/SHA256SUMS.txt)"
           {
-            echo "### PureVideo PR #${PR_NUMBER} Debug APK"
+            echo "### PureVideo PR #${PR_NUMBER} Preview APK"
             echo "- File: \`${OUT_NAME}\`"
-            echo "- Package: \`dev.njzy.purevideo.debug\`（可与正式版 \`dev.njzy.purevideo\` 共存，互不影响数据）"
+            echo "- Performance: Release 同级性能（R8 代码优化 + 非 debuggable）"
+            echo "- Package: \`dev.njzy.purevideo.preview\`（应用名 \`PureVideo Preview\`，可与正式版 \`dev.njzy.purevideo\` 共存，互不影响数据）"
+            echo "- Signing: Debug 测试签名（免私钥；跨 CI run 覆盖安装如遇签名不一致，先卸载旧版 \`dev.njzy.purevideo.preview\` 再安装即可）"
+            echo "- Alignment: 16 KiB ZIP + ${SO_COUNT} 个 \`arm64-v8a\` \`.so\` ELF \`PT_LOAD\` 全检通过"
             echo "- Size: \`${APK_SIZE}\` bytes"
             echo "- SHA-256: \`${SHA256}\`"
             echo "- Install: \`adb install -r ${OUT_NAME}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload PR Debug APK artifact
+      - name: Upload PR Preview APK artifact
         if: github.event_name == 'pull_request'
         uses: actions/upload-artifact@v4
         with:
-          name: PureVideo-pr-${{ github.event.pull_request.number }}-debug-apk
+          name: PureVideo-pr-${{ github.event.pull_request.number }}-preview-apk
           path: |
             dist-pr/*.apk
             dist-pr/SHA256SUMS.txt

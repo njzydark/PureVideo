@@ -12,6 +12,9 @@ PureVideo **`v1.0.52`** 的离线构建测试、16 KiB（全部 15 个 `.so`）�
 # 1. 运行全量 Release JVM 单元测试（255 项：CoreTest 184 + BiliHighBitrateStreamingTest 16 + CinemaMultiWindowTest 16 + SpatialOnboardingTest 6 + SmbServerRootTest 5 + UpdatePolicyTest 28）并编译 R8 Release APK
 ./gradlew :app:testReleaseUnitTest :app:assembleRelease --offline
 
+# 1b. 免私钥构建与正式版同级性能的 Preview 预览包（R8 优化 + 非 debuggable + 包名 dev.njzy.purevideo.preview）
+./gradlew :app:assemblePreview --offline
+
 # 2. 执行完整发布验证门禁（Release CoreTest + aapt2 + apksigner v3 + zipalign 16 KiB + 全部 15 个 .so ELF 0x4000）
 bash scripts/verify_release.sh
 ```
@@ -94,7 +97,7 @@ bash scripts/cleanup_emulator.sh
 
 | 工作流 | 触发条件 | 自动化任务 |
 | --- | --- | --- |
-| **`ci.yml`** | `push` 至 `main` 或 `pull_request`（按改动路径自动过滤） | 仅改 `website/**` 时执行官网 `typecheck + build`（PR 额外上传 `website-dist` 产物，绝不触碰线上 Pages）；仅改 Android/Gradle 时执行 `:app:testDebugUnitTest` 与 **Vibe Lab 无私钥合规门禁**（校验无私钥 Debug/Release 合并清单 0 项 `REQUEST_INSTALL_PACKAGES` 与 `update.fileprovider`），并在 **PR 时额外构建并上传可共存的 Debug 测试包** `PureVideo-pr-<N>-<SHA>-debug.apk`（包名 `dev.njzy.purevideo.debug`，保留 14 天，不触碰正式签名与 Release） |
+| **`ci.yml`** | `push` 至 `main` 或 `pull_request`（按改动路径自动过滤） | 仅改 `website/**` 时执行官网 `typecheck + build`（PR 额外上传 `website-dist` 产物，绝不触碰线上 Pages）；仅改 Android/Gradle 时执行 `:app:testDebugUnitTest` 与 **Vibe Lab 无私钥合规门禁**（校验无私钥 Debug/Preview/Release 三份合并清单 0 项 `REQUEST_INSTALL_PACKAGES` 与 `update.fileprovider`），并在 **PR 时额外构建并上传 Release 同级性能、可共存的 Preview 测试包** `PureVideo-pr-<N>-<SHA>-preview.apk`（包名 `dev.njzy.purevideo.preview`、R8 优化 + 非 debuggable + 16 KiB 全检 + 测试签名，保留 14 天，不触碰正式签名与 Release） |
 | **`pages.yml`** | `push` 至 `main`（改动 `website/**` 或自身）、`release: published` 或手动触发 | 构建 `website/dist` 静态产物，同步拉取最新 GitHub Release 及近 10 个稳定版生成 `website/dist/latest.json` 并部署至 GitHub Pages |
 | **`release.yml`** | 推送 `v*` 标签或 `workflow_dispatch` | 强制校验 4 项签名 Secrets（`PUREVIDEO_KEYSTORE_BASE64`、`PUREVIDEO_STORE_PASSWORD`、`PUREVIDEO_KEY_ALIAS`、`PUREVIDEO_KEY_PASSWORD`，缺失拒绝构建未签名包）→ 安装 SDK 35 + NDK `27.0.12077973` + CMake `3.22.1` → 运行 `:app:testReleaseUnitTest :app:assembleRelease -Ppurevideo.selfUpdate=true` → 严格校验 **自更新权限门禁 + v3 签名 + 16 KiB ZIP + 全部 `.so` `PT_LOAD 0x4000`** → 生成 `PureVideo-v<VER>-arm64-v8a.apk` 与 `SHA256SUMS.txt` 并发布 GitHub Release（无论成败自动清理临时签名文件） |
 
