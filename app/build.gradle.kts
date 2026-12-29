@@ -153,6 +153,7 @@ android {
     }
     kotlinOptions {
         jvmTarget = "11"
+        freeCompilerArgs += listOf("-Xbackend-threads=0")
     }
     buildFeatures {
         compose = true

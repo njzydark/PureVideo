@@ -110,8 +110,13 @@ jobs:
           java-version: 17
 
       - uses: gradle/actions/setup-gradle@v5
+        with:
+          # Allow same-repo PRs to save isolated PR-scoped build caches (including compile & R8)
+          # while keeping fork PRs strictly read-only.
+          cache-read-only: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
 
       - name: Ensure Android SDK, NDK & CMake (reuse preinstalled)
+        id: sdk
         env:
           NEED_NATIVE: ${{ github.event_name == 'pull_request' }}
         run: |
@@ -119,6 +124,7 @@ jobs:
           STEP_START="$(date +%s)"
           MISSING=()
 
+          echo "Runner host: $(nproc) vCPU | $(awk -F: '/model name/{print $2; exit}' /proc/cpuinfo | xargs) | $(free -h | awk '/^Mem:/{print $2 " RAM"}')"
           echo "Preinstalled Android SDK inventory:"
           echo "  platforms:   $(ls -1 "${ANDROID_HOME}/platforms" 2>/dev/null | tr '\n' ' ' || true)"
           echo "  build-tools: $(ls -1 "${ANDROID_HOME}/build-tools" 2>/dev/null | tr '\n' ' ' || true)"
@@ -195,9 +201,20 @@ jobs:
             echo "CMAKE_PROP=${CMAKE_PROP}"
             echo "SELECTED_NDK=${SELECTED_NDK}"
           } >> "$GITHUB_ENV"
+          {
+            echo "ndk=${SELECTED_NDK:-none}"
+            echo "cmake=${SELECTED_CMAKE:-3.22.1}"
+          } >> "$GITHUB_OUTPUT"
 
           STEP_END="$(date +%s)"
           echo "SDK/NDK/CMake preparation finished in $((STEP_END - STEP_START))s"
+
+      - name: Cache native CMake configuration (.cxx)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache@v6
+        with:
+          path: app/.cxx
+          key: cxx-${{ runner.os }}-${{ steps.sdk.outputs.ndk }}-${{ steps.sdk.outputs.cmake }}-${{ hashFiles('app/src/main/cpp/**', 'app/build.gradle.kts') }}
 
       - name: Run preview unit tests, build manifests & PR Preview APK
         if: github.event_name == 'pull_request'
