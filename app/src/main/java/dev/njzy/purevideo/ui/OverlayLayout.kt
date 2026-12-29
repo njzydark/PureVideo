@@ -210,22 +210,24 @@ fun computeSideWingYawDegrees(videoWidthDp: Float): Float {
 }
 
 /**
- * Computes the shared dynamic height (dp) for left and right spatial wings so both wings scale
- * naturally in proportion with the current cinema screen height instead of looking stubby on large
- * screens:
- * - Widescreen (`videoWidthDp >= 760 dp`): tracks **`84%`** of `videoHeightDp`, clamped gently to
- *   `[440, 840] dp` (e.g. `1280×720` -> `605 dp`, `1600×900` -> `756 dp`, `1600×670` (2.39:1) ->
- *   `563 dp`, `1920×1080` -> `840 dp`), leaving graceful symmetric top/bottom breathing margin.
- * - Narrow / portrait (`videoWidthDp < 760 dp`): smoothly blends height ratio (`84% -> 74%`),
- *   ceiling (`840 -> 680 dp`), and floor (`440 -> 320 dp`) while always reserving `>= 24 dp`
- *   vertical clearance inside the video bottom edge so wings never collide with the wider
- *   `600..640 dp` bottom control bar.
+ * Computes the shared dynamic height (dp) for left and right spatial wings so both wings offer
+ * generous vertical reading space for Bilibili details/playlists and comments:
+ * - Widescreen (`videoWidthDp >= 760 dp`): because the bottom control capsule (`<= 704 dp`) sits
+ *   strictly inside the video width with zero horizontal overlap against side wings, wings track
+ *   **`100%`** of `videoHeightDp` clamped to **`[680, 920] dp`** with NO artificial video-height
+ *   clearance cap — allowing wings on compact 16:9 (`960×540`, `1100×619`) or 2.39:1 Cinemascope
+ *   (`1280×535`, `1600×670`) windows to extend cleanly above/below the screen at `680 dp`, while
+ *   default `1600×900` reaches `900 dp` and `1920×1080` caps gracefully at `920 dp`.
+ * - Narrow / portrait (`videoWidthDp < 760 dp`): smoothly transitions height fraction (`1.00 -> 0.80`),
+ *   ceiling (`920 -> 740 dp`), floor (`680 -> 320 dp`), and bottom-bar clearance cap
+ *   (`videoHeightDp - 48 dp` at full narrow) so 9:16 portrait windows keep `>= 24 dp` bottom inset
+ *   and never collide with the wider `600..640 dp` bottom control bar.
  */
 fun computeSideWingHeightDp(
     videoHeightDp: Float,
     videoWidthDp: Float = 1600f,
 ): Float {
-    if (!videoHeightDp.isFinite() || videoHeightDp <= 0f) return 440f
+    if (!videoHeightDp.isFinite() || videoHeightDp <= 0f) return 680f
     val safeW =
         when {
             videoWidthDp.isNaN() || videoWidthDp <= 0f -> 400f
@@ -233,13 +235,18 @@ fun computeSideWingHeightDp(
             else -> videoWidthDp
         }
     val narrowFactor = ((760f - safeW) / (760f - 650f)).coerceIn(0f, 1f)
-    val heightFraction = 0.84f - 0.10f * narrowFactor
-    val maxHeight = 840f - 160f * narrowFactor
-    val minHeight = 440f - 120f * narrowFactor
-    val clearanceInset = 44f + 4f * narrowFactor
-    val clearanceCap = (videoHeightDp - clearanceInset).coerceAtLeast(minHeight)
-    val effectiveMax = min(maxHeight, clearanceCap)
+    val heightFraction = 1.00f - 0.20f * narrowFactor
+    val maxHeight = 920f - 180f * narrowFactor
+    val minHeight = 680f - 360f * narrowFactor
     val target = videoHeightDp * heightFraction
+    val effectiveMax =
+        if (narrowFactor > 0f) {
+            val narrowCap = (videoHeightDp - 48f).coerceAtLeast(minHeight)
+            val blendedCap = maxHeight + (narrowCap - maxHeight) * narrowFactor
+            min(maxHeight, blendedCap).coerceAtLeast(minHeight)
+        } else {
+            maxHeight
+        }
     return target.coerceIn(minHeight, effectiveMax)
 }
 
@@ -1186,4 +1193,41 @@ fun resolvePlaybackActivationToast(
         hasAtmos = hasAtmos,
         isMvc3d = isMvc3d,
     )
+}
+
+internal const val ACTIVATION_TOAST_DURATION_MS = 4_200L
+
+/**
+ * Pure JVM state machine decoupling top-right activation toast triggering from its 4.2s auto-hide
+ * timer so transient buffering (`toastReady` flicker) can never cancel dismissal and pin the badge.
+ */
+data class ActivationToastState(
+    val lastShownSig: String = "",
+    val activeSpec: PlaybackActivationToast? = null,
+    val visible: Boolean = false,
+    val showSeq: Int = 0,
+)
+
+fun reduceActivationToastTrigger(
+    state: ActivationToastState,
+    toastReady: Boolean,
+    toastSpec: PlaybackActivationToast?,
+): ActivationToastState {
+    if (!toastReady || toastSpec == null) return state
+    val sig = "${toastSpec.hdrKind}:${toastSpec.hasAtmos}:${toastSpec.isMvc3d}"
+    if (sig == state.lastShownSig) return state
+    return state.copy(
+        lastShownSig = sig,
+        activeSpec = toastSpec,
+        visible = true,
+        showSeq = state.showSeq + 1,
+    )
+}
+
+fun reduceActivationToastTimeout(
+    state: ActivationToastState,
+    expectedShowSeq: Int,
+): ActivationToastState {
+    if (!state.visible || state.showSeq != expectedShowSeq) return state
+    return state.copy(visible = false)
 }

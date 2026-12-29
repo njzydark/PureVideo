@@ -191,6 +191,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
     var visible by mutableStateOf(true)
     var barIdle by mutableStateOf(false)
     var autoNextCountdownSec by mutableIntStateOf(0)
+    var autoNextDismissedForKey by mutableStateOf("")
     var locked by mutableStateOf(false)
     private val initialBiliDualWings =
         shouldAutoOpenBiliDualWings(
@@ -356,8 +357,8 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
     var candidate by mutableStateOf<Long?>(null)
     var skip by mutableLongStateOf(0)
     var retry by mutableIntStateOf(0)
-    var started = false
-    var ended = false
+    var started by mutableStateOf(false)
+    var ended by mutableStateOf(false)
     val timeline = dev.njzy.purevideo.core.model.Timeline()
     val ambientPalette = AtomicReference(EdgePalette.Black)
     val ambientField = AtomicReference(AmbientField.Black)
@@ -814,6 +815,45 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         touch()
     }
 
+    val autoNextCandidate: AutoNextCandidate?
+        get() =
+            resolveAutoNextCandidate(
+                target = t,
+                biliParts = biliParts,
+                biliSeasonEpisodes = biliSeasonEpisodes,
+                biliRelated = biliRelated,
+            )
+
+    val autoNextSessionKey: String
+        get() = "${t.session}:${t.key}"
+
+    fun dismissAutoNext() {
+        autoNextCountdownSec = 0
+        autoNextDismissedForKey = autoNextSessionKey
+    }
+
+    fun playAutoNext(candidate: AutoNextCandidate) {
+        autoNextCountdownSec = 0
+        autoNextDismissedForKey = ""
+        if (candidate.preserveEpisodeQueue) {
+            switchEpisode(candidate.entry, queue = t.episodeQueue)
+        } else {
+            cancelRetry()
+            save()
+            if (started) {
+                send("/Stopped")
+                reportBiliHistory(force = true)
+            }
+            l.play(
+                e = candidate.entry,
+                at = 0L,
+                episodeQueue = emptyList(),
+                carrySpeed = sanitizePlaybackSpeed(p.playSpeed),
+                sourceOverride = t.source,
+            )
+        }
+    }
+
     fun playPrevEpisode() {
         val prev = t.prevEpisode ?: return
         switchEpisode(prev)
@@ -826,14 +866,19 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
 
     fun switchEpisode(ep: Entry, queue: List<Entry> = t.episodeQueue) {
         autoNextCountdownSec = 0
+        autoNextDismissedForKey = ""
         cancelRetry()
         save()
-        if (started) send("/Stopped")
+        if (started) {
+            send("/Stopped")
+            reportBiliHistory(force = true)
+        }
         l.play(
             e = ep,
             at = 0L,
             episodeQueue = queue,
             carrySpeed = sanitizePlaybackSpeed(p.playSpeed),
+            sourceOverride = t.source,
         )
     }
 
@@ -1414,9 +1459,17 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
 
     fun switchToBiliEntry(entry: Entry) {
         if (t.source.kind != Kind.BILI) return
+        autoNextCountdownSec = 0
+        autoNextDismissedForKey = ""
         reportBiliHistory(force = true)
         save()
-        l.play(entry, at = 0L, episodeQueue = t.episodeQueue)
+        l.play(
+            entry,
+            at = 0L,
+            episodeQueue = t.episodeQueue,
+            carrySpeed = sanitizePlaybackSpeed(p.playSpeed),
+            sourceOverride = t.source,
+        )
     }
 
     fun reportBiliHistory(force: Boolean = false) {
@@ -1466,6 +1519,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
 
     fun seek(ms: Long) {
         autoNextCountdownSec = 0
+        autoNextDismissedForKey = ""
         val now = elapsedRealtime()
         val target = ms.coerceIn(0, duration.coerceAtLeast(0))
         val origin =
@@ -1493,6 +1547,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
 
     fun seekChapter(chapterIndex: Int, atMs: Long) {
         autoNextCountdownSec = 0
+        autoNextDismissedForKey = ""
         val now = elapsedRealtime()
         val target = atMs.coerceIn(0, duration.coerceAtLeast(0))
         val origin =
@@ -2355,6 +2410,20 @@ fun Cinema(l: Library, t: PlaybackTarget) {
             }
         }
     }
+    // Silently preload Bilibili parts / season / related metadata whenever auto-play next is enabled
+    // so playback completion can smoothly count down even if the user never opened the left wing.
+    LaunchedEffect(a.t.session, a.t.key, p.autoPlayNext, a.ended) {
+        if (
+            a.t.source.kind == Kind.BILI &&
+                !a.t.isLive &&
+                p.autoPlayNext &&
+                a.t.nextEpisode == null &&
+                !a.biliMetaLoaded &&
+                !a.biliMetaLoading
+        ) {
+            a.ensureBiliMetaLoaded()
+        }
+    }
     var hasSyncedInitialGlobalPrefs by remember { mutableStateOf(false) }
     LaunchedEffect(globalProjection) {
         if (!hasSyncedInitialGlobalPrefs) {
@@ -2611,20 +2680,31 @@ fun Cinema(l: Library, t: PlaybackTarget) {
             }
         }
     }
-    // Auto-next TV episode countdown when an Emby/Jellyfin episode completes cleanly
-    LaunchedEffect(a.ended, p.autoPlayNext, a.t.nextEpisode?.id) {
-        if (a.ended && p.autoPlayNext && a.t.nextEpisode != null) {
+    // Auto-next countdown for episode queues (Emby/Jellyfin/Bili PGC) and Bilibili parts/seasons/related
+    val autoNext = a.autoNextCandidate
+    val autoNextKey = a.autoNextSessionKey
+    val autoNextDismissed = a.autoNextDismissedForKey == autoNextKey
+    LaunchedEffect(
+        a.ended,
+        p.autoPlayNext,
+        autoNext?.entry?.id,
+        autoNext?.entry?.version,
+        autoNext?.kind,
+        autoNextDismissed,
+    ) {
+        val candidate = autoNext
+        if (a.ended && p.autoPlayNext && candidate != null && !autoNextDismissed) {
             for (sec in 5 downTo 1) {
                 a.autoNextCountdownSec = sec
                 delay(1000L)
-                if (!a.ended || !a.p.autoPlayNext) {
+                if (!a.ended || !a.p.autoPlayNext || a.autoNextDismissedForKey == autoNextKey) {
                     a.autoNextCountdownSec = 0
                     return@LaunchedEffect
                 }
             }
             a.autoNextCountdownSec = 0
-            if (a.ended && a.p.autoPlayNext) {
-                a.playNextEpisode()
+            if (a.ended && a.p.autoPlayNext && a.autoNextDismissedForKey != autoNextKey) {
+                a.playAutoNext(candidate)
             }
         } else {
             a.autoNextCountdownSec = 0
@@ -2994,21 +3074,21 @@ fun Cinema(l: Library, t: PlaybackTarget) {
             remember(a) {
                 derivedStateOf { !a.loading && (a.started || a.w > 0 || a.time > 0L) }
             }
-        var lastShownToastSig by remember(a.t.key) { mutableStateOf("") }
-        var showActivationToast by remember(a.t.key) { mutableStateOf(false) }
-        var activeToastSpec by remember(a.t.key) { mutableStateOf<PlaybackActivationToast?>(null) }
-        LaunchedEffect(toastReady, toastSpec) {
-            if (toastReady && toastSpec != null) {
-                val sig = "${toastSpec.hdrKind}:${toastSpec.hasAtmos}:${toastSpec.isMvc3d}"
-                if (sig != lastShownToastSig) {
-                    lastShownToastSig = sig
-                    activeToastSpec = toastSpec
-                    showActivationToast = true
-                    delay(4_200L)
-                    showActivationToast = false
-                }
+        var toastState by remember(a.t.key) { mutableStateOf(ActivationToastState()) }
+        // Decoupled trigger effect: transient buffering (`toastReady` flicker) never cancels dismissal.
+        LaunchedEffect(a.t.key, toastReady, toastSpec) {
+            toastState = reduceActivationToastTrigger(toastState, toastReady, toastSpec)
+        }
+        // Independent auto-hide timer keyed strictly on visibility & sequence number.
+        LaunchedEffect(a.t.key, toastState.visible, toastState.showSeq) {
+            if (toastState.visible) {
+                val seq = toastState.showSeq
+                delay(ACTIVATION_TOAST_DURATION_MS)
+                toastState = reduceActivationToastTimeout(toastState, seq)
             }
         }
+        val showActivationToast = toastState.visible
+        val activeToastSpec = toastState.activeSpec
         val toastAlpha by
             animateFloatAsState(
                 targetValue = if (showActivationToast) 1f else 0f,
@@ -3125,8 +3205,8 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                 modifier = Modifier.align(Alignment.Center).zOffset { 14.dp.toPx() },
             )
         }
-        val nextEp = a.t.nextEpisode
-        if (a.autoNextCountdownSec > 0 && nextEp != null && a.error.isEmpty()) {
+        val autoNextCard = a.autoNextCandidate
+        if (a.autoNextCountdownSec > 0 && autoNextCard != null && a.error.isEmpty()) {
             Box(
                 Modifier.align(Alignment.BottomEnd)
                     .padding(end = 28.dp, bottom = 28.dp)
@@ -3136,22 +3216,25 @@ fun Cinema(l: Library, t: PlaybackTarget) {
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     PVText(
-                        "即将播放下一集 · ${a.autoNextCountdownSec}s",
+                        "${autoNextCard.countdownTitlePrefix} · ${a.autoNextCountdownSec}s",
                         style = PicoTheme.typography.labelMedium.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
                         color = PVColors.accent,
                     )
                     PVText(
-                        listOf(nextEp.subtitle, nextEp.name).filter { it.isNotBlank() }.joinToString(" · "),
+                        listOf(autoNextCard.entry.subtitle, autoNextCard.entry.name)
+                            .filter { it.isNotBlank() }
+                            .joinToString(" · "),
                         style = PicoTheme.typography.titleSmall.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
                         color = Color.White,
                         maxLines = 1,
+                        modifier = Modifier.widthIn(max = 360.dp),
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Pill("立即播放", icons.PlayArrow, white = true, compact = true) {
-                            a.playNextEpisode()
+                            a.playAutoNext(autoNextCard)
                         }
                         Pill("取消", compact = true) {
-                            a.autoNextCountdownSec = 0
+                            a.dismissAutoNext()
                         }
                     }
                 }

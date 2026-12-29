@@ -1415,6 +1415,7 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         preferred: String = "",
         episodeQueue: List<Entry> = emptyList(),
         carrySpeed: Float? = null,
+        sourceOverride: SourceInstance? = null,
     ) {
         if (e.itemType == "Series" || e.itemType == "BoxSet" || e.itemType == "bili_pgc_season") {
             val childEntries = frame.page.sections.firstOrNull()?.entries.orEmpty()
@@ -1429,14 +1430,21 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
                     playable.itemType != "BoxSet" &&
                     playable.itemType != "bili_pgc_season"
             ) {
-                play(playable, at, parent, preferred, childEntries, carrySpeed)
+                play(playable, at, parent, preferred, childEntries, carrySpeed, sourceOverride)
             } else {
                 open(e, "detail")
             }
             return
         }
-        val sh = shelf
+        val sh =
+            if (sourceOverride != null && sourceOverride.id != shelf.source.id) {
+                val targetSource = sources.firstOrNull { it.id == sourceOverride.id } ?: sourceOverride
+                shelves.getOrPut(targetSource.id) { createShelf(targetSource) }
+            } else {
+                shelf
+            }
         val src = sh.source
+        val isActiveBrowseShelf = src.id == shelf.source.id
         // Clicking the exact video already playing in the independent Cinema window never resets
         // progress or re-resolves streams; simply collapse Browse back to pure single-screen Cinema.
         if (
@@ -1456,7 +1464,7 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         val prefAudio = vault.get("bili_pref_audio").toIntOrNull() ?: 0
         val effectiveQueue =
             episodeQueue.ifEmpty {
-                if (src.isMediaServer && e.itemType == "Episode") {
+                if (src.isMediaServer && isActiveBrowseShelf && e.itemType == "Episode") {
                     frame.page.sections.firstOrNull()?.entries.orEmpty().filter { it.itemType == "Episode" }
                 } else {
                     emptyList()
@@ -1482,8 +1490,8 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
                                 item = e,
                                 url = e.id,
                                 episodeQueue = effectiveQueue,
-                                seriesSeasons = if (src.isMediaServer) frame.page.seasons else emptyList(),
-                                selectedSeasonId = if (src.isMediaServer) frame.page.selectedSeasonId else "",
+                                seriesSeasons = if (src.isMediaServer && isActiveBrowseShelf) frame.page.seasons else emptyList(),
+                                selectedSeasonId = if (src.isMediaServer && isActiveBrowseShelf) frame.page.selectedSeasonId else "",
                             )
                         offline.buildLocalOverrideTarget(baseTarget, completedLocal)
                     } else {

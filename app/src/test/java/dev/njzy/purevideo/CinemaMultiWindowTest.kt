@@ -547,35 +547,44 @@ class CinemaMultiWindowTest {
 
     @Test
     fun sideWingHeightClampsSafelyForPortraitWhilePreservingWidescreenAndIntegratingWithOffsets() {
-        // Invalid height inputs fall back safely to finite positive height
-        assertEquals(440f, computeSideWingHeightDp(Float.NaN, 1600f), 0.001f)
-        assertEquals(440f, computeSideWingHeightDp(-100f, 506f), 0.001f)
-        assertEquals(440f, computeSideWingHeightDp(0f, 506f), 0.001f)
+        // Invalid height inputs fall back safely to the 680dp widescreen reading floor
+        assertEquals(680f, computeSideWingHeightDp(Float.NaN, 1600f), 0.001f)
+        assertEquals(680f, computeSideWingHeightDp(-100f, 506f), 0.001f)
+        assertEquals(680f, computeSideWingHeightDp(0f, 506f), 0.001f)
 
-        // Widescreen 16:9 / 2.39:1 scales dynamically with video height (~84%) inside [440, 840]dp
-        val h540 = computeSideWingHeightDp(videoHeightDp = 540f, videoWidthDp = 960f)
-        val h670 = computeSideWingHeightDp(videoHeightDp = 670f, videoWidthDp = 1600f)
+        // Widescreen (videoWidthDp >= 760dp): freely exceeds compact / 2.39:1 screen height up to
+        // the 680dp floor, matches 100% screen height through 900dp, and caps gracefully at 920dp.
+        val h535 = computeSideWingHeightDp(videoHeightDp = 535f, videoWidthDp = 1280f) // 2.39:1
+        val h540 = computeSideWingHeightDp(videoHeightDp = 540f, videoWidthDp = 960f)  // compact 16:9
+        val h619 = computeSideWingHeightDp(videoHeightDp = 619f, videoWidthDp = 1100f) // compact 16:9
+        val h670 = computeSideWingHeightDp(videoHeightDp = 670f, videoWidthDp = 1600f) // 2.39:1 @ 1600dp
         val h720 = computeSideWingHeightDp(videoHeightDp = 720f, videoWidthDp = 1280f)
         val h900 = computeSideWingHeightDp(videoHeightDp = 900f, videoWidthDp = 1600f)
         val h1080 = computeSideWingHeightDp(videoHeightDp = 1080f, videoWidthDp = 1920f)
-        assertEquals(453.6f, h540, 0.1f)
-        assertEquals(562.8f, h670, 0.1f)
-        assertEquals(604.8f, h720, 0.1f)
-        assertEquals(756f, h900, 0.1f)
-        assertEquals(840f, h1080, 0.1f)
-        assertEquals(440f, computeSideWingHeightDp(videoHeightDp = 420f, videoWidthDp = 960f), 0.001f)
-        assertTrue("Wings scale monotonically with cinema height", h540 < h670 && h670 < h720 && h720 < h900 && h900 < h1080)
+        assertEquals(680f, h535, 0.1f)
+        assertEquals(680f, h540, 0.1f)
+        assertEquals(680f, h619, 0.1f)
+        assertEquals(680f, h670, 0.1f)
+        assertEquals(720f, h720, 0.1f)
+        assertEquals(900f, h900, 0.1f)
+        assertEquals(920f, h1080, 0.1f)
+        assertTrue("2.39:1 & compact 16:9 wings cleanly exceed screen height to 680dp", h535 > 535f && h540 > 540f && h670 > 670f)
+        assertTrue("Wings scale monotonically from floor to ceiling", h670 < h720 && h720 < h900 && h900 < h1080)
 
-        // Tall portrait videos scale cleanly (~74%) and cap comfortably at 680dp ceiling
-        assertEquals(666f, computeSideWingHeightDp(videoHeightDp = 900f, videoWidthDp = 506f), 0.1f)
-        assertEquals(680f, computeSideWingHeightDp(videoHeightDp = 1125f, videoWidthDp = 633f), 0.1f)
-        assertEquals(680f, computeSideWingHeightDp(videoHeightDp = 1400f, videoWidthDp = 650f), 0.1f)
+        // Tall portrait videos scale cleanly (~80%) and cap comfortably at 740dp ceiling
+        assertEquals(720f, computeSideWingHeightDp(videoHeightDp = 900f, videoWidthDp = 506f), 0.1f)
+        assertEquals(740f, computeSideWingHeightDp(videoHeightDp = 1125f, videoWidthDp = 633f), 0.1f)
+        assertEquals(740f, computeSideWingHeightDp(videoHeightDp = 1400f, videoWidthDp = 650f), 0.1f)
 
-        // Compact / small portrait windows reserve >=24dp vertical clearance inside video bottom edge
-        // so wings never collide with the wider 600dp bottom control capsule
+        // Compact / small portrait windows still reserve >=24dp vertical clearance inside video bottom edge
+        // so wings never collide with the wider 600..640dp bottom control capsule
         val smallPortraitH = computeSideWingHeightDp(videoHeightDp = 540f, videoWidthDp = 304f)
-        assertEquals(399.6f, smallPortraitH, 0.1f)
+        assertEquals(432f, smallPortraitH, 0.1f)
         assertTrue("Small portrait wing must leave >=24dp inset below", (540f - smallPortraitH) * 0.5f >= 24f - 0.01f)
+
+        val tightPortraitH = computeSideWingHeightDp(videoHeightDp = 420f, videoWidthDp = 236f)
+        assertEquals(336f, tightPortraitH, 0.1f)
+        assertTrue("Tight portrait wing must leave >=24dp inset below", (420f - tightPortraitH) * 0.5f >= 24f - 0.01f)
 
         val minPortraitH = computeSideWingHeightDp(videoHeightDp = 360f, videoWidthDp = 202f)
         assertEquals(320f, minPortraitH, 0.01f)
@@ -585,12 +594,12 @@ class CinemaMultiWindowTest {
         val portraitFitted = computeFittedVideoRect(windowW = 506f, windowH = 900f, rawRatio = 9f / 16f)
         val portraitOffsets = computePlayerAugmentOffsets(windowW = 506f, windowH = 900f, fittedRect = portraitFitted)
         assertTrue("9:16 portrait yaw should maintain gentle 12..14.5deg concave wrap, got ${portraitOffsets.sideWingYawDegrees}", portraitOffsets.sideWingYawDegrees in 12f..14.5f)
-        assertEquals(portraitFitted.height * 0.74f, portraitOffsets.sidePanelHeight, 0.1f)
+        assertEquals(portraitFitted.height * 0.80f, portraitOffsets.sidePanelHeight, 0.1f)
 
         val landscapeFitted = computeFittedVideoRect(windowW = 1600f, windowH = 900f, rawRatio = 16f / 9f)
         val landscapeOffsets = computePlayerAugmentOffsets(windowW = 1600f, windowH = 900f, fittedRect = landscapeFitted)
         assertTrue("1600dp landscape yaw should wrap in 25.5..26.0deg, got ${landscapeOffsets.sideWingYawDegrees}", landscapeOffsets.sideWingYawDegrees in 25.5f..26.0f)
-        assertEquals(756f, landscapeOffsets.sidePanelHeight, 0.1f)
+        assertEquals(900f, landscapeOffsets.sidePanelHeight, 0.1f)
     }
 
     @Test

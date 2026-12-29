@@ -32,6 +32,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
@@ -55,6 +57,7 @@ import dev.njzy.purevideo.core.offline.OfflineTask
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 internal fun formatDisplayFileName(rawName: String, isFolder: Boolean): String {
@@ -187,6 +190,77 @@ internal fun computePullOrbIconRotationDeg(
 ): Float {
     if (!pullPx.isFinite() || !triggerPx.isFinite() || pullPx <= 0f || triggerPx <= 1f) return 0f
     return ((pullPx / triggerPx).coerceIn(0f, 1.5f) * 210f)
+}
+
+/** Pure JVM release action for spatial pull-to-refresh pointer-up / pre-fling completion. */
+internal enum class PullReleaseOutcome {
+    NONE,
+    REBOUND_ONLY,
+    TRIGGER_AND_REBOUND,
+}
+
+internal fun resolvePullReleaseOutcome(
+    enabled: Boolean,
+    isRefreshing: Boolean,
+    pullPx: Float,
+    triggerPx: Float,
+    minVisiblePx: Float = 0.5f,
+): PullReleaseOutcome {
+    if (!pullPx.isFinite() || pullPx <= minVisiblePx) return PullReleaseOutcome.NONE
+    if (!enabled || isRefreshing) return PullReleaseOutcome.REBOUND_ONLY
+    return if (triggerPx.isFinite() && triggerPx > 1f && pullPx >= triggerPx) {
+        PullReleaseOutcome.TRIGGER_AND_REBOUND
+    } else {
+        PullReleaseOutcome.REBOUND_ONLY
+    }
+}
+
+/**
+ * Pure JVM guard deciding whether [SpatialPullToRefreshBox] must force a rebound to `0f`
+ * when refresh state, enabled flag, or active pointer contact changes. Ensures fast `<500ms`
+ * refreshes and no-fling pointer releases can never leave the orb frozen at the top.
+ */
+internal fun shouldForcePullReboundOnStateChange(
+    enabled: Boolean,
+    isRefreshing: Boolean,
+    isPointerDragging: Boolean,
+    pullPx: Float,
+    minVisiblePx: Float = 0.5f,
+): Boolean {
+    if (!pullPx.isFinite() || pullPx <= minVisiblePx) return false
+    if (!enabled || isRefreshing) return true
+    return !isPointerDragging
+}
+
+/** Pure JVM gate rejecting stale async `snapTo` dispatches emitted before a release/rebound. */
+internal fun shouldAcceptPullDragSnap(
+    eventGeneration: Int,
+    currentGeneration: Int,
+    enabled: Boolean,
+    isRefreshing: Boolean,
+): Boolean = enabled && !isRefreshing && eventGeneration == currentGeneration
+
+/** Pure JVM visibility predicate ensuring the orb cleanly unmounts once pull & presence settle. */
+internal fun shouldRenderPullOrb(
+    enabled: Boolean,
+    pullPx: Float,
+    refreshingPresence: Float,
+    minPullPx: Float = 0.5f,
+    minPresence: Float = 0.01f,
+): Boolean {
+    if (!enabled) return false
+    val hasPull = pullPx.isFinite() && pullPx > minPullPx
+    val hasPresence = refreshingPresence.isFinite() && refreshingPresence > minPresence
+    return hasPull || hasPresence
+}
+
+private class PullGestureRuntime {
+    var rawPullPx: Float = 0f
+    var dragGeneration: Int = 0
+    var snapJob: Job? = null
+    var reboundJob: Job? = null
+    var justReleasedPull: Boolean = false
+    var isPointerDragging by mutableStateOf(false)
 }
 
 /** Compact smoked-glass List / Grid segmented icon toggle for SMB / WebDAV / SAF file browsers. */
@@ -608,6 +682,7 @@ internal fun SpatialPullToRefreshBox(
     val maxPullPx = with(density) { 128.dp.toPx() }
     val pullAnim = remember { Animatable(0f) }
     val popScaleAnim = remember { Animatable(1f) }
+    val runtime = remember { PullGestureRuntime() }
     var thresholdCrossed by remember { mutableStateOf(false) }
 
     val liveEnabled by rememberUpdatedState(enabled)
@@ -625,19 +700,69 @@ internal fun SpatialPullToRefreshBox(
             label = "pullOrbRefreshingPresence",
         )
 
-    // Smoothly rebound pull displacement whenever refreshing toggles or pull feature disables
-    LaunchedEffect(isRefreshing, enabled) {
-        if (!enabled || isRefreshing) {
-            thresholdCrossed = false
-            if (pullAnim.value > 0.5f) {
-                pullAnim.animateTo(
-                    0f,
-                    spring(
-                        dampingRatio = Spring.DampingRatioNoBouncy,
-                        stiffness = Spring.StiffnessMediumLow,
-                    ),
-                )
+    // Independent rebound job owned by `scope` (never cancelled by `isRefreshing` flipping true->false)
+    fun reboundToZero() {
+        runtime.dragGeneration++
+        runtime.rawPullPx = 0f
+        runtime.snapJob?.cancel()
+        runtime.snapJob = null
+        thresholdCrossed = false
+        if (runtime.reboundJob?.isActive == true) return
+        if (pullAnim.value <= 0.5f) {
+            if (pullAnim.value != 0f) {
+                runtime.reboundJob = scope.launch { pullAnim.snapTo(0f) }
             }
+            return
+        }
+        runtime.reboundJob =
+            scope.launch {
+                try {
+                    pullAnim.animateTo(
+                        0f,
+                        spring(
+                            dampingRatio = Spring.DampingRatioNoBouncy,
+                            stiffness = Spring.StiffnessMediumLow,
+                        ),
+                    )
+                } finally {
+                    if (runtime.rawPullPx <= 0.5f && !runtime.isPointerDragging && pullAnim.value != 0f) {
+                        pullAnim.snapTo(0f)
+                    }
+                }
+            }
+    }
+
+    fun handleRelease(): Boolean {
+        val cur = maxOf(runtime.rawPullPx, pullAnim.value)
+        if (!cur.isFinite() || cur <= 0.5f) {
+            runtime.rawPullPx = 0f
+            return false
+        }
+        val outcome = resolvePullReleaseOutcome(liveEnabled, liveRefreshing, cur, triggerPx)
+        runtime.justReleasedPull = true
+        reboundToZero()
+        if (outcome == PullReleaseOutcome.TRIGGER_AND_REBOUND) {
+            liveOnRefresh()
+        }
+        return true
+    }
+
+    // Safety net: whenever refreshing finishes, feature disables, or pointer contact ends with
+    // residual pull displacement, guarantee an uninterrupted rebound back to 0f.
+    LaunchedEffect(isRefreshing, enabled, runtime.isPointerDragging) {
+        if (!enabled) {
+            thresholdCrossed = false
+        }
+        val currentPull = maxOf(runtime.rawPullPx, pullAnim.value)
+        if (
+            shouldForcePullReboundOnStateChange(
+                enabled = enabled,
+                isRefreshing = isRefreshing,
+                isPointerDragging = runtime.isPointerDragging,
+                pullPx = currentPull,
+            )
+        ) {
+            reboundToZero()
         }
     }
 
@@ -670,14 +795,36 @@ internal fun SpatialPullToRefreshBox(
     val nestedConnection =
         remember(triggerPx, maxPullPx) {
             object : NestedScrollConnection {
+                private fun dispatchPullSnap(next: Float) {
+                    runtime.rawPullPx = next
+                    val gen = runtime.dragGeneration
+                    runtime.snapJob?.cancel()
+                    runtime.snapJob =
+                        scope.launch {
+                            if (
+                                shouldAcceptPullDragSnap(
+                                    eventGeneration = gen,
+                                    currentGeneration = runtime.dragGeneration,
+                                    enabled = liveEnabled,
+                                    isRefreshing = liveRefreshing,
+                                )
+                            ) {
+                                pullAnim.snapTo(next)
+                            }
+                        }
+                }
+
                 override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                     if (!liveEnabled || liveRefreshing || source != NestedScrollSource.UserInput) {
                         return Offset.Zero
                     }
-                    if (available.y < 0f && pullAnim.value > 0.5f) {
-                        val next = (pullAnim.value + available.y * 0.55f).coerceAtLeast(0f)
-                        val consumedY = (next - pullAnim.value) / 0.55f
-                        scope.launch { pullAnim.snapTo(next) }
+                    val cur = maxOf(runtime.rawPullPx, pullAnim.value)
+                    if (available.y < 0f && cur > 0.5f) {
+                        runtime.reboundJob?.cancel()
+                        runtime.reboundJob = null
+                        val next = (cur + available.y * 0.55f).coerceAtLeast(0f)
+                        val consumedY = (next - cur) / 0.55f
+                        dispatchPullSnap(next)
                         return Offset(0f, consumedY)
                     }
                     return Offset.Zero
@@ -692,37 +839,22 @@ internal fun SpatialPullToRefreshBox(
                         return Offset.Zero
                     }
                     if (available.y > 0f) {
-                        val next = (pullAnim.value + available.y * 0.50f).coerceIn(0f, maxPullPx)
-                        scope.launch { pullAnim.snapTo(next) }
+                        runtime.reboundJob?.cancel()
+                        runtime.reboundJob = null
+                        runtime.justReleasedPull = false
+                        val cur = maxOf(runtime.rawPullPx, pullAnim.value)
+                        val next = (cur + available.y * 0.50f).coerceIn(0f, maxPullPx)
+                        dispatchPullSnap(next)
                         return Offset(0f, available.y)
                     }
                     return Offset.Zero
                 }
 
                 override suspend fun onPreFling(available: Velocity): Velocity {
-                    if (!liveEnabled || liveRefreshing) return Velocity.Zero
-                    val cur = pullAnim.value
-                    if (cur >= triggerPx) {
-                        liveOnRefresh()
-                        pullAnim.animateTo(
-                            0f,
-                            spring(
-                                dampingRatio = Spring.DampingRatioNoBouncy,
-                                stiffness = Spring.StiffnessMediumLow,
-                            ),
-                        )
-                        return Velocity(0f, available.y)
-                    } else if (cur > 0.5f) {
-                        pullAnim.animateTo(
-                            0f,
-                            spring(
-                                dampingRatio = Spring.DampingRatioNoBouncy,
-                                stiffness = Spring.StiffnessMediumLow,
-                            ),
-                        )
-                        return Velocity(0f, available.y)
-                    }
-                    return Velocity.Zero
+                    val released = handleRelease()
+                    val shouldConsume = released || runtime.justReleasedPull
+                    runtime.justReleasedPull = false
+                    return if (shouldConsume) Velocity(0f, available.y) else Velocity.Zero
                 }
             }
         }
@@ -734,7 +866,27 @@ internal fun SpatialPullToRefreshBox(
         if (enabled && pullPx > 0.5f) computePullContentRetreatScale(progress, minScale = 0.990f)
         else 1f
 
-    Box(modifier.nestedScroll(nestedConnection)) {
+    Box(
+        modifier
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Final)
+                        val anyPressed = event.changes.any { it.pressed }
+                        if (anyPressed) {
+                            if (!runtime.isPointerDragging) {
+                                runtime.isPointerDragging = true
+                                runtime.justReleasedPull = false
+                            }
+                        } else if (runtime.isPointerDragging) {
+                            runtime.isPointerDragging = false
+                            handleRelease()
+                        }
+                    }
+                }
+            }
+            .nestedScroll(nestedConnection)
+    ) {
         Box(
             Modifier.fillMaxSize().graphicsLayer {
                 translationY = with(density) { contentOffsetDp.dp.toPx() }
@@ -746,7 +898,7 @@ internal fun SpatialPullToRefreshBox(
             content()
         }
 
-        val showOrb = enabled && (pullPx > 2f || refreshingPresence > 0.01f)
+        val showOrb = shouldRenderPullOrb(enabled, pullPx, refreshingPresence)
         if (showOrb) {
             val pullAlpha = (progress * 1.45f).coerceIn(0f, 1f)
             val orbAlpha = maxOf(pullAlpha, refreshingPresence).coerceIn(0f, 1f)
@@ -823,7 +975,7 @@ internal fun SpatialPullToRefreshBox(
                         .border(0.75.dp, orbRim, CircleShape),
                     contentAlignment = Alignment.Center,
                 ) {
-                    if (isRefreshing || (refreshingPresence > 0.25f && pullPx <= 2f)) {
+                    if (isRefreshing || (refreshingPresence > 0.01f && pullPx <= 0.5f)) {
                         CometSpinner(size = 20.dp, strokeWidth = 2.05.dp)
                     } else {
                         // Single unified monochrome luminous comet refresh arc (20dp, matching CometSpinner

@@ -2093,7 +2093,12 @@ class CoreTest {
         assertEquals(-expectedVertInset + 14f, offsets.bottomBarOffsetY, 0.01f)
         assertEquals(-expectedHorizInset + 12f, offsets.rightDrawerOffsetX, 0.01f)
         assertEquals(expectedHorizInset - 10f, offsets.leftWingOffsetX, 0.01f)
-        assertTrue("Compact 2.39:1 side drawer height adapts smoothly", offsets.sidePanelHeight in 440f..560f)
+        assertEquals(
+            "Compact 2.39:1 widescreen side wing holds 680dp reading floor",
+            680f,
+            offsets.sidePanelHeight,
+            0.1f,
+        )
 
         // 3. PGS bitmap cue remapping inside cropped 2.40:1 frame stays inside active bounds
         val pgs = computePgsCueRect(
@@ -10817,5 +10822,284 @@ class CoreTest {
                 dev.njzy.purevideo.ui.resolveBrowsePlacementOffsetDp(pref, Kind.BILI),
             )
         }
+    }
+
+    @Test
+    fun spatialPullToRefreshReboundAndReleaseStateMachine() {
+        // Release outcome thresholds & guards
+        assertEquals(
+            dev.njzy.purevideo.ui.PullReleaseOutcome.NONE,
+            dev.njzy.purevideo.ui.resolvePullReleaseOutcome(enabled = true, isRefreshing = false, pullPx = 0f, triggerPx = 82f),
+        )
+        assertEquals(
+            dev.njzy.purevideo.ui.PullReleaseOutcome.NONE,
+            dev.njzy.purevideo.ui.resolvePullReleaseOutcome(enabled = true, isRefreshing = false, pullPx = Float.NaN, triggerPx = 82f),
+        )
+        assertEquals(
+            dev.njzy.purevideo.ui.PullReleaseOutcome.REBOUND_ONLY,
+            dev.njzy.purevideo.ui.resolvePullReleaseOutcome(enabled = true, isRefreshing = false, pullPx = 50f, triggerPx = 82f),
+        )
+        assertEquals(
+            dev.njzy.purevideo.ui.PullReleaseOutcome.TRIGGER_AND_REBOUND,
+            dev.njzy.purevideo.ui.resolvePullReleaseOutcome(enabled = true, isRefreshing = false, pullPx = 82f, triggerPx = 82f),
+        )
+        assertEquals(
+            dev.njzy.purevideo.ui.PullReleaseOutcome.REBOUND_ONLY,
+            dev.njzy.purevideo.ui.resolvePullReleaseOutcome(enabled = true, isRefreshing = true, pullPx = 110f, triggerPx = 82f),
+        )
+        assertEquals(
+            dev.njzy.purevideo.ui.PullReleaseOutcome.REBOUND_ONLY,
+            dev.njzy.purevideo.ui.resolvePullReleaseOutcome(enabled = false, isRefreshing = false, pullPx = 110f, triggerPx = 82f),
+        )
+
+        // State-change forced rebound: fast <500ms refresh completion (isRefreshing true->false)
+        // when pointer is no longer dragging MUST rebound residual pull back to 0f.
+        assertTrue(
+            dev.njzy.purevideo.ui.shouldForcePullReboundOnStateChange(
+                enabled = true,
+                isRefreshing = false,
+                isPointerDragging = false,
+                pullPx = 42f,
+            )
+        )
+        // Slow pull without fling: pointer released -> isPointerDragging=false -> forces rebound
+        assertTrue(
+            dev.njzy.purevideo.ui.shouldForcePullReboundOnStateChange(
+                enabled = true,
+                isRefreshing = false,
+                isPointerDragging = false,
+                pullPx = 90f,
+            )
+        )
+        // Active drag must NOT be interrupted while enabled & not refreshing
+        assertFalse(
+            dev.njzy.purevideo.ui.shouldForcePullReboundOnStateChange(
+                enabled = true,
+                isRefreshing = false,
+                isPointerDragging = true,
+                pullPx = 64f,
+            )
+        )
+        // Disabling pull or starting external refresh forces rebound even if pointer is still down
+        assertTrue(
+            dev.njzy.purevideo.ui.shouldForcePullReboundOnStateChange(
+                enabled = false,
+                isRefreshing = false,
+                isPointerDragging = true,
+                pullPx = 40f,
+            )
+        )
+        assertTrue(
+            dev.njzy.purevideo.ui.shouldForcePullReboundOnStateChange(
+                enabled = true,
+                isRefreshing = true,
+                isPointerDragging = true,
+                pullPx = 40f,
+            )
+        )
+        // Settled pull (<= 0.5f) needs no forced rebound
+        assertFalse(
+            dev.njzy.purevideo.ui.shouldForcePullReboundOnStateChange(
+                enabled = true,
+                isRefreshing = false,
+                isPointerDragging = false,
+                pullPx = 0.2f,
+            )
+        )
+
+        // Stale drag snap generation rejection prevents late async snapTo from overwriting rebound
+        assertTrue(dev.njzy.purevideo.ui.shouldAcceptPullDragSnap(3, 3, enabled = true, isRefreshing = false))
+        assertFalse(dev.njzy.purevideo.ui.shouldAcceptPullDragSnap(2, 3, enabled = true, isRefreshing = false))
+        assertFalse(dev.njzy.purevideo.ui.shouldAcceptPullDragSnap(3, 3, enabled = false, isRefreshing = false))
+        assertFalse(dev.njzy.purevideo.ui.shouldAcceptPullDragSnap(3, 3, enabled = true, isRefreshing = true))
+
+        // Orb unmounts cleanly once both pull displacement and refreshing presence settle
+        assertFalse(dev.njzy.purevideo.ui.shouldRenderPullOrb(enabled = true, pullPx = 0.4f, refreshingPresence = 0.005f))
+        assertFalse(dev.njzy.purevideo.ui.shouldRenderPullOrb(enabled = false, pullPx = 80f, refreshingPresence = 1f))
+        assertTrue(dev.njzy.purevideo.ui.shouldRenderPullOrb(enabled = true, pullPx = 0f, refreshingPresence = 0.5f))
+        assertTrue(dev.njzy.purevideo.ui.shouldRenderPullOrb(enabled = true, pullPx = 10f, refreshingPresence = 0f))
+    }
+
+    @Test
+    fun activationToastStateMachineSurvivesBufferingFlicker() {
+        val dvSpec = resolvePlaybackActivationToast(HdrBadgeKind.DOLBY_VISION, hasAtmos = false, isMvc3d = false)!!
+        val dvAtmosSpec = resolvePlaybackActivationToast(HdrBadgeKind.DOLBY_VISION, hasAtmos = true, isMvc3d = false)!!
+
+        // 1. Not ready yet -> stays hidden
+        var st = dev.njzy.purevideo.ui.ActivationToastState()
+        st = dev.njzy.purevideo.ui.reduceActivationToastTrigger(st, toastReady = false, toastSpec = dvSpec)
+        assertFalse(st.visible)
+        assertEquals(0, st.showSeq)
+
+        // 2. First playback ready -> shows DV badge with showSeq=1
+        st = dev.njzy.purevideo.ui.reduceActivationToastTrigger(st, toastReady = true, toastSpec = dvSpec)
+        assertTrue(st.visible)
+        assertEquals(1, st.showSeq)
+        assertEquals(dvSpec, st.activeSpec)
+
+        // 3. Transient buffering flicker during the 4.2s window: toastReady drops false then returns true.
+        // State stays visible with the SAME showSeq=1 so the independent 4.2s timeout coroutine is never cancelled.
+        val duringBuffering = dev.njzy.purevideo.ui.reduceActivationToastTrigger(st, toastReady = false, toastSpec = dvSpec)
+        assertEquals(st, duringBuffering)
+        val afterRecover = dev.njzy.purevideo.ui.reduceActivationToastTrigger(duringBuffering, toastReady = true, toastSpec = dvSpec)
+        assertEquals(st, afterRecover)
+
+        // 4. Independent 4.2s timer fires for showSeq=1 -> cleanly dismisses toast (no permanent pin!)
+        val afterTimeout = dev.njzy.purevideo.ui.reduceActivationToastTimeout(afterRecover, expectedShowSeq = 1)
+        assertFalse(afterTimeout.visible)
+        assertEquals("DOLBY_VISION:false:false", afterTimeout.lastShownSig)
+
+        // 5. Same signature after dismissal does NOT spam-retrigger
+        val repeatTrigger = dev.njzy.purevideo.ui.reduceActivationToastTrigger(afterTimeout, toastReady = true, toastSpec = dvSpec)
+        assertFalse(repeatTrigger.visible)
+        assertEquals(1, repeatTrigger.showSeq)
+
+        // 6. Upgraded capability (e.g. Atmos track detected) triggers fresh showSeq=2; stale seq=1 timeout ignored
+        val upgraded = dev.njzy.purevideo.ui.reduceActivationToastTrigger(repeatTrigger, toastReady = true, toastSpec = dvAtmosSpec)
+        assertTrue(upgraded.visible)
+        assertEquals(2, upgraded.showSeq)
+        assertEquals(dvAtmosSpec, upgraded.activeSpec)
+        assertTrue(dev.njzy.purevideo.ui.reduceActivationToastTimeout(upgraded, expectedShowSeq = 1).visible)
+        assertFalse(dev.njzy.purevideo.ui.reduceActivationToastTimeout(upgraded, expectedShowSeq = 2).visible)
+    }
+
+    @Test
+    fun resolveAutoNextCandidateCoversAllFourPrioritiesAndEdgeCases() {
+        val biliSource = SourceInstance(Kind.BILI, "哔哩哔哩", "", "", "", id = "bili-1")
+        val embySource = SourceInstance(Kind.EMBY, "Emby", "http://emby.local", "u", "t", id = "emby-1")
+
+        val p1 = Entry(id = "BV1partTest01", name = "P1 开篇", version = "1001")
+        val p2 = Entry(id = "BV1partTest01", name = "P2 进阶", version = "1002")
+        val p3 = Entry(id = "BV1partTest01", name = "P3 尾声", version = "1003")
+
+        val s1 = Entry(id = "BV1partTest01", name = "合集第1集", version = "1001")
+        val s2 = Entry(id = "BV1seasonEp02", name = "合集第2集", version = "2002")
+
+        val rSelf = Entry(id = "BV1partTest01", name = "自己（应跳过）", version = "1001")
+        val rBlank = Entry(id = "", name = "空ID（应跳过）")
+        val r1 = Entry(id = "BV1related001", name = "相关推荐视频A")
+        val r2 = Entry(id = "BV1related002", name = "相关推荐视频B")
+
+        // 1. Live stream NEVER auto-nexts even if lists are populated
+        val liveTarget =
+            PlaybackTarget(
+                source = biliSource,
+                item = Entry(id = "live:123", name = "直播间"),
+                url = "https://live.example/1.m3u8",
+                episodeQueue = listOf(Entry(id = "live:123", name = "直播间"), r1),
+                isLive = true,
+                liveRoomId = 123L,
+            )
+        assertNull(resolveAutoNextCandidate(liveTarget, listOf(p1, p2), listOf(s1, s2), listOf(r1)))
+
+        // 2. Priority 1: Explicit episodeQueue (Emby series & Bilibili PGC bangumi)
+        val ep1 = Entry(id = "ep:1", name = "第1话", subtitle = "S01E01")
+        val ep2 = Entry(id = "ep:2", name = "第2话", subtitle = "S01E02")
+        val embyTarget =
+            PlaybackTarget(
+                source = embySource,
+                item = ep1,
+                url = "http://emby.local/ep1.mkv",
+                episodeQueue = listOf(ep1, ep2),
+            )
+        val embyNext = resolveAutoNextCandidate(embyTarget)
+        assertNotNull(embyNext)
+        assertEquals(AutoNextKind.EPISODE_QUEUE, embyNext!!.kind)
+        assertEquals("ep:2", embyNext.entry.id)
+        assertEquals("即将播放下一集", embyNext.countdownTitlePrefix)
+        assertTrue(embyNext.preserveEpisodeQueue)
+
+        // Emby last episode (no nextEpisode) returns null (never reads Bili lists)
+        val embyLast =
+            PlaybackTarget(
+                source = embySource,
+                item = ep2,
+                url = "http://emby.local/ep2.mkv",
+                episodeQueue = listOf(ep1, ep2),
+            )
+        assertNull(resolveAutoNextCandidate(embyLast, listOf(p1, p2), listOf(s1, s2), listOf(r1)))
+
+        // Bilibili PGC episodeQueue takes precedence over parts/season/related
+        val pgcTarget =
+            PlaybackTarget(
+                source = biliSource,
+                item = ep1,
+                url = "https://bili.example/ep1.m4s",
+                episodeQueue = listOf(ep1, ep2),
+            )
+        val pgcNext = resolveAutoNextCandidate(pgcTarget, listOf(p1, p2), listOf(s1, s2), listOf(r1))
+        assertEquals(AutoNextKind.EPISODE_QUEUE, pgcNext?.kind)
+        assertEquals("ep:2", pgcNext?.entry?.id)
+        assertTrue(pgcNext?.preserveEpisodeQueue == true)
+
+        // 3. Priority 2: Bilibili multi-P next part matched by cid (version)
+        val biliPartTarget =
+            PlaybackTarget(
+                source = biliSource,
+                item = p1,
+                url = "https://bili.example/p1.m4s",
+            )
+        val partNext =
+            resolveAutoNextCandidate(
+                target = biliPartTarget,
+                biliParts = listOf(p1, p2, p3),
+                biliSeasonEpisodes = listOf(s1, s2),
+                biliRelated = listOf(rSelf, rBlank, r1, r2),
+            )
+        assertNotNull(partNext)
+        assertEquals(AutoNextKind.BILI_PART, partNext!!.kind)
+        assertEquals("1002", partNext.entry.version)
+        assertEquals("即将播放下一 P", partNext.countdownTitlePrefix)
+        assertFalse(partNext.preserveEpisodeQueue)
+
+        // 4. Last multi-P falls back to Priority 3: Bilibili season (合集) next episode
+        val biliLastPartTarget =
+            PlaybackTarget(
+                source = biliSource,
+                item = p3,
+                url = "https://bili.example/p3.m4s",
+            )
+        val seasonNext =
+            resolveAutoNextCandidate(
+                target = biliLastPartTarget,
+                biliParts = listOf(p1, p2, p3),
+                biliSeasonEpisodes = listOf(s1, s2),
+                biliRelated = listOf(rSelf, rBlank, r1, r2),
+            )
+        assertNotNull(seasonNext)
+        assertEquals(AutoNextKind.BILI_SEASON_EPISODE, seasonNext!!.kind)
+        assertEquals("BV1seasonEp02", seasonNext.entry.id)
+        assertEquals("即将播放合集下一集", seasonNext.countdownTitlePrefix)
+        assertFalse(seasonNext.preserveEpisodeQueue)
+
+        // 5. Last season episode falls back to Priority 4: First non-self, non-blank Bilibili related video
+        val biliLastSeasonTarget =
+            PlaybackTarget(
+                source = biliSource,
+                item = s2,
+                url = "https://bili.example/s2.m4s",
+            )
+        val relatedNext =
+            resolveAutoNextCandidate(
+                target = biliLastSeasonTarget,
+                biliParts = emptyList(),
+                biliSeasonEpisodes = listOf(s1, s2),
+                biliRelated = listOf(s2, rBlank, r1, r2),
+            )
+        assertNotNull(relatedNext)
+        assertEquals(AutoNextKind.BILI_RELATED, relatedNext!!.kind)
+        assertEquals("BV1related001", relatedNext.entry.id)
+        assertEquals("即将播放相关推荐", relatedNext.countdownTitlePrefix)
+        assertFalse(relatedNext.preserveEpisodeQueue)
+
+        // 6. All candidates exhausted or only self/blank -> returns null
+        assertNull(
+            resolveAutoNextCandidate(
+                target = biliLastSeasonTarget,
+                biliParts = emptyList(),
+                biliSeasonEpisodes = listOf(s1, s2),
+                biliRelated = listOf(s2, rBlank),
+            )
+        )
     }
 }

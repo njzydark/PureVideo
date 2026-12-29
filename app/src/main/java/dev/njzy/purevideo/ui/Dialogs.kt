@@ -1535,7 +1535,7 @@ private fun EmbyLibraryManagerSheetContent(l: Library) {
     val orderedViews = remember(rawViews, pref) { orderEmbyViewsForManagement(rawViews, pref) }
 
     PVText(
-        "首页与收藏始终保留，调整将同步作用于顶栏菜单与首页分组",
+        "首页与收藏始终保留，调整即时生效并同步至顶栏与首页",
         style = PicoTheme.typography.bodySmall.copy(fontSize = 12.5.sp, lineHeight = 18.sp),
         color = PVColors.textSecondary,
         maxLines = 2,
@@ -1709,22 +1709,17 @@ private fun EmbyLibraryManagerSheetContent(l: Library) {
         }
     }
 
-    Spacer(Modifier.height(4.dp))
-    HairlineHorizontalDivider()
-    Row(
-        Modifier.fillMaxWidth().padding(top = 2.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (!pref.isDefault) {
+    if (!pref.isDefault) {
+        Spacer(Modifier.height(4.dp))
+        HairlineHorizontalDivider()
+        Row(
+            Modifier.fillMaxWidth().padding(top = 2.dp),
+            horizontalArrangement = Arrangement.Start,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Pill("恢复默认", icons.Refresh, compact = true) {
                 l.updateEmbyLibraryDisplayPref(EmbyLibraryDisplayPref())
             }
-        } else {
-            Spacer(Modifier.width(1.dp))
-        }
-        Pill("完成", icons.Check, white = true, compact = true) {
-            l.cancel()
         }
     }
 }

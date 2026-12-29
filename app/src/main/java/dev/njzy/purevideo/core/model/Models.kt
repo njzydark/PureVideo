@@ -850,6 +850,112 @@ class PlaybackTarget(
         )
 }
 
+enum class AutoNextKind {
+    EPISODE_QUEUE,
+    BILI_PART,
+    BILI_SEASON_EPISODE,
+    BILI_RELATED,
+}
+
+data class AutoNextCandidate(
+    val entry: Entry,
+    val kind: AutoNextKind,
+    val countdownTitlePrefix: String,
+    val preserveEpisodeQueue: Boolean,
+)
+
+/**
+ * Pure JVM auto-next candidate resolver following strict priority order:
+ * 1. Live streams never auto-next (`null`).
+ * 2. Explicit `target.nextEpisode` (Emby/Jellyfin series or Bilibili PGC bangumi/drama).
+ * 3. Bilibili multi-part (`分 P`) next part matched by `version`/`cid`.
+ * 4. Bilibili UGC collection/season (`合集`) next episode matched by `item.id`.
+ * 5. First non-self Bilibili related recommendation (`相关推荐`).
+ */
+fun resolveAutoNextCandidate(
+    target: PlaybackTarget,
+    biliParts: List<Entry> = emptyList(),
+    biliSeasonEpisodes: List<Entry> = emptyList(),
+    biliRelated: List<Entry> = emptyList(),
+): AutoNextCandidate? {
+    if (target.isLive) return null
+
+    target.nextEpisode?.let { nextEp ->
+        val sameEntry =
+            nextEp.id == target.item.id && nextEp.version.trim() == target.item.version.trim()
+        if (nextEp.id.isNotBlank() && !sameEntry) {
+            return AutoNextCandidate(
+                entry = nextEp,
+                kind = AutoNextKind.EPISODE_QUEUE,
+                countdownTitlePrefix = "即将播放下一集",
+                preserveEpisodeQueue = true,
+            )
+        }
+    }
+
+    if (target.source.kind != Kind.BILI) return null
+
+    if (biliParts.size > 1) {
+        val currentCid = target.item.version.trim()
+        val curPartIdx =
+            if (currentCid.isNotBlank()) {
+                biliParts.indexOfFirst { it.version.trim() == currentCid }
+            } else {
+                if (biliParts.first().id == target.item.id) 0 else -1
+            }
+        if (curPartIdx in 0 until biliParts.lastIndex) {
+            val activeCid = currentCid.ifBlank { biliParts[curPartIdx].version.trim() }
+            val nextPart =
+                biliParts.subList(curPartIdx + 1, biliParts.size).firstOrNull { cand ->
+                    val candCid = cand.version.trim()
+                    cand.id.isNotBlank() &&
+                        ((candCid.isNotBlank() && candCid != activeCid) || cand.id != target.item.id)
+                }
+            if (nextPart != null) {
+                return AutoNextCandidate(
+                    entry = nextPart,
+                    kind = AutoNextKind.BILI_PART,
+                    countdownTitlePrefix = "即将播放下一 P",
+                    preserveEpisodeQueue = false,
+                )
+            }
+        }
+    }
+
+    if (biliSeasonEpisodes.size > 1) {
+        val curSeasonIdx = biliSeasonEpisodes.indexOfFirst { it.id == target.item.id }
+        if (curSeasonIdx in 0 until biliSeasonEpisodes.lastIndex) {
+            val nextSeasonEp =
+                biliSeasonEpisodes
+                    .subList(curSeasonIdx + 1, biliSeasonEpisodes.size)
+                    .firstOrNull { cand -> cand.id.isNotBlank() && cand.id != target.item.id }
+            if (nextSeasonEp != null) {
+                return AutoNextCandidate(
+                    entry = nextSeasonEp,
+                    kind = AutoNextKind.BILI_SEASON_EPISODE,
+                    countdownTitlePrefix = "即将播放合集下一集",
+                    preserveEpisodeQueue = false,
+                )
+            }
+        }
+    }
+
+    val nextRelated =
+        biliRelated.firstOrNull { cand ->
+            cand.id.isNotBlank() && cand.id != target.item.id
+        }
+    if (nextRelated != null) {
+        return AutoNextCandidate(
+            entry = nextRelated,
+            kind = AutoNextKind.BILI_RELATED,
+            countdownTitlePrefix = "即将播放相关推荐",
+            preserveEpisodeQueue = false,
+        )
+    }
+
+    return null
+}
+
 fun digest(s: String, algorithm: String = "SHA-256") =
     MessageDigest.getInstance(algorithm).digest(s.toByteArray()).joinToString("") {
         "%02x".format(it)
