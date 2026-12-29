@@ -672,19 +672,19 @@ fun TopNavBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-            // 1. Left Island: Independent Source Switcher Pill (48.dp) with true frosted glass
+            // 1. Left Island: Independent 48.dp Circular Frosted Glass Source Switcher Orb
             // NOTE: frostedGlassIsland MUST be on the container wrapping content (not a sibling Box)
-            // so PICO OS 6 hardware backgroundMaterial renders behind its child text & icons.
+            // so PICO OS 6 hardware backgroundMaterial renders behind its child icon.
             val switcherGroup = remember { SpatialHoverEffectGroup.obtain() }
             Box(
-                Modifier.height(48.dp)
+                Modifier.size(48.dp)
                     .spatialHoverEffectGroup(switcherGroup)
                     .spatialHoverEffect {
                         animation(tween(durationMillis = 150, easing = FastOutSlowInEasing)) {
-                            scale(if (it.isActive) 1.035f else 1f)
+                            scale(if (it.isActive) 1.045f else 1f)
                         }
                     }
-                    .frostedGlassIsland(CircleShape, PVColors.navIslandGradient)
+                    .frostedGlassIsland(CircleShape, PVColors.obsidianOrbGradient)
                     .silentClick("切换来源 · ${sourcePillTitle(s)}") { l.modal("切换来源") },
                 contentAlignment = Alignment.Center,
             ) {
@@ -698,18 +698,12 @@ fun TopNavBar(
                         .clip(CircleShape)
                         .background(Color.White.copy(alpha = 0.12f))
                 )
-                Row(
-                    Modifier.padding(start = 15.dp, end = 11.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Glyph(sourceIcon(s.kind), color = PVColors.textPrimary, size = 18.5.dp)
-                    Glyph(
-                        icons.KeyboardArrowDown,
-                        color = Color.White.copy(alpha = 0.58f),
-                        size = 14.dp,
-                    )
-                }
+                Glyph(
+                    sourceIcon(s.kind),
+                    label = "切换来源 · ${sourcePillTitle(s)}",
+                    color = Color.White.copy(alpha = 0.94f),
+                    size = 20.dp,
+                )
             }
 
             // 2. Center Island: Pure Category Tabs Pill (48.dp) with true frosted glass
