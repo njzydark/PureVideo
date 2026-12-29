@@ -440,6 +440,22 @@ private suspend fun loadArtBitmap(
     }
 }
 
+internal fun resolveArtDecodeMaxDim(url: String): Int =
+    when {
+        "1600" in url || "/Backdrop/" in url -> 2048
+        "/maxresdefault" in url ||
+            "/hq720" in url ||
+            "/sddefault" in url ||
+            "i.ytimg.com/vi" in url -> 1280
+        else -> 960
+    }
+
+internal fun resolveArtCandidateUrls(url: String, fallbackUrl: String = ""): Pair<String, String> {
+    val primary = url.ifBlank { fallbackUrl }
+    val secondary = fallbackUrl.takeIf { it.isNotBlank() && it != primary }.orEmpty()
+    return primary to secondary
+}
+
 private suspend fun decodeArt(ctx: Context, s: SourceInstance, url: String): Bitmap? {
     if (url.startsWith("file:", ignoreCase = true) || url.startsWith("/")) {
         val localPath =
@@ -453,12 +469,7 @@ private suspend fun decodeArt(ctx: Context, s: SourceInstance, url: String): Bit
     val u = safe(url)
     val headers = if (s.isMediaServer) s.headersForUrl(u) else browser
     val http = artClient(ctx)
-    val maxDim =
-        when {
-            "1600" in url || "/Backdrop/" in url -> 2048
-            url.endsWith("/maxresdefault.jpg") -> 1280
-            else -> 720
-        }
+    val maxDim = resolveArtDecodeMaxDim(url)
     val req =
         Request.Builder()
             .url(u)
@@ -503,13 +514,26 @@ private suspend fun okhttp3.Call.readArtwork(): ByteArray? =
     }
 
 @Composable
-internal fun rememberArt(s: SourceInstance, url: String): ImageBitmap? {
-    if (url.isBlank()) return null
+internal fun rememberArt(s: SourceInstance, url: String, fallbackUrl: String = ""): ImageBitmap? {
+    val (primary, secondary) = resolveArtCandidateUrls(url, fallbackUrl)
+    if (primary.isBlank()) return null
     val ctx = LocalContext.current
-    val key = remember(s.id, url) { historyKey(s.id, url) }
-    var image by remember(key) { mutableStateOf(artMemCache.get(key)) }
+    val primaryKey = remember(s.id, primary) { historyKey(s.id, primary) }
+    val secondaryKey = remember(s.id, secondary) { if (secondary.isNotBlank()) historyKey(s.id, secondary) else "" }
+    var image by remember(primaryKey, secondaryKey) {
+        mutableStateOf(
+            artMemCache.get(primaryKey)
+                ?: secondaryKey.takeIf { it.isNotBlank() }?.let { artMemCache.get(it) }
+        )
+    }
     if (image == null) {
-        LaunchedEffect(key) { image = loadArtBitmap(ctx, s, url, key) }
+        LaunchedEffect(primaryKey, secondaryKey) {
+            image =
+                loadArtBitmap(ctx, s, primary, primaryKey)
+                    ?: secondary.takeIf { it.isNotBlank() }?.let { fb ->
+                        loadArtBitmap(ctx, s, fb, secondaryKey)
+                    }
+        }
     }
     return image
 }
@@ -521,8 +545,9 @@ fun Art(
     m: Modifier,
     alignment: Alignment = Alignment.Center,
     wideCard: Boolean = false,
+    fallbackUrl: String = "",
 ) {
-    val image = rememberArt(s, url)
+    val image = rememberArt(s, url, fallbackUrl = fallbackUrl)
     Box(m.background(PVColors.artPlaceholder), contentAlignment = Alignment.Center) {
         val bmp = image
         if (bmp != null) {
@@ -537,7 +562,7 @@ fun Art(
                 alignment = effectiveAlignment,
                 contentScale = ContentScale.Crop,
             )
-        } else if (url.isBlank()) {
+        } else if (url.isBlank() && fallbackUrl.isBlank()) {
             Glyph(icons.Movie, color = Color.White.copy(alpha = 0.16f), size = 28.dp)
         }
     }
@@ -2326,6 +2351,7 @@ fun MediaCard(l: Library, e: Entry, sec: Section, m: Modifier) {
                     else e.art.ifBlank { e.banner },
                     Modifier.fillMaxSize(),
                     wideCard = sec.wide,
+                    fallbackUrl = e.artFallback,
                 )
                 // Bottom gradient scrim only when bottom overlay (progress / duration) is actually drawn
                 if (overlays.needsBottomScrim) {
