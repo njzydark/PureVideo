@@ -12,8 +12,8 @@ PureVideo **`v1.0.54`** 的离线构建测试、16 KiB（全部 15 个 `.so`）�
 # 1. 运行全量 Release JVM 单元测试（288 项：CoreTest 186 + UpdatePolicyTest 28 + BiliHighBitrateStreamingTest 16 + CinemaMultiWindowTest 16 + BiliKeepAliveAndPlaybackStabilityTest 14 + EmbyJellyfinCompatTest 11 + MainlineFixesTest 6 + SpatialOnboardingTest 6 + SmbServerRootTest 5）并编译 R8 Release APK
 ./gradlew :app:testReleaseUnitTest :app:assembleRelease --offline
 
-# 1b. 免私钥构建与正式版同级性能的 Preview 预览包（R8 优化 + 非 debuggable + 包名 dev.njzy.purevideo.preview）
-./gradlew :app:assemblePreview --offline
+# 1b. 构建与正式版同级性能的 Preview 预览包（R8 优化 + 非 debuggable + 包名 dev.njzy.purevideo.preview；有签名配置时复用正式签名便于覆盖升级，无私钥时自动回退 debug 签名）
+./gradlew :app:assemblePreview -Ppurevideo.selfUpdate=false --offline
 
 # 2. 执行完整发布验证门禁（Release CoreTest + aapt2 + apksigner v3 + zipalign 16 KiB + 全部 15 个 .so ELF 0x4000）
 bash scripts/verify_release.sh
@@ -97,7 +97,7 @@ bash scripts/cleanup_emulator.sh
 
 | 工作流 | 触发条件 | 自动化任务 |
 | --- | --- | --- |
-| **`ci.yml`** | `push` 至 `main` 或 `pull_request`（按改动路径自动过滤） | 仅改 `website/**` 时执行官网 `typecheck + build`（PR 额外上传 `website-dist` 产物，绝不触碰线上 Pages）；仅改 Android/Gradle 时自动复用预装 SDK/Build-Tools/NDK 27.x/CMake，并以单次 Gradle 调用（`--build-cache --parallel`、`-Xmx6g -XX:+UseParallelGC`）执行 `:app:testPreviewUnitTest`（`main` 与 PR 共享 `preview` 变体 Build Cache）与 **Vibe Lab 无私钥合规门禁**（校验无私钥 Debug/Preview/Release 三份合并清单 0 项 `REQUEST_INSTALL_PACKAGES` 与 `update.fileprovider`）；在 **PR 时同一 Gradle 调用中额外构建并上传 Release 同级性能、可共存的 Preview 测试包** `PureVideo-pr-<N>-<SHA>-preview.apk`（包名 `dev.njzy.purevideo.preview`、完整 R8 优化 + 非 debuggable + `aapt2` / `apksigner --min-sdk-version 35` / `zipalign 16 KiB` / 全部 15 个 `.so` ELF `PT_LOAD 0x4000` 全检 + 测试签名，仅跳过 PR 预览包非必需的 `lintVital*Preview` 与 `compilePreviewArtProfile`，保留 14 天，不触碰正式签名与 Release） |
+| **`ci.yml`** | `push` 至 `main` 或 `pull_request`（按改动路径自动过滤） | 仅改 `website/**` 时执行官网 `typecheck + build`（PR 额外上传 `website-dist` 产物，绝不触碰线上 Pages）；仅改 Android/Gradle 时自动复用预装 SDK/Build-Tools/NDK 27.x/CMake，并以单次 Gradle 调用（`--build-cache --parallel`、`-Xmx6g -XX:+UseParallelGC`、显式 `-Ppurevideo.selfUpdate=false`）执行 `:app:testPreviewUnitTest`（`main` 与 PR 共享 `preview` 变体 Build Cache）与 **Vibe Lab 无私钥合规门禁**（校验 Debug/Preview/Release 三份合并清单 0 项 `REQUEST_INSTALL_PACKAGES` 与 `update.fileprovider`）；在 **PR 时同一 Gradle 调用中额外构建并上传 Release 同级性能、可共存的 Preview 测试包** `PureVideo-pr-<N>-<SHA>-preview.apk`（包名 `dev.njzy.purevideo.preview`、完整 R8 优化 + 非 debuggable + `aapt2` / `apksigner --min-sdk-version 35` / `zipalign 16 KiB` / 全部 15 个 `.so` ELF `PT_LOAD 0x4000` 全检；**同仓 PR 自动复用仓库正式签名 Secrets 进行 v2+v3 签名以支持跨 CI run 直接覆盖升级不丢数据，步尾强制清理临时签名文件；外部 Fork PR 或无私钥环境自动安全回退 debug 测试签名**；仅跳过 PR 预览包非必需的 `lintVital*Preview` 与 `compilePreviewArtProfile`，保留 14 天，不触碰正式 Release） |
 | **`pages.yml`** | `push` 至 `main`（改动 `website/**` 或自身）、`release: published` 或手动触发 | 构建 `website/dist` 静态产物，同步拉取最新 GitHub Release 及近 10 个稳定版生成 `website/dist/latest.json` 并部署至 GitHub Pages |
 | **`release.yml`** | 推送 `v*` 标签或 `workflow_dispatch` | 强制校验 4 项签名 Secrets（`PUREVIDEO_KEYSTORE_BASE64`、`PUREVIDEO_STORE_PASSWORD`、`PUREVIDEO_KEY_ALIAS`、`PUREVIDEO_KEY_PASSWORD`，缺失拒绝构建未签名包）→ 优先复用预装 SDK 35 + NDK 27.x + CMake 3.22+（缺失再安装）→ 以 `--build-cache --parallel` + `-Xmx6g -XX:+UseParallelGC` 运行 `:app:testReleaseUnitTest :app:assembleRelease -Ppurevideo.selfUpdate=true`（完整保留 `lintVitalRelease` 与 `compileReleaseArtProfile` Baseline Profile）→ 严格校验 **自更新权限门禁 + v3 签名 + 16 KiB ZIP + 全部 `.so` `PT_LOAD 0x4000`** → 生成 `PureVideo-v<VER>-arm64-v8a.apk` 与 `SHA256SUMS.txt` 并发布 GitHub Release（无论成败自动清理临时签名文件） |
 
