@@ -315,6 +315,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
             onEmbeddedTrackRegistered = { mainHandler.post { assTrackRevision++ } }
         }
     var mkvFontsScanned = false
+    var needMkvFontScan by mutableStateOf(false)
     var groups by mutableStateOf(Tracks.EMPTY)
     private val audioManager: AudioManager? =
         runCatching { l.ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }.getOrNull()
@@ -2897,19 +2898,13 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                 a.assSession.registerExternalScript(trackKey, utf8)
             }
         } else if (!isExternal && !a.mkvFontsScanned) {
-            a.mkvFontsScanned = true
-            l.scope.launch(Dispatchers.IO) {
-                runCatching {
-                    val fonts = loadMkvFontsForTarget(l.ctx, a.t)
-                    if (fonts.isNotEmpty()) a.assSession.addEmbeddedFonts(fonts)
-                }
-            }
+            a.needMkvFontScan = true
         }
         a.assSession.activateTrack(trackKey, isExternal)
         a.assActive = a.assSession.hasTrackData(trackKey, isExternal)
         android.util.Log.i(
             "PureAssJni",
-            "ASS track key=$trackKey ext=$isExternal active=${a.assActive} native=${a.assSession.isNativeReady}",
+            "ASS track key=${sanitizeSubtitleTrackKeyForLog(trackKey)} ext=$isExternal active=${a.assActive} native=${a.assSession.isNativeReady}",
         )
         a.assEngineDiag =
             if (a.assActive) {
@@ -2917,6 +2912,31 @@ fun Cinema(l: Library, t: PlaybackTarget) {
             } else {
                 "纯文本回退"
             }
+    }
+    // Delay MKV embedded font scanning on remote HTTP streams until stable post-first-frame
+    // playback (`started && !loading` continuously for 2.5s), always with `disablePrefetch = true`.
+    LaunchedEffect(a.needMkvFontScan, a.started, a.loading, a.t.url, a.error) {
+        if (!a.needMkvFontScan || a.mkvFontsScanned || a.error.isNotEmpty()) return@LaunchedEffect
+        val isRemoteHttp =
+            !a.isLocalPlayback &&
+                a.t.source.kind != Kind.SMB &&
+                (a.t.url.startsWith("http://", ignoreCase = true) ||
+                    a.t.url.startsWith("https://", ignoreCase = true))
+        if (isRemoteHttp) {
+            if (!a.started || a.loading) return@LaunchedEffect
+            delay(2_500L)
+            if (!a.started || a.loading || a.error.isNotEmpty()) return@LaunchedEffect
+        }
+        a.mkvFontsScanned = true
+        a.needMkvFontScan = false
+        val fonts =
+            withContext(Dispatchers.IO) {
+                runCatching { loadMkvFontsForTarget(l.ctx, a.t, disablePrefetch = true) }
+                    .getOrDefault(emptyList())
+            }
+        if (fonts.isNotEmpty()) {
+            a.assSession.addEmbeddedFonts(fonts)
+        }
     }
     // Render active libass subtitle frames at ~30 fps with zero-copy unchanged-frame skip
     LaunchedEffect(a.assActive, a.w, a.h) {
