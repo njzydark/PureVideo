@@ -239,7 +239,7 @@ const val BROWSE_LINE_SCROLL_PX = 280f
 const val BROWSE_MIN_PAGE_SCROLL_PX = 520f
 
 private val TEXT_INPUT_SHEETS =
-    setOf("搜索", "打开链接", "SMB", "Emby", "Jellyfin", "WebDAV", "扫码登录")
+    setOf("搜索", "打开链接", "SMB", "Emby", "Jellyfin", "WebDAV", "扫码登录", "插件管理", "插件登录")
 
 fun isTextInputSheet(sheet: String): Boolean = sheet in TEXT_INPUT_SHEETS
 
@@ -398,6 +398,14 @@ fun buildAllBrowseNavTabs(
     source: SourceInstance,
     libraryNodes: List<NavigationNode>,
 ): List<NavigationNode> = buildList {
+    if (source.kind == Kind.PLUGIN) {
+        if (libraryNodes.isNotEmpty()) {
+            libraryNodes.forEach { add(it) }
+        } else {
+            add(NavigationNode("home", "推荐"))
+        }
+        return@buildList
+    }
     add(
         NavigationNode(
             "home",

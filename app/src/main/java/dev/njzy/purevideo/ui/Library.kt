@@ -6,12 +6,38 @@ import androidx.compose.runtime.*
 import dev.njzy.purevideo.core.model.*
 import dev.njzy.purevideo.core.offline.OfflineDownloadManager
 import dev.njzy.purevideo.core.offline.OfflineTask
+import dev.njzy.purevideo.core.plugin.*
 import dev.njzy.purevideo.core.source.*
 import dev.njzy.purevideo.core.storage.Vault
 import dev.njzy.purevideo.core.update.AppUpdateManager
 import dev.njzy.purevideo.player.PrewarmedMvcRegistry
 import dev.njzy.purevideo.player.resolveDisc
 import kotlinx.coroutines.*
+
+internal fun isPluginAuthRequiredError(message: String): Boolean {
+    if (message.isBlank()) return false
+    val lower = message.lowercase()
+    return lower.contains("login_required") ||
+        lower.contains("sign in") ||
+        lower.contains("not a bot") ||
+        message.contains("请登录") ||
+        message.contains("扫码登录") ||
+        message.contains("登录账号")
+}
+
+internal fun formatPluginTaskException(e: Exception): String? {
+    if (e !is QuickJsException) return null
+    val raw = e.message?.trim().orEmpty()
+    if (raw.isBlank()) return "插件执行失败，请稍后重试"
+    val firstLine =
+        raw.lineSequence()
+            .map { it.trim() }
+            .firstOrNull { it.isNotEmpty() && !it.startsWith("at ") }
+            .orEmpty()
+    val stripped =
+        firstLine.removePrefix("Error:").removePrefix("TypeError:").trim()
+    return redactSensitiveForPluginLog(stripped).take(160).ifBlank { "插件执行失败，请稍后重试" }
+}
 
 /** Pure JVM recent search history helpers (dedupes case-insensitively, preserves most-recent first). */
 /** Pure JVM helper: guards Spatial window resize triggers against minor 1-3% aspect quantization drift. */
@@ -153,7 +179,7 @@ fun shouldUseInlineEmptyPageError(
     sourceKind: Kind,
     isDetail: Boolean,
     hasPageContent: Boolean,
-): Boolean = sourceKind == Kind.BILI && !isDetail && !hasPageContent
+): Boolean = (sourceKind == Kind.BILI || sourceKind == Kind.PLUGIN) && !isDetail && !hasPageContent
 
 class Frame(val node: NavigationNode, val detail: Entry? = null) {
     var page by mutableStateOf(Page(emptyList()))
@@ -180,6 +206,7 @@ class Shelf(
     onCredentialsUpdated: ((String) -> Unit)? = null,
     initialEmbyViewsPref: EmbyLibraryDisplayPref = EmbyLibraryDisplayPref(),
     biliFactory: (() -> Bili)? = null,
+    private val pluginManager: PluginManager? = null,
 ) {
     var source by mutableStateOf(initialSource)
     val frames =
@@ -190,7 +217,7 @@ class Shelf(
                     when {
                         initialSource.kind == Kind.OFFLINE -> "离线缓存"
                         initialSource.caps.files -> "根目录"
-                        initialSource.kind == Kind.BILI -> "推荐"
+                        initialSource.kind == Kind.BILI || initialSource.kind == Kind.PLUGIN -> "推荐"
                         else -> "首页"
                     },
                 )
@@ -201,17 +228,29 @@ class Shelf(
     var embyViewsPref by mutableStateOf(initialEmbyViewsPref)
     var sort by mutableIntStateOf(0)
     val bili by lazy { biliFactory?.invoke() ?: Bili(source, onCredentialsUpdated) }
+    val pluginClient by lazy { PluginSourceClient(source, requireNotNull(pluginManager)) }
 }
 
 class Library(val ctx: Context, val scope: CoroutineScope) {
     val vault = Vault(ctx)
     val offline = OfflineDownloadManager.get(ctx)
     val updateManager = AppUpdateManager.get(ctx)
+    val plugins = PluginManager.get(ctx)
+    var installedPlugins by mutableStateOf(plugins.listInstalled())
+        private set
+    var catalogPlugins by mutableStateOf(plugins.listCatalog())
+        private set
+    var activePluginAuthSourceId by mutableStateOf("")
     val guest = SourceInstance(Kind.BILI, "B 站", id = "public")
     val offlineSource = SourceInstance(Kind.OFFLINE, "离线缓存", id = "offline")
     val sources =
         mutableStateListOf(guest, offlineSource).apply {
-            addAll(vault.sources().filterNot { it.kind == Kind.OFFLINE })
+            addAll(
+                vault.sources().filterNot { src ->
+                    src.kind == Kind.OFFLINE ||
+                        (src.kind == Kind.PLUGIN && plugins.getInstalled(src.pluginId.orEmpty()) == null)
+                }
+            )
         }
     private val managedSourcesById =
         java.util.concurrent.ConcurrentHashMap<String, SourceInstance>().apply {
@@ -237,6 +276,7 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
                 if (src.isMediaServer) vault.readEmbyLibraryDisplayPref(src.id)
                 else EmbyLibraryDisplayPref(),
             biliFactory = { biliFor(src) },
+            pluginManager = plugins,
         )
 
     private val dirtyEmbyHomeTracker = DirtyEmbyHomeTracker()
@@ -252,7 +292,9 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
 
     /** True when the active Browse source mounts a floating left spatial Augment rail. */
     val activeSourceHasLeftRail: Boolean
-        get() = s.kind == Kind.BILI || frame.page.leftRailItems.isNotEmpty()
+        get() =
+            s.kind == Kind.BILI ||
+                (frame.page.leftRailItems.isNotEmpty() && frame.page.profileHeader?.isLoggedIn != false)
 
     val frame
         get() = shelf.frames.last()
@@ -377,8 +419,46 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
     var activePlaybackUsesSeparateWindow by mutableStateOf(separateCinemaWindow)
         private set
 
-    // Spatial Cinema Sleeves Onboarding & Source Portal state
-    val portalItems: List<SourcePortalItem> = buildSourcePortalItems()
+    // Spatial Cinema Sleeves Onboarding & Source Portal state (dynamically includes installed JS plugins + manager)
+    val portalItems: List<SourcePortalItem>
+        get() {
+            val extra =
+                buildList {
+                    installedPlugins.forEach { rec ->
+                        val m = rec.manifest
+                        add(
+                            SourcePortalItem(
+                                id = "plugin:${m.id}",
+                                kind = Kind.PLUGIN,
+                                title = m.name,
+                                subtitle = m.description.ifBlank { "JS 插件 · v${m.version}" },
+                                accentTint = m.accentColorLong(),
+                                ctaLabel = "打开来源",
+                                isPlugin = true,
+                                action = PortalEntryAction.PLUGIN_CUSTOM,
+                                coverBadge = "JS 插件",
+                                iconKey = m.icon,
+                            )
+                        )
+                    }
+                    add(
+                        SourcePortalItem(
+                            id = "plugin:manager",
+                            kind = Kind.PLUGIN,
+                            title = "JS 插件扩展",
+                            subtitle = "动态安装 · 热更新片源",
+                            accentTint = 0xFF38BDF8L,
+                            ctaLabel = "管理插件",
+                            isPlugin = true,
+                            action = PortalEntryAction.OPEN_SHEET,
+                            sheetName = "插件管理",
+                            coverBadge = "PLUGIN",
+                            iconKey = "plugin",
+                        )
+                    )
+                }
+            return buildSourcePortalItems(extra)
+        }
     var onboardingPortalMode by mutableStateOf<OnboardingPortalMode?>(null)
         private set
     var portalPhase by mutableStateOf(PortalTransitionPhase.INACTIVE)
@@ -1027,6 +1107,7 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
 
     private fun formatTaskError(e: Exception): String =
         (e as? Failure)?.label
+            ?: formatPluginTaskException(e)
             ?: when (e) {
                 is SecurityException -> "目录授权失效，请重新选择"
                 is java.net.UnknownHostException -> "无法解析地址，请检查网络"
@@ -1243,9 +1324,179 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         } else play(Entry(h.id, h.name, version = h.version, aid = h.aid))
     }
 
+    fun reloadPluginLists() {
+        installedPlugins = plugins.listInstalled()
+        catalogPlugins = plugins.listCatalog()
+    }
+
+    fun openPluginSource(pluginId: String) {
+        val rec = plugins.getInstalled(pluginId) ?: return
+        val existing = sources.firstOrNull { it.kind == Kind.PLUGIN && it.pluginId == pluginId }
+        if (existing != null) {
+            vault.setOnboardingDismissed(true)
+            PureVideoAppStore.consumeInitialLoad()
+            val shouldExitPortal = isPortalActive
+            choose(existing)
+            if (shouldExitPortal) beginPortalExitToLibrary()
+            return
+        }
+        val created =
+            SourceInstance(
+                kind = Kind.PLUGIN,
+                name = rec.manifest.name,
+                root = rec.manifest.updateUrl,
+                accountScope = "guest",
+                pluginId = rec.manifest.id,
+            )
+        add(created)
+    }
+
+    fun activatePortalPlugin(portalId: String) {
+        if (portalId == "plugin:manager") {
+            modal("插件管理")
+            return
+        }
+        if (portalId.startsWith("plugin:")) {
+            openPluginSource(portalId.removePrefix("plugin:"))
+        }
+    }
+
+    fun openPluginAuth(source: SourceInstance) {
+        if (!source.isPlugin) return
+        activePluginAuthSourceId = source.id
+        modal("插件登录")
+    }
+
+    fun openPluginAuthByPluginId(pluginId: String) {
+        val rec = plugins.getInstalled(pluginId) ?: return
+        val existing =
+            sources.firstOrNull { it.kind == Kind.PLUGIN && it.pluginId == pluginId }
+                ?: SourceInstance(
+                    kind = Kind.PLUGIN,
+                    name = rec.manifest.name,
+                    root = rec.manifest.updateUrl,
+                    accountScope = "guest",
+                    pluginId = rec.manifest.id,
+                ).also { created ->
+                    vault.save(created)
+                    sources.add(created)
+                }
+        openPluginAuth(existing)
+    }
+
+    fun onPluginAuthChanged(source: SourceInstance, state: PluginAuthState) {
+        val idx = sources.indexOfFirst { it.id == source.id }
+        if (idx >= 0) {
+            val cur = sources[idx]
+            val updated =
+                SourceInstance(
+                    kind = cur.kind,
+                    name = cur.name,
+                    root = cur.root,
+                    user = if (state.isLoggedIn) state.accountName else "",
+                    secret = "",
+                    accountScope = if (state.isLoggedIn) state.accountId.ifBlank { "user" } else "guest",
+                    id = cur.id,
+                    pluginId = cur.pluginId,
+                )
+            vault.save(updated)
+            sources[idx] = updated
+            if (shelf.source.id == updated.id) {
+                val fresh = createShelf(updated)
+                shelves[updated.id] = fresh
+                shelf = fresh
+                cancel()
+                load()
+                if (isPortalActive) beginPortalExitToLibrary()
+            } else {
+                shelves.remove(updated.id)
+                if (state.isLoggedIn) {
+                    choose(updated)
+                    if (isPortalActive) beginPortalExitToLibrary()
+                }
+            }
+        }
+    }
+
+    private fun invalidatePluginShelves(pluginId: String) {
+        sources.filter { it.kind == Kind.PLUGIN && it.pluginId == pluginId }.forEach { src ->
+            shelves.remove(src.id)
+        }
+    }
+
+    fun installPluginFromUrl(url: String): InstalledPluginRecord {
+        val rec = plugins.installFromUrl(url)
+        scope.launch(Dispatchers.Main) {
+            reloadPluginLists()
+            invalidatePluginShelves(rec.manifest.id)
+        }
+        return rec
+    }
+
+    fun installPluginFromRawText(raw: String, sourceUrl: String = ""): InstalledPluginRecord {
+        val rec = plugins.installFromRawText(raw, sourceUrl = sourceUrl, installSource = "local")
+        scope.launch(Dispatchers.Main) {
+            reloadPluginLists()
+            invalidatePluginShelves(rec.manifest.id)
+            openPluginSource(rec.manifest.id)
+        }
+        return rec
+    }
+
+    fun installCatalogPluginAndOpen(item: PluginCatalogItem): InstalledPluginRecord {
+        val rec = plugins.installFromCatalogItem(item)
+        scope.launch(Dispatchers.Main) {
+            reloadPluginLists()
+            invalidatePluginShelves(rec.manifest.id)
+            openPluginSource(rec.manifest.id)
+        }
+        return rec
+    }
+
+    fun applyPluginHotUpdate(pluginId: String): InstalledPluginRecord {
+        val rec = plugins.applyHotUpdate(pluginId)
+        scope.launch(Dispatchers.Main) {
+            reloadPluginLists()
+            // Reload active shelf immediately without restarting the app
+            if (s.kind == Kind.PLUGIN && s.pluginId == pluginId) {
+                val fresh = createShelf(s)
+                shelves[s.id] = fresh
+                shelf = fresh
+                load()
+            } else {
+                sources.filter { it.kind == Kind.PLUGIN && it.pluginId == pluginId }.forEach {
+                    shelves.remove(it.id)
+                }
+            }
+        }
+        return rec
+    }
+
+    fun uninstallPlugin(pluginId: String) {
+        if (target?.source?.kind == Kind.PLUGIN && target?.source?.pluginId == pluginId) {
+            error = "请先关闭正在播放的插件视频后再卸载"
+            return
+        }
+        val toRemove = sources.filter { it.kind == Kind.PLUGIN && it.pluginId == pluginId }
+        if (s.kind == Kind.PLUGIN && s.pluginId == pluginId) {
+            choose(guest)
+        }
+        toRemove.forEach { old ->
+            shelves.remove(old.id)
+            sources.remove(old)
+            vault.remove(old.id)
+        }
+        plugins.uninstall(pluginId)
+        reloadPluginLists()
+    }
+
     fun remove() {
         if (s.id == guest.id || s.id == offlineSource.id) return
         val old = s
+        if (old.kind == Kind.PLUGIN && target?.source?.id == old.id) {
+            error = "请先关闭正在播放的视频后再移除来源"
+            return
+        }
         choose(guest)
         shelves.remove(old.id)
         managedSourcesById.remove(old.id)
@@ -1253,6 +1504,10 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         dirtyEmbyHomeTracker.clear(old.id)
         sources.remove(old)
         vault.remove(old.id)
+        if (old.kind == Kind.PLUGIN && !old.pluginId.isNullOrBlank()) {
+            plugins.closeRuntime(old.pluginId, old.id)
+            vault.clearPluginStorageNamespace("${old.pluginId}:${old.id}")
+        }
         if (old.kind == Kind.SMB) closeAllSmbSessions()
     }
 
@@ -1304,6 +1559,15 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
                     val page =
                         withContext(Dispatchers.IO) {
                             when (src.kind) {
+                                Kind.PLUGIN ->
+                                    sh.pluginClient.page(
+                                        nodeId = id,
+                                        detail = f.detail,
+                                        filterId = f.filterId,
+                                        cursor = "",
+                                        refresh = true,
+                                        previousEntries = previous,
+                                    )
                                 Kind.BILI ->
                                     f.detail?.let { sh.bili.detail(it, f.seasonId) }
                                         ?: sh.bili.feed(
@@ -1332,26 +1596,34 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
                             }
                         }
                     if (frame === f && f.requestGate.isPrimaryCurrent(reqSeq)) {
-                        if (src.isMediaServer && id == "home" && f.detail == null) {
-                            dirtyEmbyHomeTracker.clear(src.id)
-                            if (page.rawViews.isNotEmpty()) {
-                                sh.rawViews = page.rawViews
-                                sh.nodes = applyEmbyViewPreferences(page.rawViews, sh.embyViewsPref)
-                            } else {
+                        val incomingCount = page.sections.sumOf { it.entries.size }
+                        val preserveOldOnEmptyPluginRefresh =
+                            src.kind == Kind.PLUGIN &&
+                                f.detail == null &&
+                                previous.isNotEmpty() &&
+                                incomingCount == 0
+                        if (!preserveOldOnEmptyPluginRefresh) {
+                            if (src.isMediaServer && id == "home" && f.detail == null) {
+                                dirtyEmbyHomeTracker.clear(src.id)
+                                if (page.rawViews.isNotEmpty()) {
+                                    sh.rawViews = page.rawViews
+                                    sh.nodes = applyEmbyViewPreferences(page.rawViews, sh.embyViewsPref)
+                                } else {
+                                    sh.nodes = page.nodes
+                                }
+                            } else if (page.nodes.isNotEmpty()) {
                                 sh.nodes = page.nodes
                             }
-                        } else if (page.nodes.isNotEmpty()) {
-                            sh.nodes = page.nodes
+                            f.number = 1
+                            f.cursor = page.cursor
+                            f.loadError = ""
+                            if (page.selectedSeasonId.isNotBlank()) f.seasonId = page.selectedSeasonId
+                            if (page.selectedFilterId.isNotBlank() || id.startsWith("pgc_index:")) {
+                                f.filterId = page.selectedFilterId
+                            }
+                            f.page = page
+                            resetFrameScrollToTop(f)
                         }
-                        f.number = 1
-                        f.cursor = page.cursor
-                        f.loadError = ""
-                        if (page.selectedSeasonId.isNotBlank()) f.seasonId = page.selectedSeasonId
-                        if (page.selectedFilterId.isNotBlank() || id.startsWith("pgc_index:")) {
-                            f.filterId = page.selectedFilterId
-                        }
-                        f.page = page
-                        resetFrameScrollToTop(f)
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -1400,6 +1672,15 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
                             withContext(Dispatchers.IO) {
                                 val next =
                                     when (src.kind) {
+                                        Kind.PLUGIN ->
+                                            sh.pluginClient.page(
+                                                nodeId = id,
+                                                detail = f.detail,
+                                                filterId = f.filterId,
+                                                cursor = f.cursor,
+                                                refresh = false,
+                                                previousEntries = previous,
+                                            )
                                         Kind.BILI ->
                                             sh.bili.feed(
                                                 id,
@@ -1439,6 +1720,7 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
                                     liveAreas = page.liveAreas.ifEmpty { f.page.liveAreas },
                                     pgcIndexCondition = page.pgcIndexCondition ?: f.page.pgcIndexCondition,
                                     rawViews = page.rawViews.ifEmpty { f.page.rawViews },
+                                    leftRailItems = page.leftRailItems.ifEmpty { f.page.leftRailItems },
                                 )
                         }
                     } catch (e: CancellationException) {
@@ -1472,6 +1754,15 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         task(
             work = {
                 when (src.kind) {
+                    Kind.PLUGIN ->
+                        sh.pluginClient.page(
+                            nodeId = id,
+                            detail = f.detail,
+                            filterId = f.filterId,
+                            cursor = "",
+                            refresh = false,
+                            previousEntries = previous,
+                        )
                     Kind.BILI ->
                         f.detail?.let { sh.bili.detail(it, f.seasonId) }
                             ?: sh.bili.feed(
@@ -1556,7 +1847,16 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
 
     fun selectFilter(filterId: String) {
         val f = frame
-        if (f.filterId == filterId) return
+        if (f.filterId == filterId || (f.filterId.isBlank() && f.page.selectedFilterId == filterId)) return
+        if (s.kind == Kind.PLUGIN && f.page.leftRailItems.isNotEmpty()) {
+            f.page =
+                Page(
+                    sections = emptyList(),
+                    profileHeader = f.page.profileHeader,
+                    leftRailItems = f.page.leftRailItems,
+                    selectedFilterId = filterId,
+                )
+        }
         f.filterId = filterId
         f.cursor = ""
         f.number = 1
@@ -1587,15 +1887,24 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
 
     fun open(e: Entry, action: String) {
         when {
-            e.folder -> visit(NavigationNode(e.id, e.name, e.itemType))
+            e.folder -> {
+                if (s.kind == Kind.PLUGIN && e.itemType == "Channel") {
+                    visit(NavigationNode("ch:${e.id}", e.name, e.itemType), e)
+                } else {
+                    visit(NavigationNode(e.id, e.name, e.itemType))
+                }
+            }
             action == "play" -> {
                 val isBiliHistory =
                     s.kind == Kind.BILI &&
                         (frame.node.id == "history" ||
                             (frame.node.id == "me" &&
                                 (frame.filterId.isBlank() || frame.filterId.startsWith("history"))))
+                val isPluginHistory =
+                    s.kind == Kind.PLUGIN &&
+                        (frame.filterId == "history" || frame.page.selectedFilterId == "history")
                 val resumeAt =
-                    if (isBiliHistory && e.progress > 0L) e.progress
+                    if ((isBiliHistory || isPluginHistory) && e.progress > 0L) e.progress
                     else null
                 play(e, at = resumeAt)
             }
@@ -1699,7 +2008,10 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         val prefAudio = vault.get("bili_pref_audio").toIntOrNull() ?: 0
         val effectiveQueue =
             episodeQueue.ifEmpty {
-                if (src.isMediaServer && isActiveBrowseShelf && e.itemType == "Episode") {
+                if (src.kind == Kind.PLUGIN && isActiveBrowseShelf) {
+                    val secEntries = frame.page.sections.firstOrNull()?.entries.orEmpty().filter { !it.folder }
+                    if (secEntries.any { it.id == e.id }) secEntries else emptyList()
+                } else if (src.isMediaServer && isActiveBrowseShelf && e.itemType == "Episode") {
                     frame.page.sections.firstOrNull()?.entries.orEmpty().filter { it.itemType == "Episode" }
                 } else {
                     emptyList()
@@ -1746,6 +2058,7 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
                         offline.buildLocalOverrideTarget(baseTarget, completedLocal)
                     } else {
                         when (src.kind) {
+                            Kind.PLUGIN -> sh.pluginClient.play(e, qualityId = "", episodeQueue = effectiveQueue)
                             Kind.BILI -> sh.bili.play(e, prefQn, prefAudio)
                             Kind.EMBY,
                             Kind.JELLYFIN -> Emby(src).play(e, effectiveQueue)
@@ -1826,6 +2139,7 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
                         skipSegments = t.skipSegments,
                         externalIds = t.externalIds,
                         seekPreview = t.seekPreview,
+                        pluginPlayback = t.pluginPlayback,
                     )
             target = resolvedTarget
             if (useSeparate) {
@@ -1872,6 +2186,7 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
                 skipSegments = t.skipSegments,
                 externalIds = t.externalIds,
                 seekPreview = t.seekPreview,
+                pluginPlayback = t.pluginPlayback,
             )
         if (activePlaybackUsesSeparateWindow && preservedStart == null && isSamePlaybackTarget(target, selectedTarget)) {
             if (handoffToken.isNotBlank() && handoffToken != target?.prewarmToken) {

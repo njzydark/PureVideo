@@ -33,6 +33,61 @@ object PVIcons {
             .build()
     }
 
+    /** Generic dynamic JS plugin / modular extension icon (rounded square with interlocking prism). */
+    val BrandPlugin: ImageVector by lazy {
+        ImageVector.Builder("BrandPlugin", 24.dp, 24.dp, 24f, 24f)
+            .apply {
+                path(
+                    stroke = SolidColor(Color.White),
+                    strokeLineWidth = 1.9f,
+                    strokeLineCap = StrokeCap.Round,
+                    strokeLineJoin = StrokeJoin.Round,
+                ) {
+                    // Rounded modular block with plug notch
+                    moveTo(9.5f, 4.5f)
+                    arcTo(2.1f, 2.1f, 0f, true, true, 13.7f, 4.5f)
+                    lineTo(17.5f, 4.5f)
+                    arcTo(2f, 2f, 0f, false, true, 19.5f, 6.5f)
+                    lineTo(19.5f, 10.3f)
+                    arcTo(2.1f, 2.1f, 0f, true, true, 19.5f, 14.5f)
+                    lineTo(19.5f, 17.5f)
+                    arcTo(2f, 2f, 0f, false, true, 17.5f, 19.5f)
+                    lineTo(6.5f, 19.5f)
+                    arcTo(2f, 2f, 0f, false, true, 4.5f, 17.5f)
+                    lineTo(4.5f, 6.5f)
+                    arcTo(2f, 2f, 0f, false, true, 6.5f, 4.5f)
+                    close()
+                }
+            }
+            .build()
+    }
+
+    /** Generic wide-screen play badge icon usable by video-platform plugins declaring `icon: "play_screen"`. */
+    val BrandPlayScreen: ImageVector by lazy {
+        ImageVector.Builder("BrandPlayScreen", 24.dp, 24.dp, 24f, 24f)
+            .apply {
+                path(fill = SolidColor(Color.White), pathFillType = PathFillType.EvenOdd) {
+                    moveTo(12f, 4.2f)
+                    curveTo(2.1f, 4.2f, 1f, 4.5f, 1f, 12f)
+                    curveTo(1f, 19.5f, 2.1f, 19.8f, 12f, 19.8f)
+                    curveTo(21.9f, 19.8f, 23f, 19.5f, 23f, 12f)
+                    curveTo(23f, 4.5f, 21.9f, 4.2f, 12f, 4.2f)
+                    close()
+                    moveTo(9.8f, 8.5f)
+                    lineTo(16f, 12f)
+                    lineTo(9.8f, 15.5f)
+                    close()
+                }
+            }
+            .build()
+    }
+
+    fun resolvePluginIcon(iconKey: String?): ImageVector =
+        when (iconKey?.trim()?.lowercase()) {
+            "play_screen", "video_platform", "youtube", "play" -> BrandPlayScreen
+            else -> BrandPlugin
+        }
+
     val MoreHoriz: ImageVector by lazy {
         ImageVector.Builder("MoreHoriz", 24.dp, 24.dp, 24f, 24f)
             .apply {

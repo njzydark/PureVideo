@@ -726,7 +726,7 @@ fun BiliDanmakuOverlay(
     val p = a.p
     val dmMode = DanmakuDisplayMode.fromPref(p.dmMode)
     val showOverlay =
-        p.dm && a.t.source.kind == Kind.BILI && dmMode != DanmakuDisplayMode.SIDEBAR
+        p.dm && a.supportsSpatialDanmaku && dmMode != DanmakuDisplayMode.SIDEBAR
     if (!showOverlay) return
 
     val clock = remember(a) { DanmakuPlayheadClock() }

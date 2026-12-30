@@ -444,77 +444,81 @@ fun BiliInteractionPill(
                                 pos.y + coords.size.height * 0.5f,
                             )
                     }
-            }
-            .alpha(if (enabled) 1f else 0.56f)
-            .spatialHoverEffectGroup(group)
-            .let { base ->
-                when {
-                    !enabled -> base
-                    onLongClick != null ->
-                        base.silentCombinedClick(label = label, onClick = onClick, onLongClick = onLongClick)
-                    else -> base.silentClick(label = label, on = onClick)
-                }
-            }
-            .spatialHoverEffect {
-                animation(tween(durationMillis = 145, easing = FastOutSlowInEasing)) {
-                    scale(if (it.isActive && enabled) 1.03f else 1f)
-                }
             },
         contentAlignment = Alignment.Center,
     ) {
-        // Restrained VisionOS neutral smoked glass capsule (no loud neon pill fill — only the icon carries jewel color)
         Box(
-            Modifier.matchParentSize()
+            Modifier.height(height)
+                .alpha(if (enabled) 1f else 0.56f)
+                .spatialHoverEffectGroup(group)
                 .clip(CircleShape)
-                .background(if (active) Color.White.copy(alpha = 0.15f) else PVColors.pillDefault)
-                .border(
-                    if (active) 0.85.dp else 0.6.dp,
-                    if (active) Color.White.copy(alpha = 0.30f) else PVColors.borderHairline,
-                    CircleShape,
-                )
-        )
-        Box(
-            Modifier.matchParentSize()
-                .spatialHoverEffect {
-                    animation(tween(durationMillis = 135, easing = FastOutSlowInEasing)) {
-                        alpha(if (it.isActive && enabled) 1f else 0f)
+                .let { base ->
+                    when {
+                        !enabled -> base
+                        onLongClick != null ->
+                            base.silentCombinedClick(label = label, onClick = onClick, onLongClick = onLongClick)
+                        else -> base.silentClick(label = label, on = onClick)
                     }
                 }
-                .clip(CircleShape)
-                .background(Color.White.copy(alpha = 0.12f))
-                .border(0.75.dp, Color.White.copy(alpha = 0.28f), CircleShape)
-        )
-        Row(
-            Modifier.padding(horizontal = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                .spatialHoverEffect {
+                    animation(tween(durationMillis = 145, easing = FastOutSlowInEasing)) {
+                        scale(if (it.isActive && enabled) 1.03f else 1f)
+                    }
+                },
+            contentAlignment = Alignment.Center,
         ) {
-            if (spatialKind != null) {
-                SpatialActionIcon(
-                    icon = icon,
-                    color = if (active) activeIconTint else Color.White.copy(alpha = 0.90f),
-                    size = 16.dp,
-                    kind = spatialKind,
-                    triggerSeq = spatialTriggerSeq,
-                    delayMs = spatialDelayMs,
-                )
-            } else {
-                Glyph(
-                    icon,
-                    color = if (active) activeIconTint else Color.White.copy(alpha = 0.90f),
-                    size = 16.dp,
+            // Restrained VisionOS neutral smoked glass capsule (no loud neon pill fill — only the icon carries jewel color)
+            Box(
+                Modifier.matchParentSize()
+                    .background(if (active) Color.White.copy(alpha = 0.15f) else PVColors.pillDefault, CircleShape)
+                    .border(
+                        if (active) 0.85.dp else 0.6.dp,
+                        if (active) Color.White.copy(alpha = 0.30f) else PVColors.borderHairline,
+                        CircleShape,
+                    )
+            )
+            Box(
+                Modifier.matchParentSize()
+                    .spatialHoverEffect {
+                        animation(tween(durationMillis = 135, easing = FastOutSlowInEasing)) {
+                            alpha(if (it.isActive && enabled) 1f else 0f)
+                        }
+                    }
+                    .background(Color.White.copy(alpha = 0.12f), CircleShape)
+                    .border(0.75.dp, Color.White.copy(alpha = 0.28f), CircleShape)
+            )
+            Row(
+                Modifier.padding(horizontal = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (spatialKind != null) {
+                    SpatialActionIcon(
+                        icon = icon,
+                        color = if (active) activeIconTint else Color.White.copy(alpha = 0.90f),
+                        size = 16.dp,
+                        kind = spatialKind,
+                        triggerSeq = spatialTriggerSeq,
+                        delayMs = spatialDelayMs,
+                    )
+                } else {
+                    Glyph(
+                        icon,
+                        color = if (active) activeIconTint else Color.White.copy(alpha = 0.90f),
+                        size = 16.dp,
+                    )
+                }
+                PVText(
+                    label,
+                    style =
+                        PicoTheme.typography.labelLarge.copy(
+                            fontSize = 13.sp,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                            fontFeatureSettings = "tnum",
+                        ),
+                    color = if (active) Color.White else PVColors.textPrimary,
                 )
             }
-            PVText(
-                label,
-                style =
-                    PicoTheme.typography.labelLarge.copy(
-                        fontSize = 13.sp,
-                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                        fontFeatureSettings = "tnum",
-                    ),
-                color = if (active) Color.White else PVColors.textPrimary,
-            )
         }
         if (spatialKind != null) {
             SpatialActionBurstLayer(

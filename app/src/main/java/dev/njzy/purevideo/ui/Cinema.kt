@@ -80,6 +80,10 @@ import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
 import dev.njzy.puremvc.MvcEngineStats
 import dev.njzy.puremvc.MvcStreamLayout
 import dev.njzy.purevideo.core.model.*
+import dev.njzy.purevideo.core.plugin.PluginProgressReporter
+import dev.njzy.purevideo.core.plugin.PluginSourceClient
+import dev.njzy.purevideo.core.plugin.PluginStreamTransport
+import dev.njzy.purevideo.core.plugin.buildPluginPlaybackTarget
 import dev.njzy.purevideo.core.source.*
 import dev.njzy.purevideo.core.source.bili.applyOptimisticInteraction
 import dev.njzy.purevideo.core.source.bili.applyOptimisticReplyLike
@@ -145,12 +149,45 @@ fun computeEffectiveVolumeStep(
 }
 
 class Session(val l: Library, initialTarget: PlaybackTarget) {
+    val pluginProgressReporter: PluginProgressReporter? =
+        if (initialTarget.source.isPlugin && !initialTarget.isLive) {
+            PluginProgressReporter(
+                itemId = initialTarget.item.id,
+                durationMs = initialTarget.item.duration,
+                trackingToken = initialTarget.pluginPlayback?.trackingToken.orEmpty(),
+                scope = l.scope,
+                onSubmit = { itemId, posMs, durMs, state, tok ->
+                    runCatching {
+                        PluginSourceClient(initialTarget.source, l.plugins).reportProgress(
+                            itemId = itemId,
+                            positionMs = posMs,
+                            durationMs = durMs,
+                            state = state,
+                            trackingToken = tok,
+                        )
+                    }
+                },
+            )
+        } else null
+    private var pluginQualityJob: Job? = null
+    private var triedSabrFallback = false
+    private val triedSabrVideoItags = mutableSetOf<Int>()
+    private val triedSabrAudioItags = mutableSetOf<Int>()
     var t by mutableStateOf(initialTarget)
     var p by mutableStateOf(
         resolveSessionInitialPrefs(
             loaded = l.vault.read(initialTarget),
             carriedPlaySpeed = l.pendingPlaySpeed.also { l.pendingPlaySpeed = null },
-        )
+        ).let { base ->
+            val pluginLiveChatDefault =
+                initialTarget.source.kind == Kind.PLUGIN &&
+                    initialTarget.isLive &&
+                    l.plugins.getInstalled(initialTarget.source.pluginId.orEmpty())
+                        ?.manifest
+                        ?.capabilities
+                        ?.liveChat == true
+            if (pluginLiveChatDefault) base.copy(dm = true) else base
+        }
     )
     var autoStereo by mutableStateOf(
         detectStereoOnOpen(
@@ -203,8 +240,34 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
             isLive = initialTarget.isLive,
             biliDualWingsPref = p.biliDualWings,
         )
-    var panel by mutableStateOf(if (initialBiliDualWings) "评论" else "")
-    var leftPanel by mutableStateOf(if (initialBiliDualWings) "详情" else "")
+    private val initialPluginCaps =
+        if (initialTarget.source.kind == Kind.PLUGIN) {
+            l.plugins.getInstalled(initialTarget.source.pluginId.orEmpty())?.manifest?.capabilities
+                ?: dev.njzy.purevideo.core.plugin.PluginCapabilities()
+        } else {
+            dev.njzy.purevideo.core.plugin.PluginCapabilities()
+        }
+    private val initialPluginDualWings =
+        shouldAutoOpenPluginDualWings(
+            isPlugin = initialTarget.source.kind == Kind.PLUGIN,
+            isLive = initialTarget.isLive,
+            supportsDualWings =
+                initialPluginCaps.comments || initialPluginCaps.detail || initialPluginCaps.interactions,
+            pluginDualWingsPref = p.pluginDualWings,
+        )
+    var panel by mutableStateOf(
+        when {
+            initialBiliDualWings -> "评论"
+            initialPluginDualWings ->
+                when {
+                    initialPluginCaps.comments -> "评论"
+                    initialTarget.videoOptions.isNotEmpty() -> "画质"
+                    else -> "银幕"
+                }
+            else -> ""
+        }
+    )
+    var leftPanel by mutableStateOf(if (initialBiliDualWings || initialPluginDualWings) "详情" else "")
     var error by mutableStateOf("")
     var loading by mutableStateOf(true)
     var retrying by mutableStateOf(false)
@@ -220,6 +283,395 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
     var bufferingHudKind by mutableStateOf(BufferingHudKind.NONE)
     var danmakuList by mutableStateOf(listOf<Dan>())
     var danmakuLoading by mutableStateOf(false)
+    val pluginCapabilities: dev.njzy.purevideo.core.plugin.PluginCapabilities
+        get() =
+            if (t.source.kind == Kind.PLUGIN) {
+                l.plugins.getInstalled(t.source.pluginId.orEmpty())?.manifest?.capabilities
+                    ?: dev.njzy.purevideo.core.plugin.PluginCapabilities()
+            } else {
+                dev.njzy.purevideo.core.plugin.PluginCapabilities()
+            }
+    val supportsSpatialDanmaku: Boolean
+        get() =
+            t.source.kind == Kind.BILI ||
+                (t.source.kind == Kind.PLUGIN && t.isLive && pluginCapabilities.liveChat)
+    val supportsPluginDualWings: Boolean
+        get() =
+            t.source.kind == Kind.PLUGIN &&
+                (
+                    (t.isLive && pluginCapabilities.liveChat) ||
+                        (!t.isLive && (pluginCapabilities.comments || pluginCapabilities.detail || pluginCapabilities.interactions))
+                )
+    var pluginDetailHero by mutableStateOf<Entry?>(null)
+    var pluginRelated by mutableStateOf(listOf<Entry>())
+    var pluginMetaLoading by mutableStateOf(false)
+    private var pluginDetailLoadedForId = ""
+    private var pluginDetailJob: Job? = null
+    var pluginInteraction by mutableStateOf<dev.njzy.purevideo.core.plugin.PluginInteractionState?>(null)
+    var pluginInteractionBusy by mutableStateOf("")
+    var pluginInteractionFeedback by mutableStateOf("")
+    var pluginInteractionActionSeq by mutableIntStateOf(0)
+    private var pluginInteractionLoadedForId = ""
+    private val pluginCommentLikeInFlight = mutableSetOf<String>()
+    var pluginComments by mutableStateOf(listOf<dev.njzy.purevideo.core.plugin.PluginComment>())
+    var pluginCommentsTotal by mutableStateOf("")
+    var pluginCommentsCursor by mutableStateOf("")
+    var pluginCommentsHasMore by mutableStateOf(false)
+    var pluginCommentsSort by mutableStateOf("top")
+    var pluginCommentsSortOptions by mutableStateOf(listOf<dev.njzy.purevideo.core.plugin.PluginSortOption>())
+    var pluginCommentsDisabled by mutableStateOf(false)
+    var pluginCommentsLoading by mutableStateOf(false)
+    var pluginCommentsError by mutableStateOf("")
+    val pluginExpandedReplies = mutableStateMapOf<String, List<dev.njzy.purevideo.core.plugin.PluginComment>>()
+    val pluginReplyCursors = mutableStateMapOf<String, String>()
+    val pluginReplyLoading = mutableStateMapOf<String, Boolean>()
+    private var pluginCommentsLoadedForId = ""
+    private var pluginCommentsJob: Job? = null
+    var pluginLiveChatMessages by mutableStateOf(listOf<dev.njzy.purevideo.core.plugin.PluginLiveChatMessage>())
+    var pluginLiveChatEnded by mutableStateOf(false)
+    var pluginLiveChatError by mutableStateOf("")
+    private val seenPluginLiveChatIds = LinkedHashSet<String>()
+
+    fun ensurePluginDetailLoaded() {
+        if (t.source.kind != Kind.PLUGIN || t.isLive) return
+        val id = t.item.id
+        if (id.isBlank() || pluginDetailLoadedForId == id) return
+        pluginDetailLoadedForId = id
+        pluginDetailJob?.cancel()
+        pluginMetaLoading = true
+        pluginDetailJob =
+            l.scope.launch {
+                val res =
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            dev.njzy.purevideo.core.plugin.PluginSourceClient(t.source, l.plugins)
+                                .page(nodeId = "", detail = t.item)
+                        }
+                    }
+                if (t.item.id != id) return@launch
+                pluginMetaLoading = false
+                res.onSuccess { page ->
+                    if (page.hero != null) pluginDetailHero = page.hero
+                    val rel = page.sections.flatMap { it.entries }.filter { it.id != id }
+                    if (rel.isNotEmpty()) pluginRelated = rel
+                    if (page.pluginInteractions != null && pluginInteraction == null) {
+                        pluginInteraction = page.pluginInteractions
+                    }
+                }
+            }
+    }
+
+    fun playPluginRelated(item: Entry) {
+        if (t.source.kind != Kind.PLUGIN) return
+        save()
+        if (started) {
+            pluginProgressReporter?.reportTerminal(elapsedRealtime(), time, ended = false)
+        }
+        l.play(
+            e = item,
+            at = item.progress.takeIf { it > 0L },
+            carrySpeed = sanitizePlaybackSpeed(p.playSpeed),
+            sourceOverride = t.source,
+        )
+    }
+
+    fun persistPluginDualWings(enabled: Boolean) {
+        if (t.source.kind != Kind.PLUGIN || t.isLive) return
+        if (p.pluginDualWings != enabled) {
+            p = p.copy(pluginDualWings = enabled)
+        }
+        val existing = l.vault.readGlobalCinemaPrefs() ?: GlobalCinemaPrefs()
+        if (existing.pluginDualWings != enabled) {
+            l.vault.writeGlobalCinemaPrefs(existing.copy(pluginDualWings = enabled))
+        }
+    }
+
+    fun togglePluginDualWings() {
+        if (!supportsPluginDualWings) return
+        activePopover = BottomPopover.NONE
+        if (t.isLive) {
+            leftWing(if (leftPanel.isEmpty()) "弹幕流" else "")
+            return
+        }
+        val (nextLeft, nextRight, nextPersist) =
+            resolvePluginDualWingsToggle(
+                currentLeftPanel = leftPanel,
+                currentRightPanel = panel,
+                hasComments = pluginCapabilities.comments,
+                hasQuality = t.videoOptions.isNotEmpty(),
+            )
+        leftPanel = nextLeft
+        panel = nextRight
+        persistPluginDualWings(nextPersist)
+        if (nextLeft == "详情") {
+            ensurePluginDetailLoaded()
+            ensurePluginInteractionLoaded()
+        }
+        if (nextRight == "评论") {
+            ensurePluginCommentsLoaded()
+            ensurePluginInteractionLoaded()
+        }
+        touch()
+    }
+
+    fun ensurePluginInteractionLoaded() {
+        if (t.source.kind != Kind.PLUGIN || !pluginCapabilities.interactions) return
+        val id = t.item.id
+        if (id.isBlank() || pluginInteractionLoadedForId == id) return
+        pluginInteractionLoadedForId = id
+        l.scope.launch {
+            val loaded =
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        dev.njzy.purevideo.core.plugin.PluginSourceClient(t.source, l.plugins)
+                            .getInteractions(itemId = id, channelId = t.item.authorMid)
+                    }.getOrNull()
+                }
+            if (loaded != null && t.item.id == id) {
+                pluginInteraction = loaded
+            }
+        }
+    }
+
+    fun performPluginInteraction(action: String, nextActive: Boolean) {
+        if (t.source.kind != Kind.PLUGIN || !pluginCapabilities.interactions) return
+        if (pluginInteractionBusy.isNotEmpty()) return
+        val prev = pluginInteraction
+        val id = t.item.id
+        val chId = prev?.channelId?.ifBlank { t.item.authorMid } ?: t.item.authorMid
+        // Optimistic update so Bilibili-parity spatial burst triggers immediately on tap when signed in
+        val optimistic =
+            if (prev != null && !prev.requiresAuth) {
+                when (action) {
+                    "like" -> prev.copy(liked = nextActive)
+                    "subscribe" -> prev.copy(subscribed = nextActive)
+                    "save" -> prev.copy(saved = nextActive)
+                    else -> prev
+                }
+            } else null
+        if (optimistic != null) {
+            pluginInteraction = optimistic
+            pluginInteractionActionSeq++
+        }
+        pluginInteractionBusy = action
+        pluginInteractionFeedback = ""
+        l.scope.launch {
+            val res =
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        dev.njzy.purevideo.core.plugin.PluginSourceClient(t.source, l.plugins)
+                            .performAction(action = action, itemId = id, channelId = chId, active = nextActive)
+                    }
+                }
+            pluginInteractionBusy = ""
+            res.onSuccess { act ->
+                if (t.item.id == id) {
+                    if (act.state != null) {
+                        pluginInteraction = act.state
+                        if (optimistic == null && act.ok) pluginInteractionActionSeq++
+                    } else if (!act.ok && prev != null) {
+                        pluginInteraction = prev
+                    }
+                }
+                val feedbackMsg =
+                    resolvePluginActionFeedbackMessage(
+                        action = action,
+                        ok = act.ok,
+                        requiresAuth = act.requiresAuth,
+                        rawMessage = act.message,
+                    )
+                if (feedbackMsg.isNotBlank()) {
+                    flashShortcutHud(feedbackMsg)
+                }
+            }.onFailure { err ->
+                if (t.item.id == id && prev != null) pluginInteraction = prev
+                val msg = (err as? Failure)?.label ?: err.message.orEmpty()
+                if (msg.isNotBlank()) flashShortcutHud(msg)
+            }
+            touch()
+        }
+    }
+
+    fun togglePluginCommentLike(
+        comment: dev.njzy.purevideo.core.plugin.PluginComment,
+        parentCommentId: String? = null,
+    ) {
+        if (t.source.kind != Kind.PLUGIN) return
+        if (!pluginCommentLikeInFlight.add(comment.id)) return
+        val nextLiked = !comment.liked
+        val updated =
+            comment.copy(
+                liked = nextLiked,
+                likeCountText = adjustPluginCommentLikeCount(comment.likeCountText, comment.liked, nextLiked),
+            )
+        fun replace(item: dev.njzy.purevideo.core.plugin.PluginComment) {
+            if (parentCommentId == null) {
+                pluginComments = pluginComments.map { if (it.id == item.id) item else it }
+            } else {
+                val cur = pluginExpandedReplies[parentCommentId] ?: return
+                pluginExpandedReplies[parentCommentId] = cur.map { if (it.id == item.id) item else it }
+            }
+        }
+        replace(updated)
+        touch()
+        val videoId = t.item.id
+        l.scope.launch {
+            val res =
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        dev.njzy.purevideo.core.plugin.PluginSourceClient(t.source, l.plugins)
+                            .performAction(
+                                action = "like_comment",
+                                itemId = videoId,
+                                channelId = comment.id,
+                                active = nextLiked,
+                            )
+                    }
+                }
+            res.onSuccess { act ->
+                if (act.requiresAuth) {
+                    replace(comment)
+                    flashShortcutHud(act.message.ifBlank { "请先登录账号后再点赞评论" })
+                } else if (!act.ok && act.message.isNotBlank() && !act.message.contains("不支持")) {
+                    replace(comment)
+                    flashShortcutHud(act.message)
+                }
+            }.onFailure {
+                // Keep optimistic toggle only if plugin lacks remote comment-like endpoint; otherwise rollback
+            }
+            pluginCommentLikeInFlight.remove(comment.id)
+        }
+    }
+
+    fun ensurePluginCommentsLoaded() {
+        if (t.source.kind != Kind.PLUGIN || t.isLive || !pluginCapabilities.comments) return
+        val id = t.item.id
+        if (id.isBlank() || pluginCommentsLoadedForId == id) return
+        pluginCommentsLoadedForId = id
+        pluginComments = emptyList()
+        pluginCommentsTotal = ""
+        pluginCommentsCursor = ""
+        pluginCommentsHasMore = false
+        pluginCommentsDisabled = false
+        pluginCommentsError = ""
+        pluginExpandedReplies.clear()
+        pluginReplyCursors.clear()
+        loadPluginComments(sort = pluginCommentsSort, cursor = "", append = false)
+    }
+
+    fun switchPluginCommentsSort(sortId: String) {
+        if (pluginCommentsSort == sortId && pluginComments.isNotEmpty()) return
+        pluginCommentsSort = sortId
+        pluginExpandedReplies.clear()
+        pluginReplyCursors.clear()
+        loadPluginComments(sort = sortId, cursor = "", append = false)
+        touch()
+    }
+
+    fun loadPluginComments(sort: String, cursor: String, append: Boolean) {
+        if (t.source.kind != Kind.PLUGIN || !pluginCapabilities.comments) return
+        val id = t.item.id
+        if (id.isBlank()) return
+        if (!append) pluginCommentsJob?.cancel()
+        pluginCommentsLoading = true
+        pluginCommentsError = ""
+        pluginCommentsJob =
+            l.scope.launch {
+                val res =
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            dev.njzy.purevideo.core.plugin.PluginSourceClient(t.source, l.plugins)
+                                .getComments(itemId = id, sort = sort, cursor = cursor)
+                        }
+                    }
+                if (t.item.id != id) return@launch
+                pluginCommentsLoading = false
+                res.onSuccess { page ->
+                    if (page.sortOptions.isNotEmpty()) pluginCommentsSortOptions = page.sortOptions
+                    if (page.totalText.isNotBlank()) pluginCommentsTotal = page.totalText
+                    pluginCommentsDisabled = page.commentsDisabled
+                    pluginCommentsCursor = page.cursor
+                    pluginCommentsHasMore = page.hasMore && page.cursor.isNotBlank()
+                    if (append) {
+                        val seen = pluginComments.mapTo(HashSet()) { it.id }
+                        pluginComments = pluginComments + page.items.filter { seen.add(it.id) }
+                    } else {
+                        pluginComments = page.items
+                    }
+                }.onFailure { err ->
+                    pluginCommentsError = (err as? Failure)?.label ?: err.message.orEmpty().ifBlank { "评论加载失败" }
+                }
+            }
+    }
+
+    fun loadPluginSubReplies(
+        comment: dev.njzy.purevideo.core.plugin.PluginComment,
+        append: Boolean,
+    ) {
+        if (t.source.kind != Kind.PLUGIN || pluginReplyLoading[comment.id] == true) return
+        val cur = if (append) pluginReplyCursors[comment.id].orEmpty() else comment.replyCursor
+        if (cur.isBlank()) return
+        val id = t.item.id
+        pluginReplyLoading[comment.id] = true
+        l.scope.launch {
+            val res =
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        dev.njzy.purevideo.core.plugin.PluginSourceClient(t.source, l.plugins)
+                            .getCommentReplies(itemId = id, commentId = comment.id, cursor = cur)
+                    }
+                }
+            pluginReplyLoading[comment.id] = false
+            res.onSuccess { page ->
+                if (t.item.id != id) return@onSuccess
+                val existing = if (append) pluginExpandedReplies[comment.id].orEmpty() else emptyList()
+                val seen = existing.mapTo(HashSet()) { it.id }
+                pluginExpandedReplies[comment.id] = existing + page.items.filter { seen.add(it.id) }
+                pluginReplyCursors[comment.id] = if (page.hasMore) page.cursor else ""
+            }
+        }
+    }
+
+    fun appendPluginLiveChatBatch(batch: dev.njzy.purevideo.core.plugin.PluginLiveChatBatch) {
+        val fresh =
+            batch.messages.filter { msg ->
+                if (seenPluginLiveChatIds.contains(msg.id)) false
+                else {
+                    seenPluginLiveChatIds.add(msg.id)
+                    if (seenPluginLiveChatIds.size > 600) {
+                        val iter = seenPluginLiveChatIds.iterator()
+                        if (iter.hasNext()) {
+                            iter.next()
+                            iter.remove()
+                        }
+                    }
+                    true
+                }
+            }
+        if (fresh.isNotEmpty()) {
+            pluginLiveChatMessages = (pluginLiveChatMessages + fresh).takeLast(300)
+            val newDans =
+                mapPluginLiveChatToDanmaku(
+                    messages = fresh,
+                    baseClockMs = currentLiveClockMs(),
+                    pollIntervalMs = batch.pollIntervalMs,
+                )
+            if (newDans.isNotEmpty()) {
+                danmakuList = (danmakuList + newDans).takeLast(360)
+            }
+        }
+        if (batch.ended) {
+            pluginLiveChatEnded = true
+            if (batch.message.isNotBlank()) pluginLiveChatError = batch.message
+        }
+    }
+
+    fun resetPluginLiveChat() {
+        seenPluginLiveChatIds.clear()
+        pluginLiveChatMessages = emptyList()
+        pluginLiveChatEnded = false
+        pluginLiveChatError = ""
+    }
     var replyMode by mutableIntStateOf(3)
     var replies by mutableStateOf(listOf<BiliReply>())
     var replyTotal by mutableIntStateOf(0)
@@ -431,13 +883,28 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         decodedH = resolutionTracker.decodedH
     }
 
-    private fun seededVideoBitrateBps(): Long =
-        t.activeVideoOption?.bandwidth?.takeIf { it > 0L }
+    private fun seededVideoBitrateBps(): Long {
+        val sabrItag = t.pluginPlayback?.sabr?.selectedVideoItag ?: 0
+        val sabrBr =
+            if (sabrItag > 0) {
+                t.pluginPlayback?.sabr?.videoFormats?.firstOrNull { it.itag == sabrItag }?.bitrate ?: 0L
+            } else 0L
+        return t.activeVideoOption?.bandwidth?.takeIf { it > 0L }
+            ?: sabrBr.takeIf { it > 0L }
             ?: t.item.versionSpec?.bitrateBps?.takeIf { it > 0L }
             ?: 0L
+    }
 
-    private fun seededAudioBitrateBps(): Long =
-        t.activeAudioOption?.bandwidth?.takeIf { it > 0L } ?: 0L
+    private fun seededAudioBitrateBps(): Long {
+        val sabrAudioItag = t.pluginPlayback?.sabr?.selectedAudioItag ?: 0
+        val sabrBr =
+            if (sabrAudioItag > 0) {
+                t.pluginPlayback?.sabr?.audioFormats?.firstOrNull { it.itag == sabrAudioItag }?.bitrate ?: 0L
+            } else 0L
+        return t.activeAudioOption?.bandwidth?.takeIf { it > 0L }
+            ?: sabrBr.takeIf { it > 0L }
+            ?: 0L
+    }
 
     fun resetVideoStreamMetrics(seedSourceW: Int = 0, seedSourceH: Int = 0) {
         lastVideoFormat = null
@@ -614,7 +1081,8 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                             val isLocalOffline =
                                 t.url.startsWith("file:", ignoreCase = true) || t.url.startsWith("/")
                             val needsRefresh =
-                                !isLocalOffline && (t.source.isMediaServer || t.source.kind == Kind.BILI)
+                                !isLocalOffline &&
+                                    (t.source.isMediaServer || t.source.kind == Kind.BILI || t.source.kind == Kind.PLUGIN)
                             if (needsRefresh) {
                                 retryController.markRefreshingLink()
                                 retryStatus = "刷新地址…"
@@ -631,6 +1099,13 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                                                     item,
                                                     t.selectedVideoQn,
                                                     t.selectedAudioId,
+                                                )
+                                            },
+                                            pluginFetcher = { src, item, qid ->
+                                                PluginSourceClient(src, l.plugins).play(
+                                                    item = item,
+                                                    qualityId = qid,
+                                                    episodeQueue = t.episodeQueue,
                                                 )
                                             },
                                         )
@@ -689,7 +1164,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         retrying = true
         loading = true
         retryStatus =
-            if (t.source.isMediaServer || t.source.kind == Kind.BILI) "刷新地址…"
+            if (t.source.isMediaServer || t.source.kind == Kind.BILI || t.source.kind == Kind.PLUGIN) "刷新地址…"
             else "重连中…"
         retryJob =
             l.scope.launch {
@@ -706,6 +1181,13 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                                             item,
                                             t.selectedVideoQn,
                                             t.selectedAudioId,
+                                        )
+                                    },
+                                    pluginFetcher = { src, item, qid ->
+                                        PluginSourceClient(src, l.plugins).play(
+                                            item = item,
+                                            qualityId = qid,
+                                            episodeQueue = t.episodeQueue,
                                         )
                                     },
                                 )
@@ -747,7 +1229,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
     private var lastGestureDxDp = 0f
     private var lastGestureUpwardDp = 0f
 
-    val isPersistentBiliDualWings: Boolean
+    val isPersistentDualWings: Boolean
         get() =
             isPersistentBiliDualWingsActive(
                 isBili = t.source.kind == Kind.BILI,
@@ -755,7 +1237,14 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                 biliDualWingsPref = p.biliDualWings,
                 panel = panel,
                 leftPanel = leftPanel,
-            )
+            ) ||
+                isPersistentPluginDualWingsActive(
+                    isPlugin = t.source.kind == Kind.PLUGIN,
+                    isLive = t.isLive,
+                    pluginDualWingsPref = p.pluginDualWings,
+                    panel = panel,
+                    leftPanel = leftPanel,
+                )
 
     fun currentGestureConfig(): SpatialGestureConfig =
         SpatialGestureConfig(
@@ -771,7 +1260,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
 
     fun currentGestureGuards(): SpatialGestureGuards {
         val hasBlockingOverlay =
-            hasBlockingPlayerDrawer(panel, leftPanel, isPersistentBiliDualWings) ||
+            hasBlockingPlayerDrawer(panel, leftPanel, isPersistentDualWings) ||
                 hasBottomPopoverOpen ||
                 activePopover != BottomPopover.NONE ||
                 error.isNotEmpty() ||
@@ -1105,7 +1594,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         val transition = resolvePlayerLockTransition(p.biliDualWings)
         activePopover = BottomPopover.NONE
         locked = transition.locked
-        // Temporary screen-clear during lock without altering persisted `biliDualWings` preference
+        // Temporary screen-clear during lock without altering persisted `biliDualWings` / `pluginDualWings` preference
         panel = transition.nextPanel
         leftPanel = transition.nextLeftPanel
         touch()
@@ -1122,7 +1611,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
             resolvePlayerScreenTapAction(
                 panel = panel,
                 leftPanel = leftPanel,
-                persistentBiliDualWings = isPersistentBiliDualWings,
+                persistentBiliDualWings = isPersistentDualWings,
                 locked = locked,
                 visible = visible,
                 barIdle = barIdle,
@@ -1210,6 +1699,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                 biliParts = biliParts,
                 biliSeasonEpisodes = biliSeasonEpisodes,
                 biliRelated = biliRelated,
+                pluginRelated = pluginRelated,
             )
 
     val autoNextSessionKey: String
@@ -1234,6 +1724,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
             if (started) {
                 send("/Stopped")
                 reportBiliHistory(force = true)
+                pluginProgressReporter?.reportTerminal(elapsedRealtime(), time, ended = ended)
             }
             l.play(
                 e = candidate.entry,
@@ -1317,6 +1808,12 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                 shouldClearBiliDualWingsOnWingClose(leftPanel, panel)
         ) {
             persistBiliDualWings(false)
+        } else if (
+            t.source.kind == Kind.PLUGIN &&
+                !t.isLive &&
+                shouldClearBiliDualWingsOnWingClose(leftPanel, panel)
+        ) {
+            persistPluginDualWings(false)
         }
         touch()
     }
@@ -1329,6 +1826,12 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                 shouldClearBiliDualWingsOnWingClose(leftPanel, panel)
         ) {
             persistBiliDualWings(false)
+        } else if (
+            t.source.kind == Kind.PLUGIN &&
+                !t.isLive &&
+                shouldClearBiliDualWingsOnWingClose(leftPanel, panel)
+        ) {
+            persistPluginDualWings(false)
         }
         touch()
     }
@@ -1338,6 +1841,9 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         if (panel == "评论" && t.source.kind == Kind.BILI) {
             ensureRepliesLoaded()
             ensureBiliInteractionLoaded()
+        } else if (panel == "评论" && t.source.kind == Kind.PLUGIN) {
+            ensurePluginCommentsLoaded()
+            ensurePluginInteractionLoaded()
         }
         if (
             panel.isEmpty() &&
@@ -1346,6 +1852,13 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                 shouldClearBiliDualWingsOnWingClose(leftPanel, panel)
         ) {
             persistBiliDualWings(false)
+        } else if (
+            panel.isEmpty() &&
+                t.source.kind == Kind.PLUGIN &&
+                !t.isLive &&
+                shouldClearBiliDualWingsOnWingClose(leftPanel, panel)
+        ) {
+            persistPluginDualWings(false)
         }
         touch()
     }
@@ -1355,6 +1868,9 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         if ((leftPanel == "详情" || leftPanel == "选集") && t.source.kind == Kind.BILI) {
             ensureBiliMetaLoaded()
             ensureBiliInteractionLoaded()
+        } else if (leftPanel == "详情" && t.source.kind == Kind.PLUGIN) {
+            ensurePluginDetailLoaded()
+            ensurePluginInteractionLoaded()
         }
         if (
             leftPanel.isEmpty() &&
@@ -1363,6 +1879,13 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                 shouldClearBiliDualWingsOnWingClose(leftPanel, panel)
         ) {
             persistBiliDualWings(false)
+        } else if (
+            leftPanel.isEmpty() &&
+                t.source.kind == Kind.PLUGIN &&
+                !t.isLive &&
+                shouldClearBiliDualWingsOnWingClose(leftPanel, panel)
+        ) {
+            persistPluginDualWings(false)
         }
         touch()
     }
@@ -1370,12 +1893,133 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
     fun setDanmakuMode(mode: DanmakuDisplayMode) {
         p = p.copy(dm = true, dmMode = mode.prefValue)
         if (mode != DanmakuDisplayMode.OVERLAY) {
-            leftPanel = "弹幕流"
+            if (t.source.kind == Kind.BILI || (t.source.kind == Kind.PLUGIN && t.isLive && pluginCapabilities.liveChat)) {
+                leftPanel = "弹幕流"
+            }
         }
         touch()
     }
 
     private fun activeBili(): Bili = l.biliFor(t.source)
+
+    /**
+     * Switches video quality inside an active `Kind.PLUGIN` playback session while strictly
+     * preserving current playback position, pause state, and episode queue (session-only).
+     */
+    fun switchPluginQuality(option: BiliVideoOption) {
+        if (t.source.kind != Kind.PLUGIN) return
+        if (option.qn == t.selectedVideoQn) return
+        val curDesc = t.pluginPlayback ?: return
+        val resumeAt =
+            if (!pendingSeekActive) maxOf(time, exo?.currentPosition?.takeIf { it >= 0L } ?: 0L)
+            else time
+        cancelRetry()
+        pluginQualityJob?.cancel()
+        time = resumeAt
+        bufferedMs = 0L
+        retryController.setSeekPosition(resumeAt)
+        error = ""
+        loading = true
+
+        // Fast-path: update already-resolved SABR or direct descriptor in-memory without redundant RPC
+        val matchingSpec =
+            curDesc.videoOptions.firstOrNull {
+                it.itag == option.qn || it.height == option.qn || it.qualityId == option.qn.toString()
+            }
+        if (matchingSpec != null && curDesc.transport == PluginStreamTransport.UMP_SABR && curDesc.sabr != null) {
+            triedSabrFallback = false
+            triedSabrVideoItags.clear()
+            triedSabrAudioItags.clear()
+            val pairedAudio =
+                dev.njzy.purevideo.player.sabr.pickBestSabrAudioForVideo(
+                    curDesc.sabr.audioFormats,
+                    matchingSpec,
+                ) ?: curDesc.sabr.audioFormats.firstOrNull()
+            pluginQualityJob =
+                l.scope.launch {
+                    val freshPoToken =
+                        withContext(Dispatchers.IO) {
+                            runCatching {
+                                PluginSourceClient(t.source, l.plugins).refreshPoToken(t.item.id, force = false)
+                            }.getOrNull().orEmpty()
+                        }.ifBlank { curDesc.sabr.poToken }
+                    val updatedDesc =
+                        curDesc.copy(
+                            selectedQualityId = matchingSpec.qualityId.ifBlank { matchingSpec.itag.toString() },
+                            sabr =
+                                curDesc.sabr.copy(
+                                    poToken = freshPoToken,
+                                    selectedVideoItag = matchingSpec.itag,
+                                    selectedAudioItag = pairedAudio?.itag ?: curDesc.sabr.selectedAudioItag,
+                                ),
+                        )
+                    t =
+                        buildPluginPlaybackTarget(
+                            source = t.source,
+                            item = t.item,
+                            desc = updatedDesc,
+                            episodeQueue = t.episodeQueue,
+                            skipSegments = t.skipSegments,
+                            externalIds = t.externalIds,
+                            seekPreview = t.seekPreview,
+                        )
+                    resetVideoStreamMetrics(option.width, option.height)
+                    speedMeter.reset()
+                    flashShortcutHud("已切换画质 · ${option.label}")
+                    retry++
+                    touch()
+                }
+            return
+        }
+        if (matchingSpec != null && matchingSpec.url.isNotBlank()) {
+            val updatedDesc =
+                curDesc.copy(
+                    videoUrl = matchingSpec.url,
+                    videoUrls = matchingSpec.urls.ifEmpty { listOf(matchingSpec.url) },
+                    selectedQualityId = matchingSpec.qualityId.ifBlank { matchingSpec.itag.toString() },
+                )
+            t =
+                buildPluginPlaybackTarget(
+                    source = t.source,
+                    item = t.item,
+                    desc = updatedDesc,
+                    episodeQueue = t.episodeQueue,
+                    skipSegments = t.skipSegments,
+                    externalIds = t.externalIds,
+                    seekPreview = t.seekPreview,
+                )
+            resetVideoStreamMetrics(option.width, option.height)
+            speedMeter.reset()
+            flashShortcutHud("已切换画质 · ${option.label}")
+            retry++
+            touch()
+            return
+        }
+
+        val curSource = t.source
+        val curItem = t.item
+        val curQueue = t.episodeQueue
+        val qid = matchingSpec?.qualityId?.ifBlank { option.qn.toString() } ?: option.qn.toString()
+        pluginQualityJob =
+            l.scope.launch {
+                val fresh =
+                    withContext(Dispatchers.IO) {
+                        runCatching { PluginSourceClient(curSource, l.plugins).play(curItem, qid, curQueue) }
+                    }
+                val nextTarget = fresh.getOrNull()
+                if (nextTarget != null) {
+                    t = nextTarget
+                    resetVideoStreamMetrics(option.width, option.height)
+                    speedMeter.reset()
+                    flashShortcutHud("已切换画质 · ${option.label}")
+                    retry++
+                } else {
+                    loading = false
+                    flashShortcutHud("画质切换失败，已保持当前清晰度")
+                }
+            }
+        touch()
+    }
 
     fun switchBiliQuality(option: BiliVideoOption) {
         if (t.source.kind != Kind.BILI) return
@@ -1941,6 +2585,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         ended = false
         pgsCache.onSeekStarted(target, now)
         aiStereoSeekEpoch++
+        pluginProgressReporter?.onSeek()
         exo?.seekTo(target)
         mvc?.seekToMs(target)
         if (summonControls) touch()
@@ -2385,11 +3030,12 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                     vdHardwareAccelerated = isHw
                     runCatching {
                         val vf = player.videoFormat
+                        val itag = t.pluginPlayback?.sabr?.selectedVideoItag?.takeIf { it > 0 } ?: t.selectedVideoQn
                         val renderPath = eyesSurfaceFormat?.label?.let { "Eyes($it)" } ?: "DirectSurface"
                         android.util.Log.i(
                             "PureVideoPerf",
                             "videoDecoder=${formatVideoDecoderDiagnostic(decoderName, isHw)} mime=${vf?.sampleMimeType.orEmpty()} " +
-                                "codecs=${vf?.codecs.orEmpty()} size=${vf?.width ?: 0}x${vf?.height ?: 0} " +
+                                "codecs=${vf?.codecs.orEmpty()} itag=$itag size=${vf?.width ?: 0}x${vf?.height ?: 0} " +
                                 "fps=${vf?.frameRate ?: 0f} renderPath=$renderPath initMs=$initializationDurationMs",
                         )
                     }
@@ -2552,6 +3198,16 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                 }
 
                 override fun onPlaybackStateChanged(state: Int) {
+                    runCatching {
+                        if (state == Player.STATE_BUFFERING || state == Player.STATE_READY) {
+                            val bufMs = (player.bufferedPosition - player.currentPosition).coerceAtLeast(0L)
+                            android.util.Log.i(
+                                "PureVideoPerf",
+                                "state=${if (state == Player.STATE_BUFFERING) "BUFFERING" else "READY"} " +
+                                    "posMs=${player.currentPosition} bufAheadMs=$bufMs decoder=$vd",
+                            )
+                        }
+                    }
                     if (!retrying) {
                         loading = state == Player.STATE_BUFFERING
                     }
@@ -2567,6 +3223,9 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                     }
                     ended = state == Player.STATE_ENDED
                     if (ended) {
+                        if (started) {
+                            pluginProgressReporter?.reportTerminal(elapsedRealtime(), time, ended = true)
+                        }
                         pendingSeek.cancel()
                         pendingSeekActive = false
                         playing = false
@@ -2593,6 +3252,59 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                                 "qn=${t.selectedVideoQn} audioId=${t.selectedAudioId} live=${t.isLive}",
                             e,
                         )
+                    }
+                    // Tiered UMP/SABR recovery:
+                    // 1) Audio-only SABR error (e.g. sabr.no_audio_selected on IAMF itag 773) -> swap audio only, keep 4K video!
+                    // 2) Video/codec SABR error -> step to next highest SABR track (e.g. 4K AV1 -> 4K VP9) & sync Quality panel!
+                    // 3) Last resort ONLY -> direct fallback URL with cleared selectedQualityId & SDR colorHint!
+                    val curPluginDesc = t.pluginPlayback
+                    if (
+                        !t.isLive &&
+                            curPluginDesc != null &&
+                            curPluginDesc.transport == PluginStreamTransport.UMP_SABR &&
+                            curPluginDesc.sabr != null
+                    ) {
+                        val errMsg =
+                            listOfNotNull(e.message, e.cause?.message).joinToString(" | ")
+                        val plan =
+                            dev.njzy.purevideo.player.sabr.selectNextPluginSabrFallback(
+                                currentDesc = curPluginDesc,
+                                errorMessage = errMsg,
+                                isAudioError = isAudioDecodePlaybackError(e.errorCode),
+                                triedVideoItags = triedSabrVideoItags,
+                                triedAudioItags = triedSabrAudioItags,
+                                alreadyTriedDirectFallback = triedSabrFallback,
+                            )
+                        if (plan != null) {
+                            plan.triedAudioItag?.let { triedSabrAudioItags += it }
+                            plan.triedVideoItag?.let { triedSabrVideoItags += it }
+                            if (plan.usedDirectFallback) triedSabrFallback = true
+                            val resumeAt =
+                                maxOf(
+                                    time,
+                                    player.currentPosition.takeIf { it > 0L } ?: 0L,
+                                )
+                            cancelRetry()
+                            time = resumeAt
+                            retryController.setSeekPosition(resumeAt)
+                            error = ""
+                            loading = true
+                            t =
+                                buildPluginPlaybackTarget(
+                                    source = t.source,
+                                    item = t.item,
+                                    desc = plan.updatedDescriptor,
+                                    episodeQueue = t.episodeQueue,
+                                    skipSegments = t.skipSegments,
+                                    externalIds = t.externalIds,
+                                    seekPreview = t.seekPreview,
+                                )
+                            resetVideoStreamMetrics(plan.newWidth, plan.newHeight)
+                            speedMeter.reset()
+                            flashShortcutHud(plan.toastMessage)
+                            retry++
+                            return
+                        }
                     }
                     // Lightweight in-place recovery when live HLS falls behind Bilibili's short sliding window
                     if (
@@ -2628,6 +3340,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                                     chunkedRange = false,
                                     isLive = true,
                                     liveRoomId = t.liveRoomId,
+                                    pluginPlayback = t.pluginPlayback,
                                 )
                             speedMeter.reset()
                             flashShortcutHud("正在切换备用直播线路…")
@@ -2998,8 +3711,9 @@ fun Cinema(l: Library, t: PlaybackTarget) {
     // Persist Tier 3 global cinema preferences (atmosphere, screen look, spatial audio, auto-play next,
     // subtitle appearance, and Bilibili danmaku preferences) immediately whenever modified by the user.
     val isBiliSource = a.t.source.kind == Kind.BILI
+    val isPluginSource = a.t.source.kind == Kind.PLUGIN
     val globalProjection =
-        remember(p, isBiliSource) {
+        remember(p, isBiliSource, isPluginSource) {
             val existingGlobal = l.vault.readGlobalCinemaPrefs()
             extractGlobalCinemaPrefs(
                 p = p,
@@ -3007,6 +3721,8 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                 previousBiliArea = existingGlobal?.biliArea,
                 previousBiliDm = existingGlobal?.biliDm,
                 previousBiliDualWings = existingGlobal?.biliDualWings ?: false,
+                isPlugin = isPluginSource,
+                previousPluginDualWings = existingGlobal?.pluginDualWings ?: false,
             )
         }
     LaunchedEffect(a.t.session) {
@@ -3019,20 +3735,26 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                 a.ensureRepliesLoaded()
                 a.ensureBiliInteractionLoaded()
             }
+        } else if (a.t.source.kind == Kind.PLUGIN && !a.t.isLive) {
+            if (a.leftPanel == "详情") {
+                a.ensurePluginDetailLoaded()
+                a.ensurePluginInteractionLoaded()
+            }
+            if (a.panel == "评论") {
+                a.ensurePluginCommentsLoaded()
+                a.ensurePluginInteractionLoaded()
+            }
         }
     }
-    // Silently preload Bilibili parts / season / related metadata whenever auto-play next is enabled
+    // Silently preload Bilibili or Plugin related metadata whenever auto-play next is enabled
     // so playback completion can smoothly count down even if the user never opened the left wing.
     LaunchedEffect(a.t.session, a.t.key, p.autoPlayNext, a.ended) {
-        if (
-            a.t.source.kind == Kind.BILI &&
-                !a.t.isLive &&
-                p.autoPlayNext &&
-                a.t.nextEpisode == null &&
-                !a.biliMetaLoaded &&
-                !a.biliMetaLoading
-        ) {
-            a.ensureBiliMetaLoaded()
+        if (!a.t.isLive && p.autoPlayNext && a.t.nextEpisode == null) {
+            if (a.t.source.kind == Kind.BILI && !a.biliMetaLoaded && !a.biliMetaLoading) {
+                a.ensureBiliMetaLoaded()
+            } else if (a.t.source.kind == Kind.PLUGIN && a.pluginRelated.isEmpty() && !a.pluginMetaLoading) {
+                a.ensurePluginDetailLoaded()
+            }
         }
     }
     var hasSyncedInitialGlobalPrefs by remember { mutableStateOf(false) }
@@ -3101,6 +3823,7 @@ fun Cinema(l: Library, t: PlaybackTarget) {
             if (a.started) {
                 a.send("/Stopped")
                 a.reportBiliHistory(force = true)
+                a.pluginProgressReporter?.reportTerminal(elapsedRealtime(), a.time, ended = a.ended)
             }
         }
     }
@@ -3297,6 +4020,17 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                     a.send("/Progress")
                     a.reportBiliHistory(force = false)
                 }
+                if (a.started && !a.ended) {
+                    val readyForSync =
+                        activePlaying ||
+                            (!a.playing && !a.pendingSeekActive && exoPlayer?.playbackState == Player.STATE_READY)
+                    a.pluginProgressReporter?.tick(
+                        nowWallMs = now,
+                        positionMs = a.time,
+                        isPlaying = a.playing,
+                        isReady = readyForSync,
+                    )
+                }
                 a.retryController.onPlaybackTick(now, activePlaying)
                 if (!a.ended) {
                     val sessionKey = a.autoNextSessionKey
@@ -3324,7 +4058,7 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                     activePlaying = activePlaying,
                     elapsedSinceLastTouchMs = now - a.last,
                     hasBlockingDrawer =
-                        hasBlockingPlayerDrawer(a.panel, a.leftPanel, a.isPersistentBiliDualWings),
+                        hasBlockingPlayerDrawer(a.panel, a.leftPanel, a.isPersistentDualWings),
                     hasBottomPopoverOpen = a.hasBottomPopoverOpen,
                     isTimelineScrubbing = a.candidate != null || a.timelineTapPreviewActive,
                     autoNextCountdownSec = a.autoNextCountdownSec,
@@ -3520,6 +4254,45 @@ fun Cinema(l: Library, t: PlaybackTarget) {
         }
     }
 
+    // Platform-agnostic live chat / real-time danmaku poller for `Kind.PLUGIN` live streams
+    // declaring `capabilities.liveChat = true`. Feeds both the live chat sidebar AND DanmakuEngine.
+    val needPluginLiveChat =
+        a.t.source.kind == Kind.PLUGIN &&
+            a.t.isLive &&
+            a.pluginCapabilities.liveChat &&
+            (a.p.dm || a.leftPanel == "弹幕流" || a.panel == "弹幕")
+
+    LaunchedEffect(a.t.source.id, a.t.item.id, a.t.isLive, needPluginLiveChat) {
+        if (!needPluginLiveChat) return@LaunchedEffect
+        val itemId = a.t.item.id
+        if (itemId.isBlank()) return@LaunchedEffect
+        val pluginClient = dev.njzy.purevideo.core.plugin.PluginSourceClient(a.t.source, l.plugins)
+        var cursor = ""
+        var consecutiveErrors = 0
+        while (true) {
+            val res =
+                withContext(Dispatchers.IO) {
+                    runCatching { pluginClient.pollLiveChat(itemId = itemId, cursor = cursor) }
+                }
+            var waitMs = 3_000L
+            res.onSuccess { batch ->
+                consecutiveErrors = 0
+                if (batch.nextCursor.isNotBlank()) cursor = batch.nextCursor
+                a.appendPluginLiveChatBatch(batch)
+                if (batch.ended) return@LaunchedEffect
+                waitMs = batch.pollIntervalMs.coerceIn(1_500L, 12_000L)
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                consecutiveErrors++
+                if (consecutiveErrors >= 3 && a.pluginLiveChatMessages.isEmpty()) {
+                    a.pluginLiveChatError = "实时聊天暂时不可用，重试中…"
+                }
+                waitMs = (3_000L * consecutiveErrors.coerceAtMost(4))
+            }
+            delay(waitMs)
+        }
+    }
+
     val biliDanmakuPlan by
         remember(a, a.t.source.kind, a.t.isLive) {
             derivedStateOf {
@@ -3584,7 +4357,7 @@ fun Cinema(l: Library, t: PlaybackTarget) {
             hasError = a.error.isNotEmpty(),
             autoNextCountdownSec = a.autoNextCountdownSec,
             isScrubbing = a.candidate != null,
-            persistentBiliDualWings = a.isPersistentBiliDualWings,
+            persistentBiliDualWings = a.isPersistentDualWings,
         )
     val captionBarDelayMs =
         resolvePlayerCaptionBarTransitionDelayMs(
@@ -3899,12 +4672,12 @@ fun Cinema(l: Library, t: PlaybackTarget) {
         }
 
         val showAboveScreenDanmaku =
-            a.t.source.kind == Kind.BILI &&
+            a.supportsSpatialDanmaku &&
                 a.p.dm &&
                 DanmakuDisplayMode.fromPref(a.p.dmMode) != DanmakuDisplayMode.SIDEBAR &&
                 DanmakuPosition.fromPref(a.p.dmPosition) == DanmakuPosition.ABOVE_SCREEN
         val showOnScreenDanmaku =
-            a.t.source.kind == Kind.BILI &&
+            a.supportsSpatialDanmaku &&
                 a.p.dm &&
                 DanmakuDisplayMode.fromPref(a.p.dmMode) != DanmakuDisplayMode.SIDEBAR &&
                 DanmakuPosition.fromPref(a.p.dmPosition) == DanmakuPosition.ON_SCREEN
@@ -4015,10 +4788,10 @@ fun Cinema(l: Library, t: PlaybackTarget) {
         }
         val bottomBarVisuallyOpen =
             (a.visible && !a.barIdle) ||
-                hasBlockingPlayerDrawer(a.panel, a.leftPanel, a.isPersistentBiliDualWings) ||
+                hasBlockingPlayerDrawer(a.panel, a.leftPanel, a.isPersistentDualWings) ||
                 a.hasBottomPopoverOpen
         val hasBlockingGestureOverlay =
-            hasBlockingPlayerDrawer(a.panel, a.leftPanel, a.isPersistentBiliDualWings) ||
+            hasBlockingPlayerDrawer(a.panel, a.leftPanel, a.isPersistentDualWings) ||
                 a.hasBottomPopoverOpen ||
                 a.activePopover != BottomPopover.NONE ||
                 a.autoNextCountdownSec > 0 ||
@@ -4093,7 +4866,7 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                 }
             }
         }
-        if (a.visible || hasBlockingPlayerDrawer(a.panel, a.leftPanel, a.isPersistentBiliDualWings)) {
+        if (a.visible || hasBlockingPlayerDrawer(a.panel, a.leftPanel, a.isPersistentDualWings)) {
             Controls(a, windowW, augmentOffsets)
         }
         val aboveDanmakuStripH =
@@ -4212,6 +4985,8 @@ fun Cinema(l: Library, t: PlaybackTarget) {
         }
         if (a.leftPanel.isNotEmpty() && a.t.source.kind == Kind.BILI) {
             BiliLeftWing(a, augmentOffsets)
+        } else if (a.leftPanel.isNotEmpty() && a.t.source.kind == Kind.PLUGIN) {
+            PluginLeftWing(a, augmentOffsets)
         } else if (
             a.leftPanel == "选集" &&
                 (a.t.source.isMediaServer || a.t.source.kind == Kind.OFFLINE) &&

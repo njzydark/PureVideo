@@ -184,7 +184,7 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
     val controlsFadingOut =
         a.barIdle &&
             activePopover == BottomPopover.NONE &&
-            !hasBlockingPlayerDrawer(a.panel, a.leftPanel, a.isPersistentBiliDualWings) &&
+            !hasBlockingPlayerDrawer(a.panel, a.leftPanel, a.isPersistentDualWings) &&
             a.candidate == null &&
             tapPreviewMs == null
     var appeared by remember { mutableStateOf(false) }
@@ -278,6 +278,7 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                     val isBili = a.t.source.kind == Kind.BILI
                     val biliVideoOpt = if (isBili) a.t.activeVideoOption else null
                     val biliAudioOpt = if (isBili) a.t.activeAudioOption else null
+                    val pluginVideoOpt = if (a.t.source.kind == Kind.PLUGIN) a.t.activeVideoOption else null
                     val modeTag =
                         when {
                             a.isMvc3d && a.p.swap -> "3D MVC · 反眼"
@@ -291,10 +292,12 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                         }
                     val (canonW, canonH) = a.canonicalVideoDimensions
                     val resTag =
-                        if (biliVideoOpt != null && biliVideoOpt.shortLabel.isNotBlank()) {
-                            biliVideoOpt.shortLabel
-                        } else {
-                            formatVideoResolutionBadge(canonW, canonH)
+                        when {
+                            biliVideoOpt != null && biliVideoOpt.shortLabel.isNotBlank() ->
+                                biliVideoOpt.shortLabel
+                            pluginVideoOpt != null && pluginVideoOpt.shortLabel.isNotBlank() ->
+                                pluginVideoOpt.shortLabel
+                            else -> formatVideoResolutionBadge(canonW, canonH)
                         }
                     val hdrBadgeKind =
                         if (!a.isMvc3d && biliVideoOpt?.qn !in listOf(125, 126)) a.hdrColor.hdrBadgeKind
@@ -314,13 +317,14 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
-                            if (isBili && resTag != null) {
+                            if ((isBili || (a.t.source.kind == Kind.PLUGIN && a.t.videoOptions.size > 1)) && resTag != null) {
                                 val qGroup = remember { SpatialHoverEffectGroup.obtain() }
                                 val qShape = RoundedCornerShape(4.5.dp)
                                 val qActive = a.panel == "画质"
                                 Box(
                                     Modifier.height(18.dp)
                                         .spatialHoverEffectGroup(qGroup)
+                                        .clip(qShape)
                                         .silentClick("切换画质 $resTag") {
                                             a.activePopover = BottomPopover.NONE
                                             a.panel("画质")
@@ -649,6 +653,31 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                                     a.toggleBiliDualWings()
                                 }
                             }
+                        } else if (a.supportsPluginDualWings) {
+                            if (a.t.isLive) {
+                                GlassIconButton(
+                                    icon = PVIcons.SidePanel,
+                                    label = "实时弹幕流",
+                                    size = 38.dp,
+                                    iconSize = 19.dp,
+                                    active = a.leftPanel.isNotEmpty(),
+                                    subtle = a.leftPanel.isEmpty(),
+                                ) {
+                                    a.togglePluginDualWings()
+                                }
+                            } else {
+                                val dualWingsActive = a.leftPanel.isNotEmpty() && a.panel.isNotEmpty()
+                                GlassIconButton(
+                                    icon = PVIcons.DualWings,
+                                    label = if (dualWingsActive) "收起双翼" else "展开双翼",
+                                    size = 38.dp,
+                                    iconSize = 19.dp,
+                                    active = dualWingsActive,
+                                    subtle = !dualWingsActive,
+                                ) {
+                                    a.togglePluginDualWings()
+                                }
+                            }
                         } else {
                             if (
                                 (a.t.source.isMediaServer || a.t.source.kind == Kind.OFFLINE) &&
@@ -812,9 +841,12 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                         ) {
                             a.lockControls()
                         }
-                        val biliDualCommentsActive =
-                            a.t.source.caps.comments && !a.t.isLive && a.panel == "评论" && a.leftPanel.isNotEmpty()
-                        val moreSettingsActive = a.panel.isNotEmpty() && !biliDualCommentsActive
+                        val dualCommentsActive =
+                            (a.t.source.caps.comments || a.supportsPluginDualWings) &&
+                                !a.t.isLive &&
+                                a.panel == "评论" &&
+                                a.leftPanel.isNotEmpty()
+                        val moreSettingsActive = a.panel.isNotEmpty() && !dualCommentsActive
                         GlassIconButton(
                             icon = PVIcons.Sliders,
                             label = "更多设置",
@@ -824,7 +856,7 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                             subtle = !moreSettingsActive,
                         ) {
                             a.activePopover = BottomPopover.NONE
-                            if (a.panel.isEmpty() || biliDualCommentsActive) {
+                            if (a.panel.isEmpty() || dualCommentsActive) {
                                 a.panel("银幕")
                             } else {
                                 a.closeRightPanel()
@@ -1235,6 +1267,15 @@ fun Adjust(a: Session, offsets: PlayerAugmentOffsets) {
                 if (!t.isLive) add("音轨")
                 add("银幕")
                 add("画质与声音")
+            } else if (t.source.kind == Kind.PLUGIN) {
+                if (t.videoOptions.isNotEmpty()) add("画质")
+                if (!t.isLive && a.pluginCapabilities.comments) add("评论")
+                if (t.isLive && a.pluginCapabilities.liveChat) add("弹幕")
+                add("银幕")
+                if (!t.isLive) add("字幕")
+                if (!t.isLive) add("音轨")
+                if (hasChapters) add("章节")
+                add("画质与声音")
             } else {
                 add("银幕")
                 add("字幕")
@@ -1293,9 +1334,14 @@ fun Adjust(a: Session, offsets: PlayerAugmentOffsets) {
                             fontSizeSp = if (denseTabs) 12.2f else if (compactTabs) 13f else 14f,
                         ) {
                             a.panel = name
-                            if (name == "评论" && t.source.kind == Kind.BILI) {
-                                a.ensureRepliesLoaded()
-                                a.ensureBiliInteractionLoaded()
+                            if (name == "评论") {
+                                if (t.source.kind == Kind.BILI) {
+                                    a.ensureRepliesLoaded()
+                                    a.ensureBiliInteractionLoaded()
+                                } else if (t.source.kind == Kind.PLUGIN) {
+                                    a.ensurePluginCommentsLoaded()
+                                    a.ensurePluginInteractionLoaded()
+                                }
                             }
                             a.touch()
                         }
@@ -1317,6 +1363,8 @@ fun Adjust(a: Session, offsets: PlayerAugmentOffsets) {
             key(a.panel) {
                 if (a.panel == "评论" && t.source.kind == Kind.BILI) {
                     BiliCommentsContent(a, Modifier.weight(1f))
+                } else if (a.panel == "评论" && t.source.kind == Kind.PLUGIN) {
+                    PluginCommentsDrawerContent(a, Modifier.weight(1f))
                 } else {
                 Column(
                     Modifier.weight(1f)
@@ -1344,7 +1392,29 @@ fun Adjust(a: Session, offsets: PlayerAugmentOffsets) {
                     }
 
                     when (a.panel) {
-                        "画质" -> BiliQualityContent(a)
+                        "画质" ->
+                            if (t.source.kind == Kind.PLUGIN) {
+                                ObsidianSectionHeader("画质档位（仅本次播放）")
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    t.videoOptions.forEach { opt ->
+                                        val subMeta =
+                                            buildList {
+                                                if (opt.codecLabel.isNotBlank()) add(opt.codecLabel)
+                                                if (opt.fps.isNotBlank()) add("${opt.fps}fps")
+                                                if (opt.bandwidth > 0L) add("${opt.bandwidth / 1000} kbps")
+                                            }.joinToString(" · ")
+                                        ObsidianOptionRow(
+                                            title = opt.label,
+                                            subtitle = subMeta,
+                                            selected = opt.qn == t.selectedVideoQn,
+                                        ) {
+                                            a.switchPluginQuality(opt)
+                                        }
+                                    }
+                                }
+                            } else {
+                                BiliQualityContent(a)
+                            }
                         "银幕" -> {
                             val isMvcDisc = t.title?.stereo == true
                             val screenVis =
@@ -2009,7 +2079,11 @@ fun Adjust(a: Session, offsets: PlayerAugmentOffsets) {
                             ObsidianSectionHeader("弹幕显示")
                             SettingToggleRow("开启弹幕", p.dm) {
                                 a.p = a.p.copy(dm = it)
-                                if (it && dmMode != DanmakuDisplayMode.OVERLAY) {
+                                if (
+                                    it &&
+                                        dmMode != DanmakuDisplayMode.OVERLAY &&
+                                        (t.source.kind == Kind.BILI || (t.source.kind == Kind.PLUGIN && t.isLive && a.pluginCapabilities.liveChat))
+                                ) {
                                     a.leftPanel = "弹幕流"
                                 }
                             }
@@ -2244,11 +2318,17 @@ fun Adjust(a: Session, offsets: PlayerAugmentOffsets) {
                                         }
                                     }
                                     DiagnosticRow("片源信息", a.info)
+                                    val activeItag =
+                                        if (t.source.kind == Kind.PLUGIN) {
+                                            t.pluginPlayback?.sabr?.selectedVideoItag?.takeIf { it > 0 }
+                                                ?: t.selectedVideoQn
+                                        } else 0
                                     DiagnosticRow(
                                         "视频格式",
                                         formatVideoFormatDiagnostic(
                                             codecs = a.activeVideoCodecs,
                                             mimeType = a.activeVideoMime,
+                                            itag = activeItag,
                                             fps = a.sourceFps,
                                         ),
                                     )
@@ -2323,7 +2403,8 @@ fun Adjust(a: Session, offsets: PlayerAugmentOffsets) {
 /**
  * Pure JVM formatter for the live cinema bottom bar metadata line beside the red `LIVE` badge:
  * - Bilibili live rooms store bare viewer counts in `subtitle`, so append `"人看过"`.
- * - Other live sources already format descriptive subtitles, so avoid duplicating `authorName`
+ * - Dynamic JS plugins (e.g. YouTube Live) and other non-Bilibili live sources already format
+ *   descriptive subtitles (`"Channel · 632人正在观看 · 直播中"`), so avoid duplicating `authorName`
  *   or appending a Bilibili-only `"人看过"` suffix.
  */
 internal fun formatLiveControlMeta(

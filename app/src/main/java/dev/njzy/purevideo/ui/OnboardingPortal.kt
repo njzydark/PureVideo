@@ -114,6 +114,7 @@ data class SourcePortalItem(
     val action: PortalEntryAction = PortalEntryAction.OPEN_SHEET,
     val sheetName: String = "",
     val coverBadge: String = "",
+    val iconKey: String = "",
 )
 
 const val DEFAULT_PORTAL_CENTER_ID = "builtin:emby"
@@ -526,7 +527,7 @@ fun resolvePortalSnapIndex(
 // Spatial Cinema Sleeves Onboarding & Source Portal UI
 // ---------------------------------------------------------------------------
 
-internal fun portalBrandIcon(kind: Kind): ImageVector =
+internal fun portalBrandIcon(kind: Kind, iconKey: String = ""): ImageVector =
     when (kind) {
         Kind.EMBY -> PVIcons.BrandEmby
         Kind.JELLYFIN -> PVIcons.BrandJellyfin
@@ -535,8 +536,12 @@ internal fun portalBrandIcon(kind: Kind): ImageVector =
         Kind.DAV -> PVIcons.BrandWebDav
         Kind.LOCAL -> icons.Folder
         Kind.OFFLINE -> PVIcons.BrandOffline
+        Kind.PLUGIN -> PVIcons.resolvePluginIcon(iconKey)
         Kind.LINK -> icons.Folder
     }
+
+private fun portalBrandIcon(item: SourcePortalItem): ImageVector =
+    portalBrandIcon(item.kind, item.iconKey)
 
 @Composable
 internal fun SpatialOnboardingPortal(
@@ -1308,7 +1313,7 @@ private fun PortalCollectorSleeve(
                     ) {
                         val iconSize = (lerpFloat(54f, 70f, focus) * scaleFactor).dp
                         Image(
-                            imageVector = portalBrandIcon(item.kind),
+                            imageVector = portalBrandIcon(item),
                             contentDescription = null,
                             modifier = Modifier.size(iconSize),
                             colorFilter =
