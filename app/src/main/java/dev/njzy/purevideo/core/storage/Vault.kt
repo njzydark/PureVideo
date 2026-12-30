@@ -4,6 +4,7 @@ import android.content.Context
 import android.security.keystore.*
 import com.google.gson.Gson
 import dev.njzy.purevideo.core.model.*
+import dev.njzy.purevideo.core.plugin.PluginStorageBackend
 import java.security.KeyStore
 import java.util.Base64
 import javax.crypto.*
@@ -60,6 +61,102 @@ class Vault(ctx: Context) {
             keys.deleteEntry("pure.$id")
         }
     }
+
+    private fun pluginStoragePrefKey(namespace: String) = "plugin_store.${digest(namespace)}"
+
+    private fun pluginStorageKeyAlias(namespace: String) = "plugin.${digest(namespace).take(24)}"
+
+    fun readPluginStorageMap(namespace: String): MutableMap<String, String> {
+        val raw = get(pluginStoragePrefKey(namespace))
+        if (raw.isBlank()) return linkedMapOf()
+        return runCatching {
+            val b = Base64.getDecoder().decode(raw)
+            val c = Cipher.getInstance("AES/GCM/NoPadding")
+            c.init(
+                Cipher.DECRYPT_MODE,
+                key(pluginStorageKeyAlias(namespace)),
+                GCMParameterSpec(128, b, 0, 12),
+            )
+            val json = String(c.doFinal(b, 12, b.size - 12), Charsets.UTF_8)
+            val obj = com.google.gson.JsonParser.parseString(json).asJsonObject
+            val out = linkedMapOf<String, String>()
+            obj.entrySet().forEach { (k, v) ->
+                if (!v.isJsonNull) out[k] = v.asString
+            }
+            out
+        }.getOrElse { linkedMapOf() }
+    }
+
+    fun writePluginStorageMap(namespace: String, map: Map<String, String>) {
+        val prefKey = pluginStoragePrefKey(namespace)
+        if (map.isEmpty()) {
+            clearPluginStorageNamespace(namespace)
+            return
+        }
+        val obj = com.google.gson.JsonObject()
+        map.forEach { (k, v) -> obj.addProperty(k, v) }
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.ENCRYPT_MODE, key(pluginStorageKeyAlias(namespace)))
+        val data = c.iv + c.doFinal(obj.toString().toByteArray(Charsets.UTF_8))
+        val encoded = Base64.getEncoder().encodeToString(data)
+        // Track namespace index so uninstalling a plugin wipes every source namespace cleanly
+        val index = readPluginNamespaceIndex().toMutableSet()
+        index.add(namespace)
+        prefs.edit()
+            .putString(prefKey, encoded)
+            .putString("plugin_store_index", index.joinToString("\n"))
+            .apply()
+    }
+
+    fun clearPluginStorageNamespace(namespace: String) {
+        val prefKey = pluginStoragePrefKey(namespace)
+        val index = readPluginNamespaceIndex().filterNot { it == namespace }
+        prefs.edit()
+            .remove(prefKey)
+            .putString("plugin_store_index", index.joinToString("\n"))
+            .apply()
+        runCatching { keys.deleteEntry("pure.${pluginStorageKeyAlias(namespace)}") }
+    }
+
+    fun clearAllPluginStorage(pluginId: String) {
+        val prefix = "$pluginId:"
+        val matching = readPluginNamespaceIndex().filter { it.startsWith(prefix) || it == pluginId }
+        matching.forEach { ns -> clearPluginStorageNamespace(ns) }
+    }
+
+    private fun readPluginNamespaceIndex(): List<String> =
+        get("plugin_store_index").split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+
+    fun pluginStorageBackend(): PluginStorageBackend =
+        object : PluginStorageBackend {
+            @Synchronized
+            override fun get(namespace: String, key: String): String? =
+                readPluginStorageMap(namespace)[key]
+
+            @Synchronized
+            override fun set(namespace: String, key: String, value: String) {
+                val map = readPluginStorageMap(namespace)
+                map[key] = value
+                writePluginStorageMap(namespace, map)
+            }
+
+            @Synchronized
+            override fun remove(namespace: String, key: String) {
+                val map = readPluginStorageMap(namespace)
+                if (map.remove(key) != null) {
+                    writePluginStorageMap(namespace, map)
+                }
+            }
+
+            @Synchronized
+            override fun clear(namespace: String) {
+                clearPluginStorageNamespace(namespace)
+            }
+
+            @Synchronized
+            override fun keys(namespace: String): List<String> =
+                readPluginStorageMap(namespace).keys.toList()
+        }
 
     fun sources() =
         prefs.all.keys
@@ -127,6 +224,7 @@ class Vault(ctx: Context) {
 
     fun read(t: PlaybackTarget): Prefs {
         val isBili = t.source.kind == Kind.BILI
+        val isPlugin = t.source.kind == Kind.PLUGIN
         val isMvc3d = t.title?.stereo == true
         val detected =
             detectStereoOnOpen(
@@ -148,6 +246,7 @@ class Vault(ctx: Context) {
             isBili = isBili,
             defaultPos = t.item.progress,
             detectedStereo = detected,
+            isPlugin = isPlugin,
         )
     }
 

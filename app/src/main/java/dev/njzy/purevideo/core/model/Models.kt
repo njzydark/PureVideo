@@ -12,6 +12,7 @@ enum class Kind {
     SMB,
     LINK,
     OFFLINE,
+    PLUGIN,
 }
 
 const val DEFAULT_PUREVIDEO_VERSION = "1.0.58"
@@ -229,9 +230,14 @@ class SourceInstance(
     val customDeviceName: String? = null,
     val customClientVersion: String? = null,
     val customUserAgent: String? = null,
+    // Dynamic JS plugin identifier (`Kind.PLUGIN` only); null for built-in sources and legacy Vault JSON
+    val pluginId: String? = null,
 ) {
     val isMediaServer: Boolean
         get() = kind == Kind.EMBY || kind == Kind.JELLYFIN
+
+    val isPlugin: Boolean
+        get() = kind == Kind.PLUGIN && !pluginId.isNullOrBlank()
 
     val resolvedIdentityMode: ClientIdentityMode
         get() = ClientIdentityMode.fromId(identityMode)
@@ -253,8 +259,8 @@ class SourceInstance(
     val caps
         get() =
             Capabilities(
-                isMediaServer || kind == Kind.BILI,
-                isMediaServer || (kind == Kind.BILI && secret.isNotBlank()),
+                isMediaServer || kind == Kind.BILI || kind == Kind.PLUGIN,
+                isMediaServer || (kind == Kind.BILI && secret.isNotBlank()) || kind == Kind.PLUGIN,
                 kind == Kind.BILI,
                 kind == Kind.LOCAL || kind == Kind.DAV || kind == Kind.SMB,
             )
@@ -710,6 +716,7 @@ data class Page(
     val pgcIndexCondition: BiliPgcIndexCondition? = null,
     val rawViews: List<NavigationNode> = emptyList(),
     val leftRailItems: List<NavigationNode> = emptyList(),
+    val pluginInteractions: dev.njzy.purevideo.core.plugin.PluginInteractionState? = null,
 )
 
 data class BiliCodecVariant(
@@ -850,6 +857,7 @@ class PlaybackTarget(
     val skipSegments: List<MediaSkipSegment> = emptyList(),
     val externalIds: ExternalMediaIds? = null,
     val seekPreview: SeekPreviewSpec? = null,
+    val pluginPlayback: dev.njzy.purevideo.core.plugin.PluginPlaybackDescriptor? = null,
 ) {
     val key
         get() =
@@ -913,6 +921,7 @@ class PlaybackTarget(
             skipSegments = skipSegments,
             externalIds = externalIds,
             seekPreview = seekPreview,
+            pluginPlayback = pluginPlayback,
         )
 }
 
@@ -921,6 +930,7 @@ enum class AutoNextKind {
     BILI_PART,
     BILI_SEASON_EPISODE,
     BILI_RELATED,
+    PLUGIN_RELATED,
 }
 
 data class AutoNextCandidate(
@@ -933,16 +943,18 @@ data class AutoNextCandidate(
 /**
  * Pure JVM auto-next candidate resolver following strict priority order:
  * 1. Live streams never auto-next (`null`).
- * 2. Explicit `target.nextEpisode` (Emby/Jellyfin series or Bilibili PGC bangumi/drama).
+ * 2. Explicit `target.nextEpisode` (Emby/Jellyfin series, Bilibili PGC bangumi/drama, or plugin playlists).
  * 3. Bilibili multi-part (`分 P`) next part matched by `version`/`cid`.
  * 4. Bilibili UGC collection/season (`合集`) next episode matched by `item.id`.
  * 5. First non-self Bilibili related recommendation (`相关推荐`).
+ * 6. First non-self non-live `Kind.PLUGIN` related recommendation (`相关推荐`).
  */
 fun resolveAutoNextCandidate(
     target: PlaybackTarget,
     biliParts: List<Entry> = emptyList(),
     biliSeasonEpisodes: List<Entry> = emptyList(),
     biliRelated: List<Entry> = emptyList(),
+    pluginRelated: List<Entry> = emptyList(),
 ): AutoNextCandidate? {
     if (target.isLive) return null
 
@@ -957,6 +969,24 @@ fun resolveAutoNextCandidate(
                 preserveEpisodeQueue = true,
             )
         }
+    }
+
+    if (target.source.kind == Kind.PLUGIN) {
+        val nextPluginRelated =
+            pluginRelated.firstOrNull { cand ->
+                cand.id.isNotBlank() &&
+                    cand.id != target.item.id &&
+                    !cand.itemType.equals("Live", ignoreCase = true)
+            }
+        if (nextPluginRelated != null) {
+            return AutoNextCandidate(
+                entry = nextPluginRelated,
+                kind = AutoNextKind.PLUGIN_RELATED,
+                countdownTitlePrefix = "即将播放相关推荐",
+                preserveEpisodeQueue = false,
+            )
+        }
+        return null
     }
 
     if (target.source.kind != Kind.BILI) return null
@@ -1124,6 +1154,8 @@ data class Prefs(
     val browseWindowPlacement: String = DEFAULT_BROWSE_WINDOW_PLACEMENT,
     // Bilibili VOD one-tap dual-wing mode (Left = Detail/Playlist, Right = Comments; Tier 3 persisted across videos)
     val biliDualWings: Boolean = false,
+    // Plugin VOD one-tap dual-wing mode (Left = Detail/Related, Right = Comments; Tier 3 persisted across videos)
+    val pluginDualWings: Boolean = false,
     // Spatial screen shortcut gestures (Tier 3 global prefs, persisted via GlobalCinemaPrefs)
     val gestureHudPosition: Int = GestureHudPosition.BELOW_SCREEN.prefValue,
     val gestureDoubleTapPlayPause: Boolean = true,
@@ -1565,6 +1597,7 @@ data class GlobalCinemaPrefs(
     val separateCinemaWindow: Boolean = true,
     val browseWindowPlacement: String = DEFAULT_BROWSE_WINDOW_PLACEMENT,
     val biliDualWings: Boolean = false,
+    val pluginDualWings: Boolean = false,
     val gestureHudPosition: Int = GestureHudPosition.BELOW_SCREEN.prefValue,
     val gestureDoubleTapPlayPause: Boolean = true,
     val gestureLongPressSpeed: Float = DEFAULT_GESTURE_LONG_PRESS_SPEED,
@@ -1656,6 +1689,10 @@ fun parseGlobalCinemaPrefsJson(
                 if (jsonObj.has("biliDualWings") && !jsonObj.get("biliDualWings").isJsonNull)
                     parsed.biliDualWings
                 else false,
+            pluginDualWings =
+                if (jsonObj.has("pluginDualWings") && !jsonObj.get("pluginDualWings").isJsonNull)
+                    parsed.pluginDualWings
+                else false,
             gestureHudPosition =
                 if (jsonObj.has("gestureHudPosition") && !jsonObj.get("gestureHudPosition").isJsonNull)
                     GestureHudPosition.fromPref(parsed.gestureHudPosition).prefValue
@@ -1742,6 +1779,7 @@ fun sanitizeGlobalCinemaPrefs(g: GlobalCinemaPrefs): GlobalCinemaPrefs =
         separateCinemaWindow = g.separateCinemaWindow,
         browseWindowPlacement = sanitizeBrowseWindowPlacement(g.browseWindowPlacement),
         biliDualWings = g.biliDualWings,
+        pluginDualWings = g.pluginDualWings,
         gestureHudPosition = GestureHudPosition.fromPref(g.gestureHudPosition).prefValue,
         gestureDoubleTapPlayPause = g.gestureDoubleTapPlayPause,
         gestureLongPressSpeed = sanitizeGestureLongPressSpeed(g.gestureLongPressSpeed),
@@ -1760,6 +1798,8 @@ fun extractGlobalCinemaPrefs(
     previousBiliArea: Float? = null,
     previousBiliDm: Boolean? = null,
     previousBiliDualWings: Boolean = false,
+    isPlugin: Boolean = false,
+    previousPluginDualWings: Boolean = false,
 ): GlobalCinemaPrefs =
     sanitizeGlobalCinemaPrefs(
         GlobalCinemaPrefs(
@@ -1798,6 +1838,7 @@ fun extractGlobalCinemaPrefs(
             separateCinemaWindow = p.separateCinemaWindow,
             browseWindowPlacement = sanitizeBrowseWindowPlacement(p.browseWindowPlacement),
             biliDualWings = if (isBili) p.biliDualWings else previousBiliDualWings,
+            pluginDualWings = if (isPlugin) p.pluginDualWings else previousPluginDualWings,
             gestureHudPosition = GestureHudPosition.fromPref(p.gestureHudPosition).prefValue,
             gestureDoubleTapPlayPause = p.gestureDoubleTapPlayPause,
             gestureLongPressSpeed = sanitizeGestureLongPressSpeed(p.gestureLongPressSpeed),
@@ -1823,6 +1864,7 @@ fun applyGlobalCinemaPrefs(
     global: GlobalCinemaPrefs,
     isBili: Boolean = false,
     detectedStereo: StereoAutoDetect? = null,
+    isPlugin: Boolean = false,
 ): Prefs {
     val g = sanitizeGlobalCinemaPrefs(global)
     return Prefs(
@@ -1878,6 +1920,7 @@ fun applyGlobalCinemaPrefs(
         separateCinemaWindow = g.separateCinemaWindow,
         browseWindowPlacement = g.browseWindowPlacement,
         biliDualWings = if (isBili) g.biliDualWings else false,
+        pluginDualWings = if (isPlugin) g.pluginDualWings else false,
         gestureHudPosition = g.gestureHudPosition,
         gestureDoubleTapPlayPause = g.gestureDoubleTapPlayPause,
         gestureLongPressSpeed = g.gestureLongPressSpeed,
@@ -1898,6 +1941,37 @@ fun shouldAutoOpenBiliDualWings(
     biliDualWingsPref: Boolean,
 ): Boolean = isBili && !isLive && biliDualWingsPref
 
+/** Returns true when a newly opened `Kind.PLUGIN` VOD should immediately auto-open dual wings. */
+fun shouldAutoOpenPluginDualWings(
+    isPlugin: Boolean,
+    isLive: Boolean,
+    supportsDualWings: Boolean,
+    pluginDualWingsPref: Boolean,
+): Boolean = isPlugin && !isLive && supportsDualWings && pluginDualWingsPref
+
+/**
+ * Pure toggle resolver for the single bottom-left Plugin Dual Wings button (100% parity with Bilibili):
+ * - When both wings are currently open -> collapses both wings and persists `pluginDualWings = false`.
+ * - Otherwise -> opens Left Wing (`"详情"`) + Right Wing (`"评论"` / `"画质"` / `"银幕"`) and persists `pluginDualWings = true`.
+ */
+fun resolvePluginDualWingsToggle(
+    currentLeftPanel: String,
+    currentRightPanel: String,
+    hasComments: Boolean,
+    hasQuality: Boolean,
+): Triple<String, String, Boolean> =
+    if (currentLeftPanel.isNotEmpty() && currentRightPanel.isNotEmpty()) {
+        Triple("", "", false)
+    } else {
+        val right =
+            when {
+                hasComments -> "评论"
+                hasQuality -> "画质"
+                else -> "银幕"
+            }
+        Triple("详情", right, true)
+    }
+
 /**
  * Pure toggle resolver for the single bottom-left Bilibili Dual Wings button:
  * - When both wings are currently open -> collapses both wings and persists `biliDualWings = false`.
@@ -1913,7 +1987,7 @@ fun resolveBiliDualWingsToggle(
         Triple("详情", "评论", true)
     }
 
-/** Clears persisted Bilibili dual-wing preference when the user manually closes both wings. */
+/** Clears persisted Bilibili/Plugin dual-wing preference when the user manually closes both wings. */
 fun shouldClearBiliDualWingsOnWingClose(
     remainingLeftPanel: String,
     remainingRightPanel: String,
@@ -1932,6 +2006,7 @@ fun resolveOpenedVideoPrefs(
     isBili: Boolean,
     defaultPos: Long,
     detectedStereo: StereoAutoDetect,
+    isPlugin: Boolean = false,
 ): Prefs {
     val safePos = (savedVideo?.pos ?: defaultPos).coerceAtLeast(0L)
     val safeAudio = savedVideo?.audio.orEmpty()
@@ -1960,6 +2035,7 @@ fun resolveOpenedVideoPrefs(
             global = global,
             isBili = isBili,
             detectedStereo = detectedStereo,
+            isPlugin = isPlugin,
         )
     } else {
         base
