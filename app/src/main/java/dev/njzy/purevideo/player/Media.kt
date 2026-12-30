@@ -15,7 +15,12 @@ import androidx.media3.extractor.*
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.extractor.ts.*
 import dev.njzy.purevideo.core.model.*
+import dev.njzy.purevideo.core.plugin.PluginManager
+import dev.njzy.purevideo.core.plugin.PluginSourceClient
+import dev.njzy.purevideo.core.plugin.PluginStreamTransport
 import dev.njzy.purevideo.core.source.*
+import dev.njzy.purevideo.player.sabr.OkHttpSabrHttpClient
+import dev.njzy.purevideo.player.sabr.SabrMediaSource
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicInteger
 import okhttp3.Call
@@ -53,6 +58,7 @@ fun refreshPlaybackTarget(
     biliFetcher: (SourceInstance, Entry) -> PlaybackTarget = { src, item ->
         Bili(src).play(item, current.selectedVideoQn, current.selectedAudioId)
     },
+    pluginFetcher: ((SourceInstance, Entry, String) -> PlaybackTarget)? = null,
 ): PlaybackTarget =
     when (current.source.kind) {
         Kind.EMBY,
@@ -77,6 +83,11 @@ fun refreshPlaybackTarget(
             )
         }
         Kind.BILI -> biliFetcher(current.source, current.item)
+        Kind.PLUGIN -> {
+            val qid = current.pluginPlayback?.selectedQualityId
+                ?: current.selectedVideoQn.takeIf { it > 0 }?.toString().orEmpty()
+            pluginFetcher?.invoke(current.source, current.item, qid) ?: current
+        }
         else ->
             PlaybackTarget(
                 source = current.source,
@@ -106,6 +117,7 @@ fun refreshPlaybackTarget(
                 skipSegments = current.skipSegments,
                 externalIds = current.externalIds,
                 seekPreview = current.seekPreview,
+                pluginPlayback = current.pluginPlayback,
             )
     }
 
@@ -337,9 +349,69 @@ fun media(
             .setDefaultRequestProperties(effectiveHeaders)
             .apply { if (transferListener != null) setTransferListener(transferListener) }
 
-    // Live HLS stream path (e.g. Bilibili Live `http_hls` fmp4 / ts): uses HlsMediaSource directly
+    // Pure-Kotlin Jetpack Media3 UMP/SABR transport for plugin sources returning UMP_SABR
+    val pluginPlayback = t.pluginPlayback
+    if (
+        pluginPlayback != null &&
+            pluginPlayback.transport == PluginStreamTransport.UMP_SABR &&
+            pluginPlayback.sabr != null &&
+            pluginPlayback.sabr.serverAbrStreamingUrl.isNotBlank() &&
+            !isLocalFile
+    ) {
+        val sabrSource: MediaSource =
+            SabrMediaSource(
+                mediaItem = MediaItem.fromUri(pluginPlayback.sabr.serverAbrStreamingUrl),
+                sabrSpec = pluginPlayback.sabr,
+                headers = effectiveHeaders,
+                httpClient = OkHttpSabrHttpClient(scoped),
+                onReloadRequested = { _ ->
+                    runCatching {
+                        if (t.source.isPlugin) {
+                            val mgr = PluginManager.get(ctx)
+                            val qid = pluginPlayback.selectedQualityId
+                            PluginSourceClient(t.source, mgr).play(t.item, qid).pluginPlayback?.sabr
+                        } else null
+                    }.getOrNull()
+                },
+                onRefreshPoToken = { force ->
+                    runCatching {
+                        if (t.source.isPlugin) {
+                            PluginSourceClient(t.source, PluginManager.get(ctx)).refreshPoToken(t.item.id, force)
+                        } else null
+                    }.getOrNull()
+                },
+            )
+        if (t.externalSubs.isEmpty()) {
+            return sabrSource
+        }
+        val subDs =
+            DataSource.Factory {
+                val subUpstream = http.createDataSource()
+                SubtitleTranscodingDataSource(upstream = subUpstream, subtitleUpstream = subUpstream)
+            }
+        val subFactory = SingleSampleMediaSource.Factory(subDs)
+        val subSources =
+            t.externalSubs.map { ext ->
+                val mime = ext.mimeType.ifBlank { guessSubtitleMimeType(ext.url, ext.codec) }
+                val cfg =
+                    MediaItem.SubtitleConfiguration.Builder(Uri.parse(ext.url))
+                        .setId("ext:${ext.url}")
+                        .setLabel(ext.label)
+                        .setLanguage(ext.language.ifBlank { null })
+                        .setMimeType(mime)
+                        .setSelectionFlags(
+                            (if (ext.isDefault) C.SELECTION_FLAG_DEFAULT else 0) or
+                                (if (ext.isForced) C.SELECTION_FLAG_FORCED else 0)
+                        )
+                        .build()
+                subFactory.createMediaSource(cfg, C.TIME_UNSET)
+            }
+        return MergingMediaSource(false, false, *(listOf(sabrSource) + subSources).toTypedArray())
+    }
+
+    // Live or plugin HLS stream path (e.g. Bilibili Live or Plugin HLS): uses HlsMediaSource directly
     // with full Referer / Origin / UA / Cookie headers and zero Range chunk wrapping.
-    if (t.isLive && !isLocalFile) {
+    if ((t.isLive || pluginPlayback?.transport == PluginStreamTransport.HLS) && !isLocalFile) {
         val cleanPath = t.url.substringBefore('?').lowercase()
         return if (".m3u8" in cleanPath || ".flv" !in cleanPath) {
             HlsMediaSource.Factory(http)
@@ -369,10 +441,14 @@ fun media(
             ?: t.item.versionSpec?.bitrateBps?.takeIf { it > 0L }
             ?: 0L
     val audioBitrateBps = t.activeAudioOption?.bandwidth?.takeIf { it > 0L } ?: 0L
+    val boundedChunkVideo = if (t.chunkedRange) 4L * 1024L * 1024L else C.LENGTH_UNSET.toLong()
+    val boundedChunkAudio = if (t.chunkedRange) 1L * 1024L * 1024L else C.LENGTH_UNSET.toLong()
     val videoPolicy =
         resolveChunkStreamTrackPolicy(isAudioTrack = false, targetBitrateBps = videoBitrateBps)
+            .copy(chunkSizeBytes = boundedChunkVideo)
     val audioPolicy =
         resolveChunkStreamTrackPolicy(isAudioTrack = true, targetBitrateBps = audioBitrateBps)
+            .copy(chunkSizeBytes = boundedChunkAudio)
     val trackStates: Map<String, ChunkTrackState> =
         if (useResilientChunked) {
             buildMap {
