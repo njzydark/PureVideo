@@ -58,6 +58,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.text.Cue
+import androidx.media3.exoplayer.DefaultLivePlaybackSpeedControl
 import androidx.media3.common.text.CueGroup
 import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.ExoPlayer
@@ -256,6 +257,8 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
     private var metaJob: Job? = null
     private val triedFallbackVideoUrls = mutableSetOf<String>()
     private val triedFallbackAudioIds = mutableSetOf<Int>()
+    private val cdnHostHealth = CdnHostHealthRegistry()
+    private val behindLiveWindowTracker = BehindLiveWindowRecoveryTracker()
     var info by mutableStateOf("未确认")
     private val resolutionTracker =
         VideoResolutionTracker(
@@ -624,24 +627,21 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                                         refreshPlaybackTarget(
                                             current = t,
                                             biliFetcher = { src, item ->
-                                                if (l.shelf.source.id == src.id)
-                                                    l.shelf.bili.play(
-                                                        item,
-                                                        t.selectedVideoQn,
-                                                        t.selectedAudioId,
-                                                    )
-                                                else
-                                                    Bili(src).play(
-                                                        item,
-                                                        t.selectedVideoQn,
-                                                        t.selectedAudioId,
-                                                    )
+                                                l.biliFor(src).play(
+                                                    item,
+                                                    t.selectedVideoQn,
+                                                    t.selectedAudioId,
+                                                )
                                             },
                                         )
                                     }
                                 }
                             val nextTarget = refreshed.getOrNull()
                             if (nextTarget != null) {
+                                if (nextTarget.isLive) {
+                                    triedFallbackVideoUrls.clear()
+                                    behindLiveWindowTracker.reset()
+                                }
                                 t = nextTarget
                                 retryController.markReconnecting()
                                 retryStatus = "重连 ${decision.attempt}/${decision.maxAttempts}"
@@ -702,24 +702,21 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                                 refreshPlaybackTarget(
                                     current = t,
                                     biliFetcher = { src, item ->
-                                        if (l.shelf.source.id == src.id)
-                                            l.shelf.bili.play(
-                                                item,
-                                                t.selectedVideoQn,
-                                                t.selectedAudioId,
-                                            )
-                                        else
-                                            Bili(src).play(
-                                                item,
-                                                t.selectedVideoQn,
-                                                t.selectedAudioId,
-                                            )
+                                        l.biliFor(src).play(
+                                            item,
+                                            t.selectedVideoQn,
+                                            t.selectedAudioId,
+                                        )
                                     },
                                 )
                             }
                         }
                     val nextTarget = refreshed.getOrNull()
                     if (nextTarget != null) {
+                        if (nextTarget.isLive) {
+                            triedFallbackVideoUrls.clear()
+                            behindLiveWindowTracker.reset()
+                        }
                         t = nextTarget
                         speedMeter.reset()
                         retrying = false
@@ -1020,8 +1017,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         touch()
     }
 
-    private fun activeBili(): Bili =
-        if (l.shelf.source.id == t.source.id) l.shelf.bili else Bili(t.source)
+    private fun activeBili(): Bili = l.biliFor(t.source)
 
     fun switchBiliQuality(option: BiliVideoOption) {
         if (t.source.kind != Kind.BILI) return
@@ -1985,6 +1981,17 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                         targetBitrateBps = targetBitrateBps,
                     )
                 )
+                .apply {
+                    if (t.isLive) {
+                        setLivePlaybackSpeedControl(
+                            DefaultLivePlaybackSpeedControl.Builder()
+                                .setFallbackMinPlaybackSpeed(0.97f)
+                                .setFallbackMaxPlaybackSpeed(1.05f)
+                                .setTargetLiveOffsetIncrementOnRebufferMs(500L)
+                                .build()
+                        )
+                    }
+                }
                 .setAudioAttributes(cinemaAudioAttrs, true)
                 .build()
         exo = player
@@ -2221,12 +2228,26 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                             e,
                         )
                     }
-                    // Multi-node HLS failover for live rooms: immediately rotate to the next unused node URL
+                    // Lightweight in-place recovery when live HLS falls behind Bilibili's short sliding window
+                    if (
+                        t.isLive &&
+                            e.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW &&
+                            behindLiveWindowTracker.allowInPlaceRecovery(elapsedRealtime())
+                    ) {
+                        error = ""
+                        loading = true
+                        player.seekToDefaultPosition()
+                        player.prepare()
+                        player.playWhenReady = playing
+                        return
+                    }
+                    // Multi-node HLS/FLV failover for live rooms: immediately rotate to the next unused node/format URL
                     if (t.isLive && t.videoUrls.size > 1) {
                         triedFallbackVideoUrls += t.url
                         val nextLiveUrl = t.videoUrls.firstOrNull { it.isNotBlank() && it !in triedFallbackVideoUrls }
                         if (nextLiveUrl != null) {
                             cancelRetry()
+                            behindLiveWindowTracker.reset()
                             error = ""
                             loading = true
                             t =
@@ -2307,6 +2328,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                 transferListener = speedListener,
                 onDiscOpened = { d -> activeDiscRef.set(d) },
                 assSession = assSession,
+                cdnHostHealth = cdnHostHealth,
             )
         if (t.isLive) {
             player.setMediaSource(mediaSource)
@@ -2965,7 +2987,7 @@ fun Cinema(l: Library, t: PlaybackTarget) {
         if (!a.t.isLive || a.t.liveRoomId <= 0L || !needBiliDanmaku) {
             return@DisposableEffect onDispose {}
         }
-        val b = if (l.shelf.source.id == a.t.source.id) l.shelf.bili else Bili(a.t.source)
+        val b = l.biliFor(a.t.source)
         val liveClient =
             b.createLiveDanmakuClient(
                 roomId = a.t.liveRoomId,
@@ -3000,9 +3022,7 @@ fun Cinema(l: Library, t: PlaybackTarget) {
             val loaded =
                 withContext(Dispatchers.IO) {
                     runCatching {
-                            val b =
-                                if (l.shelf.source.id == a.t.source.id) l.shelf.bili
-                                else Bili(a.t.source)
+                            val b = l.biliFor(a.t.source)
                             b.comments(a.t.item, seg)
                         }
                         .getOrDefault(emptyList())

@@ -30,6 +30,7 @@ data class BiliLivePlaySelection(
     val protocolName: String,
     val formatName: String,
     val codecName: String,
+    val fallbackUrls: List<String> = emptyList(),
 )
 
 fun formatLiveOnlineCount(online: Int): String =
@@ -251,7 +252,14 @@ fun parseBiliLivePlayInfo(data: JSONObject, preferredQn: Int = 10000): BiliLiveP
         }
     }
 
-    val best = candidates.maxByOrNull { it.score } ?: throw Failure("未能解析直播 HLS 播放线路")
+    val sortedCandidates = candidates.sortedByDescending { it.score }
+    val best = sortedCandidates.firstOrNull() ?: throw Failure("未能解析直播 HLS 播放线路")
+    val primaryUrlSet = best.urls.toHashSet()
+    val fallbackUrls =
+        sortedCandidates
+            .drop(1)
+            .flatMap { it.urls }
+            .filter { it.isNotBlank() && primaryUrlSet.add(it) }
     val qualityOptions =
         best.acceptQn.map { qn ->
             val (defaultLong, defaultShort) = biliLiveQualityLabel(qn)
@@ -281,6 +289,7 @@ fun parseBiliLivePlayInfo(data: JSONObject, preferredQn: Int = 10000): BiliLiveP
         protocolName = best.protocol,
         formatName = best.format,
         codecName = best.codec,
+        fallbackUrls = fallbackUrls,
     )
 }
 
@@ -509,7 +518,7 @@ class BiliLive(private val client: BiliClient) {
             headers = liveHeaders,
             videoOptions = sel.qualityOptions,
             selectedVideoQn = sel.currentQn,
-            videoUrls = sel.urls,
+            videoUrls = (sel.urls + sel.fallbackUrls).distinct(),
             chunkedRange = false,
             isLive = true,
             liveRoomId = resolvedRoomId,

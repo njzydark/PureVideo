@@ -15,6 +15,9 @@ const val BILI_LIVE_API = "https://api.live.bilibili.com/"
 const val BILI_PASSPORT_API = "https://passport.bilibili.com/x/passport-login/web/"
 const val BILI_QR_API = "https://passport.bilibili.com/x/passport-login/web/qrcode/"
 const val BILI_TV_QR_API = "https://passport.bilibili.com/x/passport-tv-login/qrcode/"
+const val BILI_OAUTH2_INFO_API = "https://passport.bilibili.com/x/passport-login/oauth2/info"
+const val BILI_OAUTH2_REFRESH_API = "https://passport.bilibili.com/x/passport-login/oauth2/refresh_token"
+const val BILI_OAUTH2_REFRESH_LEGACY_API = "https://passport.bilibili.com/api/v2/oauth2/refresh_token"
 
 const val BILI_USER_AGENT =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
@@ -45,6 +48,7 @@ data class BiliCredentials(
     val cookie: String = "",
     val refreshToken: String = "",
     val accessKey: String = "",
+    val accessKeyExpiresSec: Long = 0L,
     val buvid3: String = "",
     val buvid4: String = "",
     val buvidFp: String = "",
@@ -77,6 +81,7 @@ data class BiliCredentials(
         val hasExtra =
             refreshToken.isNotBlank() ||
                 accessKey.isNotBlank() ||
+                accessKeyExpiresSec > 0L ||
                 buvid3.isNotBlank() ||
                 buvid4.isNotBlank() ||
                 buvidFp.isNotBlank() ||
@@ -93,6 +98,7 @@ data class BiliCredentials(
             .apply {
                 if (refreshToken.isNotBlank()) put("refresh_token", refreshToken)
                 if (accessKey.isNotBlank()) put("access_key", accessKey)
+                if (accessKeyExpiresSec > 0L) put("access_key_expires", accessKeyExpiresSec)
                 if (buvid3.isNotBlank()) put("buvid3", buvid3)
                 if (buvid4.isNotBlank()) put("buvid4", buvid4)
                 if (buvidFp.isNotBlank()) put("buvid_fp", buvidFp)
@@ -117,6 +123,7 @@ data class BiliCredentials(
                         cookie = parsed.optString("cookie"),
                         refreshToken = parsed.optString("refresh_token"),
                         accessKey = parsed.optString("access_key"),
+                        accessKeyExpiresSec = parsed.optLong("access_key_expires", 0L),
                         buvid3 = parsed.optString("buvid3"),
                         buvid4 = parsed.optString("buvid4"),
                         buvidFp = parsed.optString("buvid_fp"),

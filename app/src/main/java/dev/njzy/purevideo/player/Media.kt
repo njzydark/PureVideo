@@ -9,6 +9,8 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.*
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.*
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.extractor.*
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.extractor.ts.*
@@ -200,12 +202,58 @@ fun resolveSubtitleClientConfig(
     )
 }
 
+/**
+ * Pure JVM retry-delay resolver for streams wrapped by [ResilientChunkedStreamEngine]:
+ * Since the engine already exhausts all candidate CDN mirrors internally before throwing,
+ * outer Media3 retries are capped to [maxOuterRetries] fast retry ([retryDelayMs]) for transient
+ * IO errors and 0 retries (`C.TIME_UNSET`) for HTTP 403/404/410/416 (expired signed URLs) so
+ * Cinema can refresh `playurl` immediately instead of hanging 4x through dead mirrors.
+ */
+fun resolveResilientStreamRetryDelayMs(
+    exception: Throwable,
+    errorCount: Int,
+    maxOuterRetries: Int = 1,
+    retryDelayMs: Long = 500L,
+): Long {
+    if (errorCount > maxOuterRetries) return C.TIME_UNSET
+    var cur: Throwable? = exception
+    repeat(6) {
+        when (val err = cur ?: return@repeat) {
+            is HttpDataSource.InvalidResponseCodeException -> {
+                if (err.responseCode in setOf(403, 404, 410, 416)) return C.TIME_UNSET
+            }
+            is ChunkHttpStatusException -> {
+                if (err.responseCode in setOf(403, 404, 410, 416)) return C.TIME_UNSET
+            }
+            is ParserException -> return C.TIME_UNSET
+        }
+        cur = cur?.cause
+    }
+    return retryDelayMs
+}
+
+class ResilientStreamLoadErrorPolicy(
+    private val maxOuterRetries: Int = 1,
+    private val retryDelayMs: Long = 500L,
+) : DefaultLoadErrorHandlingPolicy(maxOuterRetries) {
+    override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long =
+        resolveResilientStreamRetryDelayMs(
+            exception = loadErrorInfo.exception,
+            errorCount = loadErrorInfo.errorCount,
+            maxOuterRetries = maxOuterRetries,
+            retryDelayMs = retryDelayMs,
+        )
+
+    override fun getMinimumLoadableRetryCount(dataType: Int): Int = maxOuterRetries
+}
+
 fun media(
     ctx: Context,
     t: PlaybackTarget,
     transferListener: TransferListener? = null,
     onDiscOpened: ((Disc?) -> Unit)? = null,
     assSession: AssSubtitleSession? = null,
+    cdnHostHealth: CdnHostHealthRegistry? = null,
 ): MediaSource {
     if (t.title != null) {
         val extractors = ExtractorsFactory {
@@ -323,20 +371,24 @@ fun media(
         if (useResilientChunked) {
             buildMap {
                 if (t.url.isNotBlank()) {
+                    val vUrls = t.videoUrls.ifEmpty { listOf(t.url) }
                     put(
                         t.url,
                         ChunkTrackState(
-                            urls = t.videoUrls.ifEmpty { listOf(t.url) },
+                            urls = vUrls,
                             policy = videoPolicy,
+                            healthTracker = ChunkNodeHealthTracker(vUrls.size.coerceAtLeast(1), vUrls, cdnHostHealth),
                         ),
                     )
                 }
                 if (t.audio.isNotBlank()) {
+                    val aUrls = t.audioUrls.ifEmpty { listOf(t.audio) }
                     put(
                         t.audio,
                         ChunkTrackState(
-                            urls = t.audioUrls.ifEmpty { listOf(t.audio) },
+                            urls = aUrls,
                             policy = audioPolicy,
+                            healthTracker = ChunkNodeHealthTracker(aUrls.size.coerceAtLeast(1), aUrls, cdnHostHealth),
                         ),
                     )
                 }
@@ -348,6 +400,7 @@ fun media(
                             ChunkTrackState(
                                 urls = segUrls,
                                 policy = videoPolicy,
+                                healthTracker = ChunkNodeHealthTracker(segUrls.size.coerceAtLeast(1), segUrls, cdnHostHealth),
                             ),
                         )
                     }
@@ -556,6 +609,11 @@ fun media(
     val factory =
         DefaultMediaSourceFactory(ds, extractorsFactory)
             .experimentalParseSubtitlesDuringExtraction(false)
+            .apply {
+                if (useResilientChunked) {
+                    setLoadErrorHandlingPolicy(ResilientStreamLoadErrorPolicy())
+                }
+            }
     val main: MediaSource =
         if (t.videoSegments.size > 1) {
             val concatBuilder = ConcatenatingMediaSource2.Builder()

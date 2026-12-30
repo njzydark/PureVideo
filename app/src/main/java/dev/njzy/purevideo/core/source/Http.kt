@@ -274,7 +274,7 @@ fun OkHttpClient.Builder.enableMediaStreamRedirects(): OkHttpClient.Builder {
 const val DEFAULT_STREAM_CONNECT_TIMEOUT_SEC = 15L
 const val DEFAULT_STREAM_READ_TIMEOUT_SEC = 30L
 const val AGILE_MULTI_CDN_CONNECT_TIMEOUT_SEC = 8L
-const val AGILE_MULTI_CDN_READ_TIMEOUT_SEC = 10L
+const val AGILE_MULTI_CDN_READ_TIMEOUT_SEC = 15L
 
 data class ScopedStreamTimeouts(
     val connectTimeoutSec: Long,

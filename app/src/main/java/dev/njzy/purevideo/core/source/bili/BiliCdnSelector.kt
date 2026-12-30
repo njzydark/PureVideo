@@ -14,8 +14,6 @@ private val DOMESTIC_REWRITABLE_UPOS_HOST_REGEX =
 private val CROSS_VENDOR_UPOS_FALLBACK_HOSTS =
     listOf(
         "upos-sz-mirrorali.bilivideo.com",
-        "upos-sz-mirroralib.bilivideo.com",
-        "upos-sz-estgoss.bilivideo.com",
         "upos-sz-mirrorcoso1.bilivideo.com",
         "upos-sz-mirrorhwb.bilivideo.com",
     )
@@ -206,16 +204,16 @@ private fun interleaveByVendor(tier1Urls: List<String>): List<String> {
 }
 
 /**
- * Expands a ranked Bilibili stream URL list with cross-vendor domestic Tier-1 UPOS mirrors
+ * Expands a ranked Bilibili stream URL list with compact cross-vendor domestic Tier-1 UPOS mirrors
  * whenever a safe signed domestic `/upgcxcode/` UPOS template (`os != mcdn/bcache`, non-302,
  * non-overseas) is present.
  *
- * Ordering:
- * 1. Combined Tier-1 (`score == 100`: original Tier-1 + synthesized cross-vendor fallbacks)
- *    interleaved round-robin by cloud vendor (`ALI` / `COS` / `HW` / `OTHER`), starting with
- *    the vendor of `#0` (or `ALI` when no original Tier-1 exists) so the very first failover
- *    immediately escapes a congested cloud vendor instead of stepping through 3 same-vendor hosts;
- * 2. Remaining original Tier-2/3/4/5 URLs preserved at the tail as failover safety net.
+ * Ordering (strictly prioritizes Bilibili's real signed URLs to avoid cross-vendor `upsig` 403s):
+ * 1. All server-returned official URLs (`score >= 40`: Tier 1 interleaved by vendor when multiple
+ *    Tier-1 vendors exist, then Tier 2, then Tier 3) — `#0` is ALWAYS a genuine server-signed URL;
+ * 2. Up to 3 synthesized cross-vendor domestic UPOS mirrors (`ALI` / `COS` / `HW`), rotated so
+ *    vendors distinct from `#0` come first for fast failover out of a congested cloud vendor;
+ * 3. Remaining original Tier-4 overseas and Tier-5 PCDN/MCDN URLs preserved at the tail.
  */
 fun expandDomesticUposMirrors(rankedUrls: List<String>): List<String> {
     if (rankedUrls.isEmpty()) return rankedUrls
@@ -225,23 +223,26 @@ fun expandDomesticUposMirrors(rankedUrls: List<String>): List<String> {
         rankedUrls.mapNotNullTo(HashSet()) { url ->
             extractUrlHost(url).takeIf { it.isNotEmpty() }
         }
+    val primaryVendor = classifyUposVendor(rankedUrls.first())
+    val orderedFallbackHosts =
+        CROSS_VENDOR_UPOS_FALLBACK_HOSTS.sortedBy { host ->
+            if (classifyUposVendor("https://$host/") == primaryVendor) 1 else 0
+        }
     val synthesized =
-        CROSS_VENDOR_UPOS_FALLBACK_HOSTS.mapNotNull { fallbackHost ->
+        orderedFallbackHosts.mapNotNull { fallbackHost ->
             if (fallbackHost in existingHosts) null
             else rewriteUposUrlHostToHttps(templateUrl, fallbackHost)
         }
 
-    val tier1Combined = LinkedHashSet<String>(rankedUrls.size + synthesized.size)
-    for (url in rankedUrls) {
-        if (scoreCdnUrl(url) == 100) tier1Combined += url
-    }
-    tier1Combined += synthesized
+    val originalTier1 = rankedUrls.filter { scoreCdnUrl(it) == 100 }
+    val originalOfficialMid = rankedUrls.filter { scoreCdnUrl(it) in 40..99 }
+    val originalTail = rankedUrls.filter { scoreCdnUrl(it) < 40 }
 
     val merged = LinkedHashSet<String>(rankedUrls.size + synthesized.size)
-    merged += interleaveByVendor(tier1Combined.toList())
-    for (url in rankedUrls) {
-        if (scoreCdnUrl(url) != 100) merged += url
-    }
+    merged += interleaveByVendor(originalTier1)
+    merged += originalOfficialMid
+    merged += synthesized
+    merged += originalTail
     return merged.toList()
 }
 

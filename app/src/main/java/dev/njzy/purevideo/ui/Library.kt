@@ -176,19 +176,21 @@ class Frame(val node: NavigationNode, val detail: Entry? = null) {
 }
 
 class Shelf(
-    val source: SourceInstance,
+    initialSource: SourceInstance,
     onCredentialsUpdated: ((String) -> Unit)? = null,
     initialEmbyViewsPref: EmbyLibraryDisplayPref = EmbyLibraryDisplayPref(),
+    biliFactory: (() -> Bili)? = null,
 ) {
+    var source by mutableStateOf(initialSource)
     val frames =
         mutableStateListOf(
             Frame(
                 NavigationNode(
                     "home",
                     when {
-                        source.kind == Kind.OFFLINE -> "离线缓存"
-                        source.caps.files -> "根目录"
-                        source.kind == Kind.BILI -> "推荐"
+                        initialSource.kind == Kind.OFFLINE -> "离线缓存"
+                        initialSource.caps.files -> "根目录"
+                        initialSource.kind == Kind.BILI -> "推荐"
                         else -> "首页"
                     },
                 )
@@ -198,7 +200,7 @@ class Shelf(
     var rawViews by mutableStateOf(listOf<NavigationNode>())
     var embyViewsPref by mutableStateOf(initialEmbyViewsPref)
     var sort by mutableIntStateOf(0)
-    val bili by lazy { Bili(source, onCredentialsUpdated) }
+    val bili by lazy { biliFactory?.invoke() ?: Bili(source, onCredentialsUpdated) }
 }
 
 class Library(val ctx: Context, val scope: CoroutineScope) {
@@ -211,13 +213,30 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         mutableStateListOf(guest, offlineSource).apply {
             addAll(vault.sources().filterNot { it.kind == Kind.OFFLINE })
         }
+    private val managedSourcesById =
+        java.util.concurrent.ConcurrentHashMap<String, SourceInstance>().apply {
+            sources.forEach { put(it.id, it) }
+        }
+    private val managedBiliById = java.util.concurrent.ConcurrentHashMap<String, Bili>()
+
+    /**
+     * Returns the single managed [Bili] client bound to [source.id] with synchronous Vault
+     * persistence, preventing detached `Bili(src)` instances from rotating & losing cookies.
+     */
+    fun biliFor(source: SourceInstance): Bili =
+        managedBiliById.computeIfAbsent(source.id) {
+            val current = managedSourcesById[source.id] ?: source
+            Bili(current) { newSecret -> updateSourceSecret(source.id, newSecret) }
+        }
+
     private fun createShelf(src: SourceInstance): Shelf =
         Shelf(
-            source = src,
+            initialSource = src,
             onCredentialsUpdated = { newSecret -> updateSourceSecret(src.id, newSecret) },
             initialEmbyViewsPref =
                 if (src.isMediaServer) vault.readEmbyLibraryDisplayPref(src.id)
                 else EmbyLibraryDisplayPref(),
+            biliFactory = { biliFor(src) },
         )
 
     private val dirtyEmbyHomeTracker = DirtyEmbyHomeTracker()
@@ -921,23 +940,35 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
      */
     fun updateSourceSecret(sourceId: String, newSecret: String) {
         if (sourceId.isBlank() || newSecret.isBlank()) return
+        val existing = managedSourcesById[sourceId] ?: return
+        if (existing.secret == newSecret) return
+        val updated =
+            SourceInstance(
+                kind = existing.kind,
+                name = existing.name,
+                root = existing.root,
+                user = existing.user,
+                secret = newSecret,
+                accountScope = existing.accountScope,
+                id = existing.id,
+            )
+        managedSourcesById[sourceId] = updated
+        // Synchronously persist encrypted credentials to disk BEFORE caller confirms/revokes old session!
+        vault.save(updated, commitSync = true)
         scope.launch(Dispatchers.Main) {
+            val latest = managedSourcesById[sourceId] ?: updated
             val idx = sources.indexOfFirst { it.id == sourceId }
-            if (idx < 0) return@launch
-            val existing = sources[idx]
-            if (existing.secret == newSecret) return@launch
-            val updated =
-                SourceInstance(
-                    kind = existing.kind,
-                    name = existing.name,
-                    root = existing.root,
-                    user = existing.user,
-                    secret = newSecret,
-                    accountScope = existing.accountScope,
-                    id = existing.id,
-                )
-            vault.save(updated)
-            sources[idx] = updated
+            if (idx >= 0 && sources[idx].secret != latest.secret) {
+                sources[idx] = latest
+            }
+            if (shelf.source.id == sourceId && shelf.source.secret != latest.secret) {
+                shelf.source = latest
+            }
+            shelves[sourceId]?.let { cachedShelf ->
+                if (cachedShelf.source.secret != latest.secret) {
+                    cachedShelf.source = latest
+                }
+            }
         }
     }
 
@@ -971,7 +1002,9 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
                     accountScope = existing.accountScope,
                     id = existing.id,
                 )
-            vault.save(updated)
+            vault.save(updated, commitSync = true)
+            managedSourcesById[updated.id] = updated
+            managedBiliById.remove(updated.id)
             sources[existingIdx] = updated
             val freshShelf = createShelf(updated)
             shelves[updated.id] = freshShelf
@@ -983,7 +1016,9 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
             return
         }
 
-        vault.save(source)
+        vault.save(source, commitSync = true)
+        managedSourcesById[source.id] = source
+        managedBiliById.remove(source.id)
         sources.add(source)
         choose(source)
         if (shouldExitPortal) beginPortalExitToLibrary()
@@ -992,7 +1027,9 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
     /** Updates an existing source in-place while preserving its `id` (`DeviceId`) and local history. */
     fun updateSource(updated: SourceInstance) {
         val idx = sources.indexOfFirst { it.id == updated.id }
-        vault.save(updated)
+        vault.save(updated, commitSync = true)
+        managedSourcesById[updated.id] = updated
+        managedBiliById.remove(updated.id)
         if (idx >= 0) {
             sources[idx] = updated
         } else {
@@ -1048,6 +1085,8 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         val old = s
         choose(guest)
         shelves.remove(old.id)
+        managedSourcesById.remove(old.id)
+        managedBiliById.remove(old.id)
         dirtyEmbyHomeTracker.clear(old.id)
         sources.remove(old)
         vault.remove(old.id)

@@ -2033,8 +2033,9 @@ fun BiliPersonalView(l: Library, winW: Dp, winH: Dp = 900.dp) {
                                         when (outcome) {
                                             is CookieRefreshOutcome.Refreshed -> "登录态已续期"
                                             is CookieRefreshOutcome.Valid -> "登录态正常"
-                                            is CookieRefreshOutcome.Expired -> "登录已过期"
-                                            else -> "已刷新账号"
+                                            is CookieRefreshOutcome.Expired -> "登录已过期，请重新扫码"
+                                            is CookieRefreshOutcome.Failed -> "续期失败，请重试或重新扫码"
+                                            CookieRefreshOutcome.Skipped -> "当前未登录"
                                         }
                                     l.refresh()
                                 }

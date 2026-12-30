@@ -187,6 +187,32 @@ class PlaybackRetryController(
 }
 
 /**
+ * Pure JVM rolling-window limiter for lightweight in-place `ERROR_CODE_BEHIND_LIVE_WINDOW`
+ * recoveries (`player.seekToDefaultPosition() + player.prepare()`). Prevents full ExoPlayer
+ * teardown on transient HLS live window drift while still escalating to line/format failover
+ * if drift repeats excessively within [windowMs].
+ */
+class BehindLiveWindowRecoveryTracker(
+    private val maxRecoveriesInWindow: Int = 3,
+    private val windowMs: Long = 30_000L,
+) {
+    private val recentRecoveryTimestamps = ArrayDeque<Long>()
+
+    fun allowInPlaceRecovery(nowMs: Long): Boolean {
+        while (recentRecoveryTimestamps.isNotEmpty() && nowMs - recentRecoveryTimestamps.first() > windowMs) {
+            recentRecoveryTimestamps.removeFirst()
+        }
+        if (recentRecoveryTimestamps.size >= maxRecoveriesInWindow) return false
+        recentRecoveryTimestamps.addLast(nowMs)
+        return true
+    }
+
+    fun reset() {
+        recentRecoveryTimestamps.clear()
+    }
+}
+
+/**
  * Pure JVM optimistic seek anchoring state machine (shared by 2D ExoPlayer and 3D MVC ISO):
  * - Locks displayed playhead on [targetMs] immediately upon user seek commit so slow disc/network
  *   ISO keyframe seeks NEVER snap the timeline thumb back to the old position.

@@ -13,6 +13,7 @@ class Vault(ctx: Context) {
     private val prefs = ctx.getSharedPreferences("library", 0)
     private val gson = Gson()
     private val keys = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+    private val vaultLock = Any()
 
     private fun key(id: String): SecretKey {
         val alias = "pure.$id"
@@ -32,19 +33,24 @@ class Vault(ctx: Context) {
                 .generateKey()
     }
 
-    fun save(s: SourceInstance) {
+    fun save(s: SourceInstance, commitSync: Boolean = false) {
         if (s.kind == Kind.LINK) return
-        val c = Cipher.getInstance("AES/GCM/NoPadding")
-        c.init(Cipher.ENCRYPT_MODE, key(s.id))
-        val data = c.iv + c.doFinal(gson.toJson(s).toByteArray())
-        prefs.edit().putString("server." + s.id, Base64.getEncoder().encodeToString(data)).apply()
+        synchronized(vaultLock) {
+            val c = Cipher.getInstance("AES/GCM/NoPadding")
+            c.init(Cipher.ENCRYPT_MODE, key(s.id))
+            val data = c.iv + c.doFinal(gson.toJson(s).toByteArray())
+            val editor = prefs.edit().putString("server." + s.id, Base64.getEncoder().encodeToString(data))
+            if (commitSync) editor.commit() else editor.apply()
+        }
     }
 
     private fun embyViewsPrefKey(sourceId: String) = "emby_views_pref:$sourceId"
 
     fun remove(id: String) {
-        prefs.edit().remove("server." + id).remove("history." + id).remove(embyViewsPrefKey(id)).apply()
-        keys.deleteEntry("pure.$id")
+        synchronized(vaultLock) {
+            prefs.edit().remove("server." + id).remove("history." + id).remove(embyViewsPrefKey(id)).apply()
+            keys.deleteEntry("pure.$id")
+        }
     }
 
     fun sources() =

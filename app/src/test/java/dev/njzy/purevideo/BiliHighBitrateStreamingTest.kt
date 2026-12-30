@@ -128,10 +128,10 @@ class BiliHighBitrateStreamingTest {
     }
 
     @Test
-    fun `expandDomesticUposMirrors interleaves tier 1 mirrors round-robin by cloud vendor and preserves safe guardrails`() {
+    fun `expandDomesticUposMirrors keeps real server official urls ahead of compact cross-vendor fallbacks and preserves guardrails`() {
         val pathAndQuery = "/upgcxcode/88/99/123456-1-100026.m4s?e=ig8eux%2B1&uipk=5&os=bdbv&oi=1001&trid=abc"
 
-        // Case 0: Real BV1QqKn6FESP 3x Tencent COS list -> round-robin puts ALI (#1) and HWb (#2) immediately after #0 COS
+        // Case 0: Real BV1QqKn6FESP 3x Tencent COS list -> all 3 real signed COS URLs stay first, followed by distinct cross-vendor ALI & HWb fallbacks
         val cosPath = "/upgcxcode/12/34/bv1qq-4k120.m4s?e=sig&os=cosbv&oi=7"
         val cosO1 = "https://upos-sz-mirrorcoso1.bilivideo.com$cosPath"
         val cos = "https://upos-sz-mirrorcos.bilivideo.com$cosPath"
@@ -148,17 +148,15 @@ class BiliHighBitrateStreamingTest {
         assertEquals(
             listOf(
                 cosO1,
+                cos,
+                cosB,
                 "https://upos-sz-mirrorali.bilivideo.com$cosPath",
                 "https://upos-sz-mirrorhwb.bilivideo.com$cosPath",
-                cos,
-                "https://upos-sz-mirroralib.bilivideo.com$cosPath",
-                cosB,
-                "https://upos-sz-estgoss.bilivideo.com$cosPath",
             ),
             expandedCos,
         )
 
-        // Case 1: Single-vendor Baidu mirrorbd / mirrorbdb (with non-443 port) -> synthesized Tier-1 hosts round-robin (ALI -> COS -> HW -> ALI -> ALI) ahead of originals
+        // Case 1: Single-vendor Baidu mirrorbd / mirrorbdb (with non-443 port) -> real signed URLs stay first, compact cross-vendor fallbacks follow
         val mirrorBdPort = "http://upos-sz-mirrorbd.bilivideo.com:4483$pathAndQuery"
         val mirrorBdb = "https://upos-sz-mirrorbdb.bilivideo.com$pathAndQuery"
         val expandedBd =
@@ -172,31 +170,34 @@ class BiliHighBitrateStreamingTest {
             )
         assertEquals(
             listOf(
+                mirrorBdPort,
+                mirrorBdb,
                 "https://upos-sz-mirrorali.bilivideo.com$pathAndQuery",
                 "https://upos-sz-mirrorcoso1.bilivideo.com$pathAndQuery",
                 "https://upos-sz-mirrorhwb.bilivideo.com$pathAndQuery",
-                "https://upos-sz-mirroralib.bilivideo.com$pathAndQuery",
-                "https://upos-sz-estgoss.bilivideo.com$pathAndQuery",
-                mirrorBdPort,
-                mirrorBdb,
             ),
             expandedBd,
         )
 
-        // Case 2: All Tier-2 mirrorhwo1 + bare mirrorhw (+ mcdn backup) -> round-robin synthesized Tier-1 leads, 302-prone HW nodes demoted to tail
+        // Case 2: Tier-2 mirrorhwo1 + bare mirrorhw (+ mcdn backup) -> real official UPOS first, cross-vendor mirrors ahead of PCDN tail
         val hwPathQuery = "/upgcxcode/88/99/123456-1-30280.m4s?e=sig&os=hwbv&deadline=1770000000"
         val mirrorHwo1 = "https://upos-sz-mirrorhwo1.bilivideo.com$hwPathQuery"
         val bareHw = "https://upos-sz-mirrorhw.bilivideo.com$hwPathQuery"
         val mcdnBackup = "https://xy114x80x12x34xy.mcdn.bilivideo.cn:4483$hwPathQuery"
         val expandedBareHw = expandDomesticUposMirrors(rankCdnUrls(mirrorHwo1, listOf(bareHw, mcdnBackup)))
-        assertEquals("https://upos-sz-mirrorali.bilivideo.com$hwPathQuery", expandedBareHw[0])
-        assertEquals("https://upos-sz-mirrorcoso1.bilivideo.com$hwPathQuery", expandedBareHw[1])
-        assertEquals("https://upos-sz-mirrorhwb.bilivideo.com$hwPathQuery", expandedBareHw[2])
-        assertEquals("https://upos-sz-mirroralib.bilivideo.com$hwPathQuery", expandedBareHw[3])
-        assertEquals("https://upos-sz-estgoss.bilivideo.com$hwPathQuery", expandedBareHw[4])
-        assertEquals(listOf(mirrorHwo1, bareHw, mcdnBackup), expandedBareHw.drop(5))
+        assertEquals(
+            listOf(
+                mirrorHwo1,
+                bareHw,
+                "https://upos-sz-mirrorali.bilivideo.com$hwPathQuery",
+                "https://upos-sz-mirrorcoso1.bilivideo.com$hwPathQuery",
+                "https://upos-sz-mirrorhwb.bilivideo.com$hwPathQuery",
+                mcdnBackup,
+            ),
+            expandedBareHw,
+        )
 
-        // Case 3: Existing mixed Tier-1 (estgcos + mirrorali) starts with #0's vendor (COS), interleaves ALI & HW without host duplication
+        // Case 3: Existing mixed Tier-1 (estgcos + mirrorali + mirrorbd) keeps all real official URLs first, then distinct-vendor HWb before same-vendor COS
         val cosPathQuery = "/upgcxcode/12/34/video.m4s?e=sig&os=estgcos&oi=9"
         val estgcos = "https://upos-sz-estgcos.bilivideo.com$cosPathQuery"
         val existingAli = "https://upos-sz-mirrorali.bilivideo.com$cosPathQuery"
@@ -206,26 +207,22 @@ class BiliHighBitrateStreamingTest {
             listOf(
                 estgcos,
                 existingAli,
+                tailBd,
                 "https://upos-sz-mirrorhwb.bilivideo.com$cosPathQuery",
                 "https://upos-sz-mirrorcoso1.bilivideo.com$cosPathQuery",
-                "https://upos-sz-mirroralib.bilivideo.com$cosPathQuery",
-                "https://upos-sz-estgoss.bilivideo.com$cosPathQuery",
-                tailBd,
             ),
             expandedTier1,
         )
 
-        // Case 4: Audio track with [mirrorhwo1, mirrorhwb] promotes direct-206 mirrorhwb (#0) -> ALI (#1) -> COS (#2), pushing mirrorhwo1 to tail
+        // Case 4: Audio track with [mirrorhwo1, mirrorhwb] promotes direct-206 mirrorhwb (#0), keeps mirrorhwo1 (#1), then synthesized ALI & COS
         val mirrorHwb = "https://upos-sz-mirrorhwb.bilivideo.com$hwPathQuery"
         val expandedAudioHw = expandDomesticUposMirrors(rankCdnUrls(mirrorHwo1, listOf(mirrorHwb)))
         assertEquals(
             listOf(
                 mirrorHwb,
+                mirrorHwo1,
                 "https://upos-sz-mirrorali.bilivideo.com$hwPathQuery",
                 "https://upos-sz-mirrorcoso1.bilivideo.com$hwPathQuery",
-                "https://upos-sz-mirroralib.bilivideo.com$hwPathQuery",
-                "https://upos-sz-estgoss.bilivideo.com$hwPathQuery",
-                mirrorHwo1,
             ),
             expandedAudioHw,
         )
@@ -1254,7 +1251,7 @@ class BiliHighBitrateStreamingTest {
                 isLive = false,
             )
         assertEquals(8_000, biliClient.connectTimeoutMillis)
-        assertEquals(10_000, biliClient.readTimeoutMillis)
+        assertEquals(15_000, biliClient.readTimeoutMillis)
 
         val multiCandidateGeneric =
             buildPlaybackScopedHttpClient(
@@ -1266,7 +1263,7 @@ class BiliHighBitrateStreamingTest {
                 isLive = false,
             )
         assertEquals(8_000, multiCandidateGeneric.connectTimeoutMillis)
-        assertEquals(10_000, multiCandidateGeneric.readTimeoutMillis)
+        assertEquals(15_000, multiCandidateGeneric.readTimeoutMillis)
 
         val embyClient =
             buildPlaybackScopedHttpClient(

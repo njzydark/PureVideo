@@ -6,6 +6,7 @@ import dev.njzy.purevideo.core.source.Failure
 import dev.njzy.purevideo.core.source.client
 import dev.njzy.purevideo.core.source.safe
 import dev.njzy.purevideo.core.source.url
+import java.util.concurrent.ConcurrentHashMap
 import okhttp3.FormBody
 import okhttp3.Request
 import org.json.JSONObject
@@ -25,6 +26,10 @@ class BiliClient(
     private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
     private val sessionLock = Any()
+    private val refreshLock: Any
+        get() =
+            if (source.id.isNotBlank()) refreshLocks.computeIfAbsent(source.id) { Any() }
+            else sessionLock
 
     @Volatile private var credentials: BiliCredentials = BiliCredentials.decodeSecret(source.secret)
     @Volatile private var resolvedMid: String = source.accountScope.takeIf { it != "guest" }.orEmpty()
@@ -32,6 +37,10 @@ class BiliClient(
     @Volatile private var fingerprintReady: Boolean = false
     @Volatile private var buvidActivated: Boolean = false
     @Volatile private var lastHealAtMs: Long = 0L
+
+    companion object {
+        private val refreshLocks = ConcurrentHashMap<String, Any>()
+    }
 
     val isLoggedIn: Boolean
         get() = credentials.isLoggedIn
@@ -58,20 +67,35 @@ class BiliClient(
         }
 
     fun refreshSessionNow(): CookieRefreshOutcome {
-        val c = credentials
-        if (!c.isLoggedIn) return CookieRefreshOutcome.Skipped
-        val outcome = BiliAuth.checkAndRefreshCookie(c, force = true, nowMs = clockMs())
-        when (outcome) {
-            is CookieRefreshOutcome.Refreshed -> {
-                persistCredentials(outcome.updatedCredentials)
-                wbiCache.invalidate()
+        return synchronized(refreshLock) {
+            val c = credentials
+            if (!c.isLoggedIn) return@synchronized CookieRefreshOutcome.Skipped
+            val outcome =
+                BiliAuth.checkAndRefreshCookie(
+                    creds = c,
+                    force = true,
+                    nowMs = clockMs(),
+                    onBeforeConfirmWebRefresh = { updated -> persistCredentials(updated) },
+                )
+            when (outcome) {
+                is CookieRefreshOutcome.Refreshed -> {
+                    persistCredentials(outcome.updatedCredentials)
+                    wbiCache.invalidate()
+                    buvidActivated = false
+                }
+                is CookieRefreshOutcome.Valid -> {
+                    persistCredentials(
+                        c.copy(
+                            lastCookieCheckMs = outcome.checkedAtMs,
+                            accessKeyExpiresSec =
+                                outcome.accessKeyExpiresSec.takeIf { it > 0L } ?: c.accessKeyExpiresSec,
+                        )
+                    )
+                }
+                else -> Unit
             }
-            is CookieRefreshOutcome.Valid -> {
-                persistCredentials(c.copy(lastCookieCheckMs = outcome.checkedAtMs))
-            }
-            else -> Unit
+            outcome
         }
-        return outcome
     }
 
     fun currentCookieHeader(): String {
@@ -208,32 +232,75 @@ class BiliClient(
         }
     }
 
-    private fun tryAutoRefreshCookie(force: Boolean): Boolean {
-        val c = credentials
-        if (!c.isLoggedIn || c.refreshToken.isBlank()) return false
-        return when (val outcome = BiliAuth.checkAndRefreshCookie(c, force = force, nowMs = clockMs())) {
-            is CookieRefreshOutcome.Refreshed -> {
-                persistCredentials(outcome.updatedCredentials)
-                true
+    private fun tryAutoRefreshCookie(
+        force: Boolean,
+        failedSnapshot: BiliCredentials? = null,
+    ): Boolean {
+        val initial = credentials
+        if (!initial.isLoggedIn || initial.refreshToken.isBlank()) return false
+        return synchronized(refreshLock) {
+            val current = credentials
+            if (!current.isLoggedIn || current.refreshToken.isBlank()) return@synchronized false
+            // If another thread already rotated credentials while we waited on refreshLock, reuse immediately!
+            if (
+                failedSnapshot != null &&
+                    (current.cookie != failedSnapshot.cookie ||
+                        current.accessKey != failedSnapshot.accessKey ||
+                        current.refreshToken != failedSnapshot.refreshToken)
+            ) {
+                return@synchronized true
             }
-            is CookieRefreshOutcome.Valid -> {
-                persistCredentials(c.copy(lastCookieCheckMs = outcome.checkedAtMs))
-                false
+            val now = clockMs()
+            if (!force && !shouldCheckBiliSessionKeepAlive(current, now)) {
+                return@synchronized false
             }
-            else -> false
+            when (
+                val outcome =
+                    BiliAuth.checkAndRefreshCookie(
+                        creds = current,
+                        force = force,
+                        nowMs = now,
+                        onBeforeConfirmWebRefresh = { updated -> persistCredentials(updated) },
+                    )
+            ) {
+                is CookieRefreshOutcome.Refreshed -> {
+                    persistCredentials(outcome.updatedCredentials)
+                    wbiCache.invalidate()
+                    buvidActivated = false
+                    true
+                }
+                is CookieRefreshOutcome.Valid -> {
+                    persistCredentials(
+                        current.copy(
+                            lastCookieCheckMs = outcome.checkedAtMs,
+                            accessKeyExpiresSec =
+                                outcome.accessKeyExpiresSec.takeIf { it > 0L } ?: current.accessKeyExpiresSec,
+                        )
+                    )
+                    false
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun maybeOpportunisticKeepAlive() {
+        val cur = credentials
+        if (shouldCheckBiliSessionKeepAlive(cur, clockMs())) {
+            runCatching { tryAutoRefreshCookie(force = false) }
         }
     }
 
     fun ensureWbiKey(): String {
         ensureFingerprint(forceRotate = false)
         return wbiCache.getOrFetch {
-            // Opportunistic 24h silent cookie renewal before fetching nav
-            runCatching { tryAutoRefreshCookie(force = false) }
+            maybeOpportunisticKeepAlive()
             fetchNavAndExtractWbi(allowRefreshRetry = true)
         }
     }
 
     private fun fetchNavAndExtractWbi(allowRefreshRetry: Boolean): String {
+        val credSnapshot = credentials
         val (httpCode, bodyText) = executeGet(BILI_API + "web-interface/nav", buildHeaders(BILI_HOME))
         if (httpCode == 412) {
             throw BiliApiException(-412, "HTTP 412", translateBiliError(-412, isLoggedIn = isLoggedIn))
@@ -251,7 +318,7 @@ class BiliClient(
                 source.accountScope != "guest" &&
                 (!navLoggedIn || (navMid.isNotBlank() && navMid != source.accountScope))
         ) {
-            if (allowRefreshRetry && tryAutoRefreshCookie(force = true)) {
+            if (allowRefreshRetry && tryAutoRefreshCookie(force = true, failedSnapshot = credSnapshot)) {
                 return fetchNavAndExtractWbi(allowRefreshRetry = false)
             }
             throw BiliApiException(-101, "login_expired", translateBiliError(-101, isLoggedIn = true))
@@ -311,7 +378,15 @@ class BiliClient(
         origin: String,
         allowHeal: Boolean,
     ): JSONObject {
-        val wbiKey = if (useWbi) ensureWbiKey() else { ensureFingerprint(); "" }
+        val wbiKey =
+            if (useWbi) {
+                ensureWbiKey()
+            } else {
+                ensureFingerprint()
+                maybeOpportunisticKeepAlive()
+                ""
+            }
+        val credSnapshot = credentials
         val targetUrl =
             if (useWbi) {
                 base + path + "?" + signWbi(params, wbiKey, includeDmParams = base != BILI_LIVE_API)
@@ -337,7 +412,7 @@ class BiliClient(
         if ((code == -352 || code == -412) && allowHeal && attemptSelfHeal()) {
             return apiRawInternal(path, params, referer, base, useWbi, includeOrigin, origin, allowHeal = false)
         }
-        if (code == -101 && allowHeal && tryAutoRefreshCookie(force = true)) {
+        if (code == -101 && allowHeal && tryAutoRefreshCookie(force = true, failedSnapshot = credSnapshot)) {
             return apiRawInternal(path, params, referer, base, useWbi, includeOrigin, origin, allowHeal = false)
         }
         throw BiliApiException(code, msg, translateBiliError(code, msg, isLoggedIn = isLoggedIn))
@@ -399,8 +474,16 @@ class BiliClient(
     fun postAppForm(
         path: String,
         params: Map<String, String>,
+    ): JSONObject = postAppFormInternal(path, params, allowHeal = true)
+
+    private fun postAppFormInternal(
+        path: String,
+        params: Map<String, String>,
+        allowHeal: Boolean,
     ): JSONObject {
-        val ak = credentials.accessKey
+        maybeOpportunisticKeepAlive()
+        val credSnapshot = credentials
+        val ak = credSnapshot.accessKey
         if (ak.isBlank()) {
             return JSONObject().put("code", -101).put("message", "missing_access_key")
         }
@@ -414,6 +497,7 @@ class BiliClient(
                     signed.forEach { (k, v) -> add(k, v) }
                 }
                 .build()
+        val buvid = currentBuvid3
         val req =
             Request.Builder()
                 .url(safe(BILI_APP_API + path.trimStart('/')))
@@ -421,6 +505,9 @@ class BiliClient(
                 .header("User-Agent", BILI_USER_AGENT)
                 .header("Accept-Language", "zh-CN,zh;q=0.9")
                 .header("Referer", BILI_HOME)
+                .apply {
+                    if (buvid.isNotBlank()) header("Buvid", buvid)
+                }
                 .build()
         val (httpCode, bodyText) =
             client.newCall(req).execute().use { r ->
@@ -432,6 +519,9 @@ class BiliClient(
         }
         val json = runCatching { JSONObject(bodyText) }.getOrDefault(JSONObject())
         val code = json.optInt("code", 0)
+        if (code == -101 && allowHeal && tryAutoRefreshCookie(force = true, failedSnapshot = credSnapshot)) {
+            return postAppFormInternal(path, params, allowHeal = false)
+        }
         if (code != 0) {
             val msg = json.optString("message").ifBlank { json.optString("msg") }
             runCatching { Log.w("PureVideoBili", "postAppForm code=$code msg=$msg path=/$path") }
@@ -445,7 +535,9 @@ class BiliClient(
         referer: String,
         allowHeal: Boolean,
     ): JSONObject {
+        maybeOpportunisticKeepAlive()
         ensureBuvidActivated(force = false)
+        val credSnapshot = credentials
         val effectiveOrigin = if (fullUrl.startsWith(BILI_LIVE_API)) BILI_LIVE_ORIGIN else BILI_ORIGIN
         val (httpCode, bodyText) =
             executePostForm(
@@ -470,7 +562,7 @@ class BiliClient(
                 ensureBuvidActivated(force = true)
                 return postFormInternal(fullUrl, form, referer, allowHeal = false)
             }
-            if ((code == -101 || code == -111) && allowHeal && tryAutoRefreshCookie(force = true)) {
+            if ((code == -101 || code == -111) && allowHeal && tryAutoRefreshCookie(force = true, failedSnapshot = credSnapshot)) {
                 ensureBuvidActivated(force = true)
                 val refreshedForm =
                     if ("csrf" in form && csrf.isNotBlank()) form + ("csrf" to csrf)

@@ -229,13 +229,120 @@ fun parseRefreshCsrfFromHtml(html: String): String =
 
 sealed interface CookieRefreshOutcome {
     data object Skipped : CookieRefreshOutcome
-    data class Valid(val checkedAtMs: Long) : CookieRefreshOutcome
+    data class Valid(
+        val checkedAtMs: Long,
+        val accessKeyExpiresSec: Long = 0L,
+    ) : CookieRefreshOutcome
     data class Refreshed(val updatedCredentials: BiliCredentials) : CookieRefreshOutcome
     data object Expired : CookieRefreshOutcome
     data class Failed(val reason: String) : CookieRefreshOutcome
 }
 
-private const val COOKIE_CHECK_INTERVAL_MS = 24L * 3600L * 1000L
+sealed interface AppOAuthInfoStatus {
+    data class Active(
+        val expiresAtSec: Long,
+        val needsRefresh: Boolean,
+    ) : AppOAuthInfoStatus
+    data object Expired : AppOAuthInfoStatus
+    data class Unknown(val reason: String) : AppOAuthInfoStatus
+}
+
+internal const val COOKIE_CHECK_INTERVAL_MS = 24L * 3600L * 1000L
+internal const val ACCESS_KEY_RENEW_LEAD_SEC = 7L * 24L * 3600L
+private val OAUTH2_EXPIRED_CODES = setOf(-101, -104, -663, 61000, 86000)
+
+/**
+ * Builds consistent anti-risk headers (`User-Agent`, `Accept-Language`, persistent `Buvid`,
+ * and activated device fingerprint `Cookie`) for Bilibili Passport OAuth2 calls.
+ */
+fun buildBiliAppOAuthHeaders(creds: BiliCredentials): Map<String, String> =
+    buildMap {
+        put("User-Agent", BILI_USER_AGENT)
+        put("Accept-Language", "zh-CN,zh;q=0.9")
+        val buvid = creds.buvid3.ifBlank { extractCookieValueRaw(creds.cookie, "buvid3") }
+        if (buvid.isNotBlank()) put("Buvid", buvid)
+        val fpCookie = creds.fingerprintCookie()
+        if (fpCookie.isNotBlank()) put("Cookie", fpCookie)
+    }
+
+/**
+ * Pure JVM parser for `GET https://passport.bilibili.com/x/passport-login/oauth2/info`.
+ * Backfills authoritative server `expires_in` even for accounts upgraded from older builds.
+ */
+fun parseAppOAuthInfoResponse(
+    root: JSONObject,
+    nowMs: Long = System.currentTimeMillis(),
+): AppOAuthInfoStatus {
+    val code = root.optInt("code", -1)
+    if (code in OAUTH2_EXPIRED_CODES) return AppOAuthInfoStatus.Expired
+    if (code != 0) return AppOAuthInfoStatus.Unknown("oauth2_info_code_$code")
+    val data = root.optJSONObject("data") ?: return AppOAuthInfoStatus.Unknown("oauth2_info_missing_data")
+    val expiresInSec = data.optLong("expires_in", 0L).coerceAtLeast(0L)
+    val expiresAtSec = if (expiresInSec > 0L) (nowMs / 1000L) + expiresInSec else 0L
+    val refreshFlag = data.optBoolean("refresh", false)
+    val nearExpiry = expiresInSec in 1L..ACCESS_KEY_RENEW_LEAD_SEC
+    return AppOAuthInfoStatus.Active(
+        expiresAtSec = expiresAtSec,
+        needsRefresh = refreshFlag || nearExpiry,
+    )
+}
+
+/**
+ * Pure JVM parser for `POST https://passport.bilibili.com/api/v2/oauth2/refresh_token`.
+ * Atomically extracts rotated `token_info.{access_token, refresh_token, expires_in}` AND
+ * synchronized Web `cookie_info.cookies` (`SESSDATA`, `bili_jct`, `DedeUserID`).
+ */
+fun parseAppOAuthRefreshResponse(
+    root: JSONObject,
+    existing: BiliCredentials,
+    nowMs: Long = System.currentTimeMillis(),
+): CookieRefreshOutcome {
+    val code = root.optInt("code", -1)
+    if (code in OAUTH2_EXPIRED_CODES) return CookieRefreshOutcome.Expired
+    if (code != 0) return CookieRefreshOutcome.Failed("oauth2_refresh_code_$code")
+
+    val data = root.optJSONObject("data") ?: return CookieRefreshOutcome.Failed("oauth2_missing_data")
+    val tokenInfo = data.optJSONObject("token_info") ?: data
+    val newAccessKey = tokenInfo.optString("access_token").trim().ifBlank { existing.accessKey }
+    val newRefreshToken = tokenInfo.optString("refresh_token").trim().ifBlank { existing.refreshToken }
+    val expiresInSec = tokenInfo.optLong("expires_in", 0L).coerceAtLeast(0L)
+    val newExpiresSec =
+        if (expiresInSec > 0L) (nowMs / 1000L) + expiresInSec
+        else existing.accessKeyExpiresSec
+
+    val parsedCookies = parseTvQrCookies(data.optJSONObject("cookie_info"))
+    val mergedCookie =
+        if (parsedCookies.isNotBlank()) mergeCookies(existing.cookie, parsedCookies)
+        else existing.cookie
+    if (
+        newAccessKey.isBlank() ||
+            extractCookieValueRaw(mergedCookie, "SESSDATA").isBlank() ||
+            extractCookieValueRaw(mergedCookie, "bili_jct").isBlank()
+    ) {
+        return CookieRefreshOutcome.Failed("oauth2_missing_tokens")
+    }
+    return CookieRefreshOutcome.Refreshed(
+        existing.copy(
+            cookie = mergedCookie,
+            refreshToken = newRefreshToken,
+            accessKey = newAccessKey,
+            accessKeyExpiresSec = newExpiresSec,
+            lastCookieCheckMs = nowMs,
+        )
+    )
+}
+
+fun isBiliAccessKeyNearExpiry(creds: BiliCredentials, nowMs: Long = System.currentTimeMillis()): Boolean {
+    if (creds.accessKey.isBlank() || creds.accessKeyExpiresSec <= 0L) return false
+    return (nowMs / 1000L) >= creds.accessKeyExpiresSec - ACCESS_KEY_RENEW_LEAD_SEC
+}
+
+fun shouldCheckBiliSessionKeepAlive(creds: BiliCredentials, nowMs: Long = System.currentTimeMillis()): Boolean {
+    if (!creds.isLoggedIn || creds.refreshToken.isBlank()) return false
+    if (isBiliAccessKeyNearExpiry(creds, nowMs)) return true
+    if (creds.lastCookieCheckMs <= 0L) return true
+    return (nowMs - creds.lastCookieCheckMs) >= COOKIE_CHECK_INTERVAL_MS
+}
 
 object BiliAuth {
     private fun getRaw(targetUrl: String, headers: Map<String, String>): Pair<Int, String> {
@@ -377,8 +484,20 @@ object BiliAuth {
             // TV QR poll codes: 0=success, 86039=unscanned, 86090=scanned waiting confirm, 86038=expired
             if (code != 0) return code to null
             val data = root.optJSONObject("data") ?: return -1 to null
-            val accessToken = data.optString("access_token").trim()
-            val refreshToken = data.optString("refresh_token").trim()
+            val tokenInfo = data.optJSONObject("token_info")
+            val accessToken =
+                data.optString("access_token").trim().ifBlank {
+                    tokenInfo?.optString("access_token").orEmpty().trim()
+                }
+            val refreshToken =
+                data.optString("refresh_token").trim().ifBlank {
+                    tokenInfo?.optString("refresh_token").orEmpty().trim()
+                }
+            val expiresInSec =
+                data.optLong("expires_in", 0L).takeIf { it > 0L }
+                    ?: tokenInfo?.optLong("expires_in", 0L)?.coerceAtLeast(0L)
+                    ?: 0L
+            val nowMs = System.currentTimeMillis()
             val mergedCookie = parseTvQrCookies(data.optJSONObject("cookie_info"))
             val fallbackMid = data.optLong("mid", 0L).takeIf { it > 0L }?.toString().orEmpty()
 
@@ -399,7 +518,8 @@ object BiliAuth {
                     cookie = mergedCookie,
                     refreshToken = refreshToken,
                     accessKey = accessToken,
-                    lastCookieCheckMs = System.currentTimeMillis(),
+                    accessKeyExpiresSec = if (expiresInSec > 0L) (nowMs / 1000L) + expiresInSec else 0L,
+                    lastCookieCheckMs = nowMs,
                 )
             return 0 to
                 SourceInstance(
@@ -412,60 +532,239 @@ object BiliAuth {
     }
 
     /**
-     * Checks `passport-login/web/cookie/info` and executes silent RSA-OAEP Web Cookie rotation
-     * (`correspond/1/<hex>` -> `cookie/refresh` -> `confirm/refresh`) when needed.
+     * Queries `GET https://passport.bilibili.com/x/passport-login/oauth2/info` (AppSign) to check
+     * authoritative `access_key` validity and server-side `expires_in` (aligning with PiliPlus / BV / bilimiao2).
+     */
+    fun checkAppOAuthInfo(
+        creds: BiliCredentials,
+        nowMs: Long = System.currentTimeMillis(),
+        getFn: (String, Map<String, String>) -> Pair<Int, String> = ::getRaw,
+    ): AppOAuthInfoStatus {
+        if (creds.accessKey.isBlank()) return AppOAuthInfoStatus.Unknown("missing_access_key")
+        val signed =
+            signBiliAppParams(
+                mapOf("access_key" to creds.accessKey),
+                nowSec = nowMs / 1000L,
+            )
+        val query =
+            signed.entries.joinToString("&") { (k, v) ->
+                "${percentEncodeRfc3986(k)}=${percentEncodeRfc3986(v)}"
+            }
+        val headers = buildBiliAppOAuthHeaders(creds)
+        val (httpCode, bodyText) =
+            runCatching { getFn("$BILI_OAUTH2_INFO_API?$query", headers) }.getOrElse {
+                return AppOAuthInfoStatus.Unknown("network_oauth2_info")
+            }
+        if (httpCode !in 200..299) return AppOAuthInfoStatus.Unknown("oauth2_info_http_$httpCode")
+        val json =
+            runCatching { JSONObject(bodyText) }.getOrNull()
+                ?: return AppOAuthInfoStatus.Unknown("invalid_oauth2_info_json")
+        val status = parseAppOAuthInfoResponse(json, nowMs = nowMs)
+        runCatching {
+            android.util.Log.i(
+                "PureVideoBiliAuth",
+                "oauth2/info http=$httpCode code=${json.optInt("code", -1)} status=$status",
+            )
+        }
+        return status
+    }
+
+    /**
+     * Executes App/TV OAuth2 token + cookie dual refresh via
+     * `POST https://passport.bilibili.com/x/passport-login/oauth2/refresh_token` (AppSign + `Buvid`),
+     * falling back once to legacy `POST /api/v2/oauth2/refresh_token` only on transport/endpoint errors
+     * (never retrying an already definitively expired `refresh_token`).
+     */
+    fun refreshAppOAuthToken(
+        creds: BiliCredentials,
+        nowMs: Long = System.currentTimeMillis(),
+        postFormFn: (String, Map<String, String>, Map<String, String>) -> Triple<Int, String, List<String>> = ::postFormRaw,
+    ): CookieRefreshOutcome {
+        if (creds.accessKey.isBlank() || creds.refreshToken.isBlank()) return CookieRefreshOutcome.Skipped
+        val signed =
+            signBiliAppParams(
+                mapOf(
+                    "access_token" to creds.accessKey,
+                    "refresh_token" to creds.refreshToken,
+                ),
+                nowSec = nowMs / 1000L,
+            )
+        val headers = buildBiliAppOAuthHeaders(creds)
+        val endpoints = listOf(BILI_OAUTH2_REFRESH_API, BILI_OAUTH2_REFRESH_LEGACY_API)
+        var lastFailure: CookieRefreshOutcome = CookieRefreshOutcome.Failed("network_oauth2_refresh")
+        for (endpoint in endpoints) {
+            val response =
+                try {
+                    postFormFn(endpoint, headers, signed)
+                } catch (_: Throwable) {
+                    lastFailure = CookieRefreshOutcome.Failed("network_oauth2_refresh")
+                    continue
+                }
+            val (httpCode, bodyText, _) = response
+            if (httpCode !in 200..299) {
+                lastFailure = CookieRefreshOutcome.Failed("oauth2_http_$httpCode")
+                continue
+            }
+            val json = runCatching { JSONObject(bodyText) }.getOrNull()
+            if (json == null) {
+                lastFailure = CookieRefreshOutcome.Failed("invalid_oauth2_json")
+                continue
+            }
+            val parsed = parseAppOAuthRefreshResponse(json, creds, nowMs = nowMs)
+            runCatching {
+                val label =
+                    when (parsed) {
+                        is CookieRefreshOutcome.Refreshed -> "Refreshed(expiresSec=${parsed.updatedCredentials.accessKeyExpiresSec})"
+                        is CookieRefreshOutcome.Failed -> "Failed(${parsed.reason})"
+                        else -> parsed.javaClass.simpleName
+                    }
+                android.util.Log.i(
+                    "PureVideoBiliAuth",
+                    "oauth2/refresh endpoint=${endpoint.substringAfter(".com")} http=$httpCode code=${json.optInt("code", -1)} outcome=$label",
+                )
+            }
+            if (parsed is CookieRefreshOutcome.Refreshed || parsed is CookieRefreshOutcome.Expired) {
+                return parsed
+            }
+            lastFailure = parsed
+        }
+        return lastFailure
+    }
+
+    /**
+     * Channel-aware Bilibili session keep-alive & renewal aligned with PiliPlus / BV / bilimiao2:
+     * - TV/Android-HD OAuth2 logins (`accessKey.isNotBlank()`): checks `oauth2/info` (catching
+     *   near-expiry/revoked `access_key` and backfilling `accessKeyExpiresSec` for upgraded accounts)
+     *   AND Web `cookie/info`; whenever either needs refresh or returns `-101`, invokes App OAuth2
+     *   `x/passport-login/oauth2/refresh_token` (with `api/v2` fallback) instead of Web `cookie/refresh`.
+     * - Legacy Web QR logins (`accessKey.isBlank()`): executes RSA-OAEP Web Cookie rotation
+     *   (`correspond/1/<hex>` -> `cookie/refresh` -> validate Set-Cookie & persist via
+     *   [onBeforeConfirmWebRefresh] -> `confirm/refresh`).
      * Never logs or exposes any cookie/token value.
      */
     fun checkAndRefreshCookie(
         creds: BiliCredentials,
         force: Boolean = false,
         nowMs: Long = System.currentTimeMillis(),
+        onBeforeConfirmWebRefresh: ((BiliCredentials) -> Unit)? = null,
+        getFn: (String, Map<String, String>) -> Pair<Int, String> = ::getRaw,
+        postFormFn: (String, Map<String, String>, Map<String, String>) -> Triple<Int, String, List<String>> = ::postFormRaw,
     ): CookieRefreshOutcome {
         if (!creds.isLoggedIn || creds.refreshToken.isBlank()) return CookieRefreshOutcome.Skipped
-        if (!force && creds.lastCookieCheckMs > 0L && nowMs - creds.lastCookieCheckMs < COOKIE_CHECK_INTERVAL_MS) {
+        val accessKeyNearExpiry = isBiliAccessKeyNearExpiry(creds, nowMs)
+        if (
+            !force &&
+                !accessKeyNearExpiry &&
+                creds.lastCookieCheckMs > 0L &&
+                nowMs - creds.lastCookieCheckMs < COOKIE_CHECK_INTERVAL_MS
+        ) {
             return CookieRefreshOutcome.Skipped
         }
+
+        val isAppOAuthChannel = creds.accessKey.isNotBlank()
         val oldCsrf = extractCookieValueRaw(creds.cookie, "bili_jct")
+
+        // TV/HD OAuth2 channel: if Web cookie/csrf is missing or cached access_key is near expiry, renew directly via OAuth2
+        if (isAppOAuthChannel && (oldCsrf.isBlank() || accessKeyNearExpiry)) {
+            return refreshAppOAuthToken(creds, nowMs = nowMs, postFormFn = postFormFn)
+        }
         if (oldCsrf.isBlank()) return CookieRefreshOutcome.Skipped
+
+        // TV/HD OAuth2 channel: proactively probe `oauth2/info` so expired/near-expiry access_key
+        // (including upgraded legacy accounts missing `accessKeyExpiresSec`) is caught early!
+        var observedAccessKeyExpiresSec = creds.accessKeyExpiresSec
+        if (isAppOAuthChannel) {
+            when (val oauthStatus = checkAppOAuthInfo(creds, nowMs = nowMs, getFn = getFn)) {
+                is AppOAuthInfoStatus.Expired -> {
+                    return refreshAppOAuthToken(creds, nowMs = nowMs, postFormFn = postFormFn)
+                }
+                is AppOAuthInfoStatus.Active -> {
+                    if (oauthStatus.expiresAtSec > 0L) {
+                        observedAccessKeyExpiresSec = oauthStatus.expiresAtSec
+                    }
+                    if (oauthStatus.needsRefresh) {
+                        return refreshAppOAuthToken(creds, nowMs = nowMs, postFormFn = postFormFn)
+                    }
+                }
+                is AppOAuthInfoStatus.Unknown -> Unit
+            }
+        }
 
         val fullCookie = mergeCookies(creds.fingerprintCookie(), creds.cookie)
         val headers = BILI_BROWSER_HEADERS + ("Cookie" to fullCookie)
 
-        // Step 1: Query cookie/info
+        // Step 1: Query Web cookie/info
         val infoUrl = url(BILI_PASSPORT_API + "cookie/info", "csrf" to oldCsrf)
-        val (infoHttp, infoText) = runCatching { getRaw(infoUrl, headers) }.getOrElse {
-            return CookieRefreshOutcome.Failed("network_info")
+        val (infoHttp, infoText) = runCatching { getFn(infoUrl, headers) }.getOrElse {
+            return if (isAppOAuthChannel && force) {
+                refreshAppOAuthToken(creds, nowMs = nowMs, postFormFn = postFormFn)
+            } else {
+                CookieRefreshOutcome.Failed("network_info")
+            }
         }
-        if (infoHttp !in 200..299) return CookieRefreshOutcome.Failed("http_$infoHttp")
+        if (infoHttp !in 200..299) {
+            return if (isAppOAuthChannel && force) {
+                refreshAppOAuthToken(creds, nowMs = nowMs, postFormFn = postFormFn)
+            } else {
+                CookieRefreshOutcome.Failed("http_$infoHttp")
+            }
+        }
         val infoJson = runCatching { JSONObject(infoText) }.getOrNull()
             ?: return CookieRefreshOutcome.Failed("invalid_info_json")
         val infoCode = infoJson.optInt("code", -1)
-        if (infoCode == -101) return CookieRefreshOutcome.Expired
-        if (infoCode != 0) return CookieRefreshOutcome.Failed("info_code_$infoCode")
+        if (infoCode == -101) {
+            // App/TV OAuth2 refresh_token can resurrect BOTH access_key and SESSDATA even after Web -101!
+            return if (isAppOAuthChannel) {
+                refreshAppOAuthToken(creds, nowMs = nowMs, postFormFn = postFormFn)
+            } else {
+                CookieRefreshOutcome.Expired
+            }
+        }
+        if (infoCode != 0) {
+            return if (isAppOAuthChannel && force) {
+                refreshAppOAuthToken(creds, nowMs = nowMs, postFormFn = postFormFn)
+            } else {
+                CookieRefreshOutcome.Failed("info_code_$infoCode")
+            }
+        }
 
         val infoData = infoJson.optJSONObject("data") ?: JSONObject()
         val needsRefresh = infoData.optBoolean("refresh", false)
-        if (!needsRefresh) return CookieRefreshOutcome.Valid(nowMs)
+        if (!needsRefresh) {
+            // On explicit forced recovery for App OAuth2 (e.g. postAppForm -101 while Web cookie still passed),
+            // rotate via OAuth2 so access_key is refreshed too.
+            return if (isAppOAuthChannel && force) {
+                refreshAppOAuthToken(creds, nowMs = nowMs, postFormFn = postFormFn)
+            } else {
+                CookieRefreshOutcome.Valid(
+                    checkedAtMs = nowMs,
+                    accessKeyExpiresSec = observedAccessKeyExpiresSec,
+                )
+            }
+        }
 
+        // TV/HD OAuth2 channel: NEVER feed App OAuth refresh_token into Web cookie/refresh!
+        if (isAppOAuthChannel) {
+            return refreshAppOAuthToken(creds, nowMs = nowMs, postFormFn = postFormFn)
+        }
+
+        // Legacy Web QR channel: RSA-OAEP correspond -> cookie/refresh -> persist -> confirm/refresh
         val timestamp = infoData.optLong("timestamp", nowMs)
-        // Step 2: Generate RSA-OAEP correspondPath
         val correspondPath = runCatching { generateCorrespondPath(timestamp) }.getOrElse {
             return CookieRefreshOutcome.Failed("rsa_encrypt")
         }
 
-        // Step 3: Fetch refresh_csrf HTML
         val correspondUrl = "https://www.bilibili.com/correspond/1/$correspondPath"
-        val (corrHttp, corrHtml) = runCatching { getRaw(correspondUrl, headers) }.getOrElse {
+        val (corrHttp, corrHtml) = runCatching { getFn(correspondUrl, headers) }.getOrElse {
             return CookieRefreshOutcome.Failed("network_correspond")
         }
         if (corrHttp !in 200..299) return CookieRefreshOutcome.Failed("correspond_http_$corrHttp")
         val refreshCsrf = parseRefreshCsrfFromHtml(corrHtml)
         if (refreshCsrf.isBlank()) return CookieRefreshOutcome.Failed("missing_refresh_csrf")
 
-        // Step 4: POST cookie/refresh
         val (refHttp, refText, setCookies) =
             runCatching {
-                postFormRaw(
+                postFormFn(
                     BILI_PASSPORT_API + "cookie/refresh",
                     headers,
                     mapOf(
@@ -486,15 +785,31 @@ object BiliAuth {
         }
         val refData = refJson.optJSONObject("data") ?: JSONObject()
         val newRefreshToken = refData.optString("refresh_token").ifBlank { creds.refreshToken }
+        val rotatedCookies = mergeCookiesWithSetCookie("", setCookies)
+        if (
+            extractCookieValueRaw(rotatedCookies, "SESSDATA").isBlank() ||
+                extractCookieValueRaw(rotatedCookies, "bili_jct").isBlank()
+        ) {
+            return CookieRefreshOutcome.Failed("missing_new_cookie")
+        }
         val newAccountCookie = mergeCookiesWithSetCookie(creds.cookie, setCookies)
-        val newCsrf = extractCookieValueRaw(newAccountCookie, "bili_jct").ifBlank { oldCsrf }
+        val newCsrf = extractCookieValueRaw(newAccountCookie, "bili_jct")
 
-        // Step 5: POST confirm/refresh using NEW cookie + OLD refresh_token
+        val updated =
+            creds.copy(
+                cookie = newAccountCookie,
+                refreshToken = newRefreshToken,
+                lastCookieCheckMs = nowMs,
+            )
+
+        // Durably persist BEFORE calling confirm/refresh so revoking the old cookie can never brick the vault!
+        runCatching { onBeforeConfirmWebRefresh?.invoke(updated) }
+
         val newHeaders =
             BILI_BROWSER_HEADERS +
                 ("Cookie" to mergeCookies(creds.fingerprintCookie(), newAccountCookie))
         runCatching {
-            postFormRaw(
+            postFormFn(
                 BILI_PASSPORT_API + "confirm/refresh",
                 newHeaders,
                 mapOf(
@@ -504,12 +819,6 @@ object BiliAuth {
             )
         }
 
-        val updated =
-            creds.copy(
-                cookie = newAccountCookie,
-                refreshToken = newRefreshToken,
-                lastCookieCheckMs = nowMs,
-            )
         return CookieRefreshOutcome.Refreshed(updated)
     }
 
