@@ -1,7 +1,36 @@
-# PureVideo 完整版本变更归档（`v1.0.0` → `v1.0.52`）
+# PureVideo 完整版本变更归档（`v1.0.0` → `v1.0.53`）
 
-> 本文件完整归档 PureVideo 自 `v1.0.0` 至 `v1.0.52` 的历次正式版功能清单、B3110 真机硬件实证数据、性能基准对比与空间实拍验收矩阵。  
+> 本文件完整归档 PureVideo 自 `v1.0.0` 至 `v1.0.53` 的历次正式版功能清单、B3110 真机硬件实证数据、性能基准对比与空间实拍验收矩阵。  
 > 最新正式版交付概要请见根目录 [REPORT.md](../REPORT.md)。
+
+---
+
+## `v1.0.53` 第三方 Emby/Jellyfin 兼容与 302 链路加固、视频诊断升级、高清封面与极速 Preview CI（2026-12-30）
+
+<!-- release-notes:start -->
+### 第三方 Emby / Jellyfin 兼容与 302 链路加固
+- **反代子路径与标准播放协商**：完整支持 `/emby`、`/jellyfin`、`/secret` 等反向代理自定义子路径并自动清洗粘贴的 `/web/index.html#!/home` 后缀；升级为 `POST /Items/{id}/PlaybackInfo` 携带通配直连 `DeviceProfile`（名称同步「默认 / 兼容 / 自定义」客户端标识，完整声明常见内嵌与外挂字幕，避免无谓转码与烧录，非 `401` 异常自动回退 `GET`）；新增非管理员 API Key `GET /Users/Me` 回退
+- **更稳的 3 级选链与 12 跳 302 加固**：优化为 `DirectStreamUrl` → 公开可达 `Path` → `/Videos/{id}/stream` 并自动过滤容器内网/私网 `.strm` 地址（如 `alist:5244`、`192.168.x.x`）；媒体流、外挂字幕与原盘重定向支持 12 跳、中文与空格 `Location` 编码、内存严格同源 Cookie、独立播放连接池与 `RequiredHttpHeaders` 透传
+- **消除多余探测与字幕/凭据隔离**：Emby/Jellyfin 已知视频容器 0 请求跳过蓝光 UDF 探测，远端 MKV 内嵌字体扫描延后至首帧稳定 2.5 秒且关闭预读；精确保护二进制 PGS `.sup` 外挂字幕并复用 `.ass` 首次拉取；外挂字幕与主视频 CDN 凭据严格隔离，日志与离线缓存索引自动剥离 `api_key`（详见 [PR #14](https://github.com/njzydark/PureVideo/pull/14)）
+
+### 播放器诊断升级、高清封面与空间体验精修
+- **右翼视频诊断面板全面增强**：新增视频编码/帧率、实时音视频码率、渲染管线、硬件/软件解码器标注与累计丢帧统计；精简底栏冗余手动 3D 按钮；统一片尾 5 秒连播倒计时卡片为左「取消」右「立即播放」并修复直播观看人数文案
+- **高清封面解码与浏览流畅度提升**：提升列表与横幅封面解码上限（`1280px` / `960px` / `2048px`）并支持封面回退链；复用详情与侧栏公共组件、收敛下拉刷新释放与多窗左侧栏 `220 dp` 避让，优化浏览去重加载体验（详见 [PR #15](https://github.com/njzydark/PureVideo/pull/15)，部分优化致谢 [@Binlogo](https://github.com/Binlogo)）
+
+### 开源 CI 提速与 Release 同级 PR 预览包
+- **可共存高性能 PR 预览包与极速 CI**：PR 构建升级为 Release 同级 R8 非 debuggable 预览包（`dev.njzy.purevideo.preview` / `PureVideo Preview`，完整 16 KiB 全检、与正式版共存）；CI 复用预装 SDK/NDK/CMake 并启用单次 Gradle 构建、Kotlin 多线程后端、PR Build Cache 与 `.cxx` 缓存，全工作流升级原生 Node 24 Actions（0 告警，详见 [PR #16](https://github.com/njzydark/PureVideo/pull/16)）
+<!-- release-notes:end -->
+
+> 正式版 `v1.0.53` (`versionCode = 153`) · 字节数 `55,314,163` B（`52.75 MiB`） · SHA-256 `4aeb5fbc28b4c23e9f55040745e032b84e3369f701b87611aa9f6d86fb77bb5a` · JVM 单测 `274 / 274 PASS`（`CoreTest` 186 + `UpdatePolicyTest` 28 + `BiliHighBitrateStreamingTest` 16 + `CinemaMultiWindowTest` 16 + `EmbyJellyfinCompatTest` 11 + `MainlineFixesTest` 6 + `SpatialOnboardingTest` 6 + `SmbServerRootTest` 5） · 全部 15 个 `arm64-v8a` `.so` 通过 16 KiB `PT_LOAD` 对齐校验 · 无私钥 Vibe Lab 合规门禁 0 违规权限。
+
+1. **第三方 Emby / Jellyfin 协议兼容、302 链式加固与零探测瘦身收口（`core/source/Emby.kt` · `core/source/Http.kt` · `probe/AuthReader.java` · `player/Disc.kt` · `player/Media.kt` · `player/MvcSource.kt` · `player/AssSubtitleEngine.kt` · `player/SubtitleCharset.kt` · `ui/Cinema.kt` · `ui/Library.kt` · `core/offline/OfflineModels.kt` · `EmbyJellyfinCompatTest.kt` · PR [#14](https://github.com/njzydark/PureVideo/pull/14)）**
+   - **子路径安全解析与通配 `POST PlaybackInfo`**：新增 `normalizeEmbyServerRoot()`、`resolveEmbyRelativeUrl()`、`isPrivateOrUnreachableDirectPathUrl()`、`buildEmbyPlaybackInfoRequestBody()`（通配 `{ "Type": "Video" }` / `{ "Type": "Audio" }`、`DeviceProfile.Name` 同步 `resolveMediaServerIdentity(s).clientName`、全量内嵌/外挂字幕声明）、`mergeMediaSourceRequiredHeaders()`、`appendEmbyQueryAuth()` 与 `resolveEmbyPlaybackStream()` 3 级选链；`fetchPlaybackInfo` 除 `401` 外自动回退 `GET /PlaybackInfo`，`connectMediaServer` 支持 `GET /Users` `403 → /Users/Me` 回退；`Emby.play()` / `Library.kt` / `Disc.kt` / `Media.kt` 全链路透传服务端 `PlaySessionId`。
+   - **12 跳重定向、内存同源 Cookie 与认证补漏**：`Http.kt` 与 `AuthReader.java` 统一升级至 `MAX_REDIRECT_HOPS = 12`、`encodeUnsafeRedirectLocation()` 中文/空格编码与 302 `user:pass@` 作用域 Basic Auth（跨源严格剥离）；新增 `(scheme, host, port)` 严格隔离的 `OriginScopedMemoryCookieJar` 与独立高并发 `playbackDispatcher` / `playbackConnectionPool`；新增 `buildSubtitleScopedHttpClient()` 与 `ExternalSubtitleFetchCache` 补齐 `v1.0.48` 外挂字幕跨协议 302 与二次拉取缺口。
+   - **零误探、PGS 保护与密钥卫生**：`shouldProbeDiscUdf()` 对 Emby/Jellyfin 已知非原盘容器 0 HTTP 请求跳过 UDF 探测并补齐 `Disc.totalBytesRead()` 对 SMB 2D ISO 的字节统计；远端 HTTP MKV 内嵌字体扫描延迟至首帧稳定 2.5s 且 `disablePrefetch = true`；`SubtitleCharset` 移除宽泛 `"/subtitles/"` 匹配保护 `.sup` PGS 二进制字幕；`resolveSubtitleClientConfig()` 隔离 Emby/WebDAV 字幕与主视频 CDN 凭据；`sanitizeSubtitleTrackKeyForLog()` 与 `stripSensitiveUrlQueryParams()` 确保 Logcat 与离线缓存 `index.json` 零 `api_key` 明文泄露；新增 11 组纯 JVM + 本地 Socket Mock Server 回归测试。
+2. **视频诊断面板升级、高清封面解码、公共组件收敛与 5 秒连播精修（`ui/Cinema.kt` · `ui/Controls.kt` · `ui/Browse.kt` · `ui/BiliDetail.kt` · `ui/BiliProfile.kt` · `ui/FileBrowser.kt` · `ui/Library.kt` · `ui/CinemaMultiWindow.kt` · `ui/SharedArtLoads.kt` · `ui/VideoDetail.kt` · `player/VideoColorPolicy.kt` · `core/model/Models.kt` · `MainlineFixesTest.kt` · PR [#15](https://github.com/njzydark/PureVideo/pull/15)）**
+   - 右翼「视频诊断」新增 `formatVideoFormatDiagnostic`、`formatVideoBitrateDiagnostic`、`formatRenderPipelineDiagnostic`、`formatVideoDecoderDiagnostic` 与累计丢帧统计；清理底部冗余手动 3D 切换并补齐 `formatLiveControlMeta()`；统一 5 秒连播卡片为左「取消」右「立即播放」；封面解码上限升至 `1280px` / `960px` / `2048px` 并支持 `Entry.artFallback`；抽离 `SharedArtLoads.kt` 与 `VideoDetail.kt`、泛化多窗左栏 `220 dp` 避让并去重翻页条目（致谢 [@Binlogo](https://github.com/Binlogo) PR #11）。
+3. **Release 同级 PR 预览包与全工作流 CI 提速 / Node 24 零告警升级（`app/build.gradle.kts` · `gradle.properties` · `app/src/preview/res/values/strings.xml` · `.github/workflows/{ci,release,pages}.yml` · `docs/VERIFICATION_AND_RELEASE.md` · PR [#15](https://github.com/njzydark/PureVideo/pull/15) & [#16](https://github.com/njzydark/PureVideo/pull/16)）**
+   - 新增可共存 `preview` 变体（`dev.njzy.purevideo.preview` / `PureVideo Preview`，完整 R8 非 debuggable + 16 KiB 全检）；CI 自动复用预装 SDK 35 / NDK 27.x / CMake，合并单测、三份清单与 Preview APK 为单次 Gradle 调用并启用 `--build-cache --parallel`、`-Xmx6g -XX:+UseParallelGC`、Kotlin `-Xbackend-threads=0`、同仓 PR 写缓存、`app/.cxx` 缓存与 `cache-cleanup: never`，同步升级全部工作流至原生 Node 24 Actions（0 告警，缓存命中 `CI / android` 实测降至 `47s`）。
 
 ---
 
