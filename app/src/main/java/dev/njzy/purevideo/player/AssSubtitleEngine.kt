@@ -18,10 +18,12 @@ import androidx.media3.extractor.PositionHolder
 import androidx.media3.extractor.SeekMap
 import androidx.media3.extractor.TrackOutput
 import dev.njzy.purevideo.core.model.PlaybackTarget
+import dev.njzy.purevideo.core.source.buildSubtitleScopedHttpClient
 import dev.njzy.purevideo.core.source.client
 import dev.njzy.purevideo.core.source.headersForUrl
 import dev.njzy.purevideo.core.source.safe
 import dev.njzy.purevideo.core.source.same
+import dev.njzy.purevideo.core.source.sanitizeMediaUrl
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -546,10 +548,125 @@ fun findSelectedAssTrack(groups: Tracks, target: PlaybackTarget? = null): Pair<S
 }
 
 /**
+ * Bounded short-TTL in-memory cache for fetched UTF-8 external subtitles so Media3's
+ * [SubtitleTranscodingDataSource] and [fetchExternalSubtitleUtf8] (for native libass) share the
+ * initial HTTP fetch and never download the same `.ass`/`.ssa` file twice.
+ */
+object ExternalSubtitleFetchCache {
+    private const val MAX_ENTRIES = 8
+    private const val MAX_ENTRY_BYTES = 8 * 1024 * 1024
+    private const val TTL_MS = 60_000L
+
+    private data class Entry(val bytes: ByteArray, val savedAtMs: Long)
+
+    private val lock = Any()
+    private val cache =
+        object : LinkedHashMap<String, Entry>(MAX_ENTRIES + 1, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Entry>): Boolean =
+                size > MAX_ENTRIES
+        }
+
+    private fun key(sourceId: String, subUrl: String): String = "$sourceId|$subUrl"
+
+    fun get(sourceId: String, subUrl: String, nowMs: Long = System.nanoTime() / 1_000_000L): ByteArray? {
+        if (subUrl.isBlank()) return null
+        val k = key(sourceId, subUrl)
+        synchronized(lock) {
+            val e = cache[k] ?: return null
+            if (nowMs - e.savedAtMs > TTL_MS) {
+                cache.remove(k)
+                return null
+            }
+            return e.bytes.copyOf()
+        }
+    }
+
+    fun put(
+        sourceId: String,
+        subUrl: String,
+        utf8Bytes: ByteArray,
+        nowMs: Long = System.nanoTime() / 1_000_000L,
+    ) {
+        if (subUrl.isBlank() || utf8Bytes.isEmpty() || utf8Bytes.size > MAX_ENTRY_BYTES) return
+        val k = key(sourceId, subUrl)
+        synchronized(lock) {
+            cache[k] = Entry(utf8Bytes.copyOf(), nowMs)
+        }
+    }
+
+    fun clear() {
+        synchronized(lock) { cache.clear() }
+    }
+}
+
+/**
+ * Pure JVM HTTP(S) external subtitle fetcher using the media-stream redirect client (supports
+ * HTTPS Emby -> HTTP CDN 302, up to 12 hops, embedded `user:pass@`, origin-scoped cookies, and
+ * strict cross-origin credential stripping) with first-fetch reuse via [ExternalSubtitleFetchCache].
+ */
+fun fetchExternalSubtitleHttpUtf8(
+    target: PlaybackTarget,
+    subUrl: String,
+    useCache: Boolean = true,
+): ByteArray {
+    if (useCache) {
+        ExternalSubtitleFetchCache.get(target.source.id, subUrl)?.let { return it }
+    }
+    val sanitized = sanitizeMediaUrl(subUrl)
+    val subHttp = sanitized.url
+    val targetHttp = runCatching { sanitizeMediaUrl(target.url).url }.getOrNull()
+    val rootHttp = runCatching { safe(target.source.root) }.getOrNull()
+    val reqHeaders = LinkedHashMap<String, String>()
+    if (target.source.isMediaServer || target.source.kind == dev.njzy.purevideo.core.model.Kind.DAV) {
+        reqHeaders.putAll(target.source.headersForUrl(subHttp))
+    } else {
+        val sameOrigin =
+            (targetHttp != null && subHttp.same(targetHttp)) ||
+                (rootHttp != null && subHttp.same(rootHttp))
+        if (sameOrigin) {
+            reqHeaders.putAll(target.headers)
+        }
+    }
+    if (!sanitized.basicAuthHeader.isNullOrBlank()) {
+        reqHeaders["Authorization"] = sanitized.basicAuthHeader
+    }
+    val allowedOrigins =
+        listOfNotNull(
+            subHttp.takeIf { rootHttp == null || it.same(rootHttp) || sanitized.basicAuthHeader != null },
+            rootHttp,
+        )
+    val subClient =
+        buildSubtitleScopedHttpClient(
+            base = client,
+            source = target.source,
+            allowedOriginUrls = allowedOrigins,
+            hasInitialAuthHeaders = reqHeaders.isNotEmpty(),
+        )
+    val reqBuilder = Request.Builder().url(subHttp)
+    reqHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
+    val raw =
+        subClient.newCall(reqBuilder.build()).execute().use { r ->
+            if (!r.isSuccessful) ByteArray(0) else r.body?.bytes() ?: ByteArray(0)
+        }
+    val utf8 = SubtitleCharset.transcodeToUtf8(raw)
+    if (useCache && utf8.isNotEmpty()) {
+        ExternalSubtitleFetchCache.put(target.source.id, subUrl, utf8)
+    }
+    return utf8
+}
+
+/**
  * Fetches an external `.ass`/`.ssa` subtitle from Emby/Jellyfin/WebDAV/SMB/SAF and transcodes
  * legacy encodings (GBK/Big5/UTF-16/Shift_JIS) cleanly into UTF-8 for native libass rendering.
  */
 fun fetchExternalSubtitleUtf8(ctx: Context, target: PlaybackTarget, subUrl: String): ByteArray {
+    ExternalSubtitleFetchCache.get(target.source.id, subUrl)?.let { return it }
+    if (
+        subUrl.startsWith("http://", ignoreCase = true) ||
+            subUrl.startsWith("https://", ignoreCase = true)
+    ) {
+        return fetchExternalSubtitleHttpUtf8(target, subUrl, useCache = true)
+    }
     val raw: ByteArray =
         when {
             subUrl.startsWith("smb:", ignoreCase = true) -> {
@@ -568,38 +685,57 @@ fun fetchExternalSubtitleUtf8(ctx: Context, target: PlaybackTarget, subUrl: Stri
             subUrl.startsWith("/") -> {
                 runCatching { java.io.File(subUrl).readBytes() }.getOrDefault(ByteArray(0))
             }
-            subUrl.startsWith("http://", ignoreCase = true) ||
-                subUrl.startsWith("https://", ignoreCase = true) -> {
-                val subHttp = safe(subUrl)
-                val reqBuilder = Request.Builder().url(subHttp)
-                if (target.source.isMediaServer || target.source.kind == dev.njzy.purevideo.core.model.Kind.DAV) {
-                    target.source.headersForUrl(subHttp).forEach { (k, v) -> reqBuilder.header(k, v) }
-                } else {
-                    val targetHttp = runCatching { safe(target.url) }.getOrNull()
-                    val rootHttp = runCatching { safe(target.source.root) }.getOrNull()
-                    val sameOrigin =
-                        (targetHttp != null && subHttp.same(targetHttp)) ||
-                            (rootHttp != null && subHttp.same(rootHttp))
-                    if (sameOrigin) {
-                        target.headers.forEach { (k, v) -> reqBuilder.header(k, v) }
-                    }
-                }
-                client.newCall(reqBuilder.build()).execute().use { r ->
-                    if (!r.isSuccessful) ByteArray(0) else r.body?.bytes() ?: ByteArray(0)
-                }
-            }
             else -> ByteArray(0)
         }
-    return SubtitleCharset.transcodeToUtf8(raw)
+    val utf8 = SubtitleCharset.transcodeToUtf8(raw)
+    if (utf8.isNotEmpty()) {
+        ExternalSubtitleFetchCache.put(target.source.id, subUrl, utf8)
+    }
+    return utf8
+}
+
+/**
+ * Sanitizes an ASS track key before logging to Logcat so external subtitle URLs carrying
+ * `?api_key=...`, tokens, or embedded `user:pass@` userinfo are NEVER logged in plaintext.
+ */
+fun sanitizeSubtitleTrackKeyForLog(trackKey: String): String {
+    val trimmed = trackKey.trim()
+    if (trimmed.isEmpty()) return ""
+    if (
+        trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true)
+    ) {
+        val noQuery = trimmed.substringBefore('?').substringBefore('#')
+        val schemeEnd = noQuery.indexOf("://")
+        if (schemeEnd > 0) {
+            val scheme = noQuery.substring(0, schemeEnd + 3)
+            val rest = noQuery.substring(schemeEnd + 3)
+            val slashIdx = rest.indexOf('/')
+            val authority = if (slashIdx >= 0) rest.substring(0, slashIdx) else rest
+            val path = if (slashIdx >= 0) rest.substring(slashIdx) else ""
+            val cleanAuthority = authority.substringAfterLast('@')
+            return "$scheme$cleanAuthority$path"
+        }
+        return noQuery
+    }
+    return trimmed.substringBefore('?').substringBefore('#')
 }
 
 /**
  * Extracts embedded `.ttf`/`.otf`/`.ttc` fonts from a Matroska stream using PureVideo's unified
  * 64-bit random-access block source (works identically across Emby, Jellyfin, SMB, WebDAV, and SAF).
+ * Always passes `disablePrefetch = true` to avoid 12 MiB background read-ahead storms on remote streams.
  */
-fun loadMkvFontsForTarget(ctx: Context, target: PlaybackTarget): List<EmbeddedFontAsset> {
+fun loadMkvFontsForTarget(
+    ctx: Context,
+    target: PlaybackTarget,
+    disablePrefetch: Boolean = true,
+): List<EmbeddedFontAsset> {
     if (target.source.kind == dev.njzy.purevideo.core.model.Kind.BILI) return emptyList()
-    return openMvcBlockSource(ctx, target).use { src ->
+    if (target.url.substringBefore('?').endsWith(".m3u8", ignoreCase = true)) {
+        return emptyList()
+    }
+    return openMvcBlockSource(ctx, target, disablePrefetch = disablePrefetch).use { src ->
         MkvFontScanner.extractFonts(src.size()) { off, buf, len -> src.readAt(off, buf, len) }
     }
 }

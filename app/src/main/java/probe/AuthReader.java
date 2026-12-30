@@ -26,6 +26,7 @@ public final class AuthReader {
     static final long READAHEAD_BYTES = 12L * 1024 * 1024; // 12 MiB async read-ahead
     static final int READAHEAD_MIN_RANDOM_READ = 512 * 1024; // Only trigger read-ahead on large media chunks or sequential reads
     static final int MAX_CONCURRENT_PREFETCH = 2;
+    static final int MAX_REDIRECT_HOPS = 12;
 
     private static final Pattern RANGE =
         Pattern.compile("bytes (\\d+)-(\\d+)/(\\d+)", Pattern.CASE_INSENSITIVE);
@@ -68,6 +69,7 @@ public final class AuthReader {
 
     private final HttpUrl url;
     private final Map<String, String> bearer;
+    private final boolean disablePrefetch;
     private final Set<Call> active = new HashSet<>();
     // Maps active fetch start offset -> exclusive end offset for exact in-flight deduplication
     private final Map<Long, Long> inFlightRanges = new HashMap<>();
@@ -90,6 +92,7 @@ public final class AuthReader {
     private String etag;
     private HttpUrl resolvedUrl;
     private boolean resolvedSendAuth = true;
+    private String resolvedScopedBasicAuth = null;
     private boolean redirectCached = false;
     private long cachedBytes = 0;
     private long cacheHits = 0;
@@ -151,17 +154,66 @@ public final class AuthReader {
     public synchronized void clearRedirectCache() {
         resolvedUrl = null;
         resolvedSendAuth = true;
+        resolvedScopedBasicAuth = null;
         redirectCached = false;
     }
 
     public AuthReader(String url, Map<String, String> bearer) {
+        this(url, bearer, false);
+    }
+
+    public AuthReader(String url, Map<String, String> bearer, boolean disablePrefetch) {
         this.url = HttpUrl.get(url);
         this.bearer = bearer == null ? Collections.emptyMap() : new LinkedHashMap<>(bearer);
+        this.disablePrefetch = disablePrefetch;
         if (!safe(this.url)) throw new IllegalArgumentException("URL credentials forbidden");
     }
 
     private static boolean safe(HttpUrl u) {
         return u != null && u.username().isEmpty() && u.password().isEmpty();
+    }
+
+    private static String encodeUnsafeRedirectLocation(String raw) {
+        StringBuilder sb = new StringBuilder(raw.length() + 16);
+        final char[] hex = "0123456789ABCDEF".toCharArray();
+        int i = 0;
+        while (i < raw.length()) {
+            int cp = raw.codePointAt(i);
+            int charCount = Character.charCount(cp);
+            if (cp == ' ') {
+                sb.append("%20");
+            } else if (cp < 0x20 || cp == 0x7F) {
+                // drop control characters
+            } else if (cp > 0x7E
+                || cp == '"'
+                || cp == '<'
+                || cp == '>'
+                || cp == '{'
+                || cp == '}'
+                || cp == '|'
+                || cp == '\\'
+                || cp == '^'
+                || cp == '`') {
+                byte[] bytes = new String(Character.toChars(cp)).getBytes(StandardCharsets.UTF_8);
+                for (byte b : bytes) {
+                    int v = b & 0xFF;
+                    sb.append('%').append(hex[v >>> 4]).append(hex[v & 0x0F]);
+                }
+            } else {
+                sb.append(raw.charAt(i));
+            }
+            i += charCount;
+        }
+        return sb.toString();
+    }
+
+    private static HttpUrl resolveRedirectLocation(HttpUrl base, String rawLocation) {
+        if (rawLocation == null) return null;
+        String trimmed = rawLocation.trim();
+        if (trimmed.isEmpty()) return null;
+        HttpUrl parsed = base.resolve(trimmed);
+        if (parsed != null) return parsed;
+        return base.resolve(encodeUnsafeRedirectLocation(trimmed));
     }
 
     private static boolean sameOrigin(HttpUrl a, HttpUrl b) {
@@ -289,7 +341,7 @@ public final class AuthReader {
                     continue;
                 }
                 cacheMisses++;
-                if (!isSequential && length <= RANDOM_PROBE_WINDOW) {
+                if (disablePrefetch || (!isSequential && length <= RANDOM_PROBE_WINDOW)) {
                     long neededSpan = (pos - blockStart) + (length - done);
                     long alignedNeeded = ((neededSpan + BLOCK - 1L) / BLOCK) * BLOCK;
                     fetchBytes = (int) Math.min((long) WINDOW, Math.max((long) RANDOM_PROBE_WINDOW, alignedNeeded));
@@ -316,8 +368,12 @@ public final class AuthReader {
             long endPos = offset + done;
             lastReadEnd = endPos;
             // Kick off independent async forward read-ahead ONLY for sequential streaming or large media chunks
-            // (>= 512 KiB, e.g. BdavDemuxer 768 KiB reads), preventing 12 MiB prefetch storms during random seek probes!
-            if (size > 0 && endPos < size && (length >= READAHEAD_MIN_RANDOM_READ || sequentialStreak >= 1)) {
+            // (>= 512 KiB, e.g. BdavDemuxer 768 KiB reads), preventing 12 MiB prefetch storms during random seek probes
+            // or MKV font attachment scanning (`disablePrefetch = true`).
+            if (!disablePrefetch
+                && size > 0
+                && endPos < size
+                && (length >= READAHEAD_MIN_RANDOM_READ || sequentialStreak >= 1)) {
                 scheduleReadAheadLocked(id, endPos);
             }
         }
@@ -369,6 +425,7 @@ public final class AuthReader {
         long last;
         HttpUrl cachedDest;
         boolean cachedAuth;
+        String cachedScopedBasicAuth;
         synchronized (this) {
             current(id);
             if (size >= 0 && first >= size) return;
@@ -376,11 +433,12 @@ public final class AuthReader {
             last = (size > 0) ? Math.min(maxEnd, size - 1L) : maxEnd;
             cachedDest = resolvedUrl;
             cachedAuth = resolvedSendAuth;
+            cachedScopedBasicAuth = resolvedScopedBasicAuth;
         }
 
         if (cachedDest != null) {
             try {
-                executeFetch(id, first, last, cachedDest, cachedAuth, true);
+                executeFetch(id, first, last, cachedDest, cachedAuth, cachedScopedBasicAuth, true);
                 return;
             } catch (InterruptedIOException stale) {
                 throw stale;
@@ -391,6 +449,7 @@ public final class AuthReader {
                     if (resolvedUrl == cachedDest) {
                         resolvedUrl = null;
                         resolvedSendAuth = true;
+                        resolvedScopedBasicAuth = null;
                         redirectCached = false;
                     }
                     current(id);
@@ -402,7 +461,7 @@ public final class AuthReader {
             }
         }
 
-        executeFetch(id, first, last, url, true, false);
+        executeFetch(id, first, last, url, true, null, false);
     }
 
     private static boolean isSensitiveAuthHeader(String name) {
@@ -418,13 +477,15 @@ public final class AuthReader {
         long last,
         HttpUrl startUrl,
         boolean startAuth,
+        String startScopedBasicAuth,
         boolean usingCachedRedirect
     ) throws IOException {
         HttpUrl next = startUrl;
         boolean auth = startAuth;
+        String scopedBasicAuth = startScopedBasicAuth;
         boolean followedRedirect = false;
 
-        for (int hop = 0; hop <= 5; hop++) {
+        for (int hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
             Request.Builder b =
                 new Request.Builder()
                     .url(next)
@@ -434,6 +495,9 @@ public final class AuthReader {
                 if (auth || !isSensitiveAuthHeader(entry.getKey())) {
                     b.header(entry.getKey(), entry.getValue());
                 }
+            }
+            if (scopedBasicAuth != null && !scopedBasicAuth.isEmpty()) {
+                b.header("Authorization", scopedBasicAuth);
             }
             Call call = http.newCall(b.build());
             synchronized (this) {
@@ -449,12 +513,28 @@ public final class AuthReader {
                         if (usingCachedRedirect) {
                             throw new IOException("cached redirect moved");
                         }
-                        HttpUrl dest = next.resolve(r.header("Location", ""));
-                        if (!safe(dest)) {
-                            throw new IOException("unsafe redirect");
+                        if (hop == MAX_REDIRECT_HOPS) {
+                            throw new IOException("Too many redirects (" + MAX_REDIRECT_HOPS + ")");
                         }
-                        auth &= sameOrigin(next, dest);
-                        next = dest;
+                        HttpUrl dest = resolveRedirectLocation(next, r.header("Location", ""));
+                        if (dest == null) {
+                            throw new IOException("Invalid redirect Location");
+                        }
+                        boolean hasUserInfo = !dest.username().isEmpty() || !dest.password().isEmpty();
+                        HttpUrl cleanDest =
+                            hasUserInfo
+                                ? dest.newBuilder().username("").password("").build()
+                                : dest;
+                        boolean sameOriginHop = sameOrigin(next, cleanDest);
+                        if (!sameOriginHop) {
+                            auth = false;
+                            scopedBasicAuth = null;
+                        }
+                        if (hasUserInfo) {
+                            scopedBasicAuth =
+                                Credentials.basic(dest.username(), dest.password(), StandardCharsets.UTF_8);
+                        }
+                        next = cleanDest;
                         followedRedirect = true;
                         continue;
                     }
@@ -533,6 +613,7 @@ public final class AuthReader {
                             if (!usingCachedRedirect && followedRedirect) {
                                 resolvedUrl = next;
                                 resolvedSendAuth = auth;
+                                resolvedScopedBasicAuth = scopedBasicAuth;
                                 redirectCached = true;
                             }
                             putBlockLocked(curOffset, block);
@@ -557,7 +638,7 @@ public final class AuthReader {
                 }
             }
         }
-        throw new IOException("redirect limit");
+        throw new IOException("Too many redirects (" + MAX_REDIRECT_HOPS + ")");
     }
 
     private void readFullyTracked(InputStream in, byte[] dst, int offset, int length) throws IOException {
