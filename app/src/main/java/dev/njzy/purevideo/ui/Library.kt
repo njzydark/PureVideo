@@ -116,6 +116,77 @@ internal fun mergePageEntries(previous: List<Entry>, incoming: List<Entry>): Lis
     }
 }
 
+/**
+ * Safely merges paginated [incomingSections] onto [previousSections] across all sources
+ * (Bilibili, Emby/Jellyfin, and dynamic JS plugins):
+ * - Empty [incomingSections] (or all-empty entries) never wipe out existing results.
+ * - Single-section feeds merge directly into the existing section.
+ * - Multi-section pages (e.g., Search returning "相关频道" + "相关视频") match each section by
+ *   its layout identity (`name`, `wide`, `grid`, `action`), deduplicating entries per section
+ *   without ever cross-contaminating one section with another section's items.
+ * - Existing sections omitted from a subsequent page remain intact in their original position.
+ */
+internal fun mergePaginatedSections(
+    previousSections: List<Section>,
+    incomingSections: List<Section>,
+): List<Section> {
+    if (previousSections.isEmpty()) return incomingSections
+    if (incomingSections.isEmpty() || incomingSections.all { it.entries.isEmpty() }) {
+        return previousSections
+    }
+
+    if (previousSections.size == 1 && incomingSections.size == 1) {
+        val prev = previousSections[0]
+        val inc = incomingSections[0]
+        val sameLayout = prev.wide == inc.wide && prev.grid == inc.grid && prev.action == inc.action
+        val compatibleName = prev.name == inc.name || prev.name.isBlank() || inc.name.isBlank()
+        if (sameLayout && compatibleName) {
+            val mergedEntries = mergePageEntries(prev.entries, inc.entries)
+            return listOf(
+                prev.copy(
+                    name = prev.name.ifBlank { inc.name },
+                    entries = mergedEntries,
+                    total = maxOf(prev.total, inc.total, mergedEntries.size),
+                )
+            )
+        }
+    }
+
+    data class SectionKey(
+        val name: String,
+        val wide: Boolean,
+        val grid: Boolean,
+        val action: String,
+    )
+
+    fun Section.sectionKey() = SectionKey(name = name, wide = wide, grid = grid, action = action)
+
+    val merged = previousSections.toMutableList()
+    val indexByKey = HashMap<SectionKey, Int>(previousSections.size)
+    previousSections.forEachIndexed { idx, sec ->
+        indexByKey.putIfAbsent(sec.sectionKey(), idx)
+    }
+
+    for (inc in incomingSections) {
+        if (inc.entries.isEmpty()) continue
+        val key = inc.sectionKey()
+        val existingIdx = indexByKey[key]
+        if (existingIdx != null) {
+            val prev = merged[existingIdx]
+            val mergedEntries = mergePageEntries(prev.entries, inc.entries)
+            merged[existingIdx] =
+                prev.copy(
+                    entries = mergedEntries,
+                    total = maxOf(prev.total, inc.total, mergedEntries.size),
+                )
+        } else {
+            indexByKey[key] = merged.size
+            merged.add(inc)
+        }
+    }
+    return merged
+}
+
 /** Builds a stable row key for chunked grid rows from the row's per-entry slot keys. */
 fun buildStableEntryRowKey(
     sectionIndex: Int,
@@ -1657,7 +1728,11 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
             val p = f.number + 1
             val sortSnapshot = sh.sort
             val anchorSeq = f.requestGate.beginLoadMore()
-            val previous = f.page.sections.firstOrNull()?.entries.orEmpty()
+            val previousSections = f.page.sections
+            val previousTotal = previousSections.sumOf { it.entries.size }
+            val previous = previousSections.firstOrNull()?.entries.orEmpty()
+            val allPreviousEntries =
+                if (previousSections.size <= 1) previous else previousSections.flatMap { it.entries }
             f.loadingMore = true
             f.loadMoreError = false
             f.moreJob?.cancel()
@@ -1679,7 +1754,7 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
                                                 filterId = f.filterId,
                                                 cursor = f.cursor,
                                                 refresh = false,
-                                                previousEntries = previous,
+                                                previousEntries = allPreviousEntries,
                                             )
                                         Kind.BILI ->
                                             sh.bili.feed(
@@ -1695,19 +1770,14 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
                                         else -> f.page
                                     }
                                 next.copy(
-                                    sections =
-                                        next.sections.map { section ->
-                                            section.copy(
-                                                entries = mergePageEntries(previous, section.entries)
-                                            )
-                                        }
+                                    sections = mergePaginatedSections(previousSections, next.sections)
                                 )
                             }
                         if (frame === f && f.requestGate.isLoadMoreCurrent(anchorSeq)) {
                             f.number = p
                             f.cursor = page.cursor
-                            val newCount = page.sections.firstOrNull()?.entries?.size ?: previous.size
-                            if (newCount <= previous.size) {
+                            val newTotal = page.sections.sumOf { it.entries.size }
+                            if (newTotal <= previousTotal) {
                                 f.consecutiveEmptyLoads++
                             } else {
                                 f.consecutiveEmptyLoads = 0
@@ -1715,6 +1785,9 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
                             f.page =
                                 page.copy(
                                     next = page.next && f.consecutiveEmptyLoads < 2,
+                                    filters = page.filters.ifEmpty { f.page.filters },
+                                    selectedFilterId =
+                                        page.selectedFilterId.ifBlank { f.page.selectedFilterId },
                                     profileHeader = page.profileHeader ?: f.page.profileHeader,
                                     upList = page.upList.ifEmpty { f.page.upList },
                                     liveAreas = page.liveAreas.ifEmpty { f.page.liveAreas },

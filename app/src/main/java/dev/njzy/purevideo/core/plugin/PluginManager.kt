@@ -416,7 +416,7 @@ class PluginSourceClient(
             }
         }
         if (nodeId.startsWith("q:")) {
-            return rt.search(nodeId.removePrefix("q:"), cursor)
+            return rt.search(nodeId.removePrefix("q:"), cursor, filterId)
         }
         if (nodeId.startsWith("ch:")) {
             return rt.getChannel(nodeId.removePrefix("ch:"), cursor)

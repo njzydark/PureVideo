@@ -1,7 +1,7 @@
 {
   "id": "youtube",
   "name": "YouTube",
-  "version": "1.3.2",
+  "version": "1.3.3",
   "apiVersion": 1,
   "description": "4K HDR · AV1/VP9/H.264 · 直播弹幕 · 评论与订阅互动 · 手机扫码/网页登录 · BotGuard PoToken + Media3 SABR",
   "author": "PureVideo",
@@ -42,5 +42,5 @@
   },
   "updateUrl": "https://raw.githubusercontent.com/njzydark/PureVideo/main/plugins/youtube/dist/youtube.pvplugin.json",
   "entry": "plugin.js",
-  "sha256": "063e2823922f784f2b982092270c2b1eb55d794f2b76a57389f4b630a9cd5df1"
+  "sha256": "2984017f67746676358d9a224eb63926c54361bdffe8f32afe88384360eb0aef"
 }

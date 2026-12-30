@@ -134,11 +134,12 @@ class PluginRuntime(
         return parsePageObject(obj)
     }
 
-    fun search(query: String, cursor: String = ""): Page {
+    fun search(query: String, cursor: String = "", filterId: String = ""): Page {
         val args =
             JsonObject().apply {
                 addProperty("query", query)
                 addProperty("cursor", cursor)
+                if (filterId.isNotBlank()) addProperty("filterId", filterId)
             }
         val obj = invokeMethod("search", args, optional = true) ?: return Page(emptyList())
         return parsePageObject(obj)

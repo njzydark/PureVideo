@@ -75,7 +75,7 @@
 | | `core/source/Smb.kt` | SMB v2/v3 URL 解析与路径拼接、引用计数 20s 保活 `SmbSessionPool`、目录浏览与 NAS 杂项过滤 |
 | | `core/source/Files.kt` | WebDAV（`PROPFIND`、Basic/Digest、302 跳转、同目录外挂字幕配对）与 Android SAF 本机目录浏览 |
 | **JS 插件底座** | `core/plugin/JsEngine.kt` · `PluginModels.kt` · `PureVideoHostBridge.kt` · `WebViewChallengeRunner.kt` · `PluginRuntime.kt` · `PluginManager.kt` · `PluginSourceClient.kt` | 平台无关动态 JS 插件底座：QuickJS-ng `v0.19.0`（MIT）JNI 桥接、域名白名单 + 重定向拦截 + 日志脱敏、Vault AES-GCM 命名空间存储、常驻隐身 WebView 挑战执行器、API v1 契约运行时、SHA-256 安装/热更新/彻底卸载管理（详见 [`docs/JS_PLUGIN_RUNTIME.md`](JS_PLUGIN_RUNTIME.md)） |
-| | `plugins/youtube/*` | 独立可热更 YouTube JS 插件（`v1.3.2`，含零硬编码密钥 TV 设备码 OAuth、动态 `base.js` BotGuard `X-Goog-Api-Key` + `PoToken`、WebView 备选登录、推荐/订阅/直播 8 分类/我的/搜索/频道/详情、互动/评论/直播弹幕与进度同步）及打包脚本 `package.py` |
+| | `plugins/youtube/*` | 独立可热更 YouTube JS 插件（`v1.3.3`，含零硬编码密钥 TV 设备码 OAuth、动态 `base.js` BotGuard `X-Goog-Api-Key` + `PoToken`、WebView 备选登录、推荐/订阅/直播 8 分类/我的/搜索 4 分类/频道/详情、互动/评论/直播弹幕与进度同步）及打包脚本 `package.py` |
 | **播放引擎层** | `player/Media.kt` · `player/sabr/*` | Media3 `1.6.1` `ExoPlayer` 封装、轨道选择、纯 Kotlin UMP/SABR 传输层（`UmpParser`/`SabrProto`/`SabrSession`/`SabrMediaSource`，支持 4K HDR AV1/VP9/H.264 + Opus/AAC 点播与 WebM/fMP4 直播）、多 CDN 字节级热切 `ResilientChunkedDataSource`、同目录外挂字幕主轨识别、`AssCapturingExtractorsFactory` 与实时网速监听 |
 | | `player/ScreenRenderers.java` | 自定义 `DefaultRenderersFactory`：FFmpeg 音频扩展优先、PICO 空间音频主线程安全绑定、DV Profile 8.1 解码器排序与 HEVC 回退、H.264/HEVC SEI 3D 自动探测 |
 | | `player/VideoColorPolicy.kt` | Frame-0 + SPS VUI 双通道 HDR/DV/HDR Vivid 识别、`ColorMappingMode`、零拷贝/前遮罩/`DV_RGBA16F + SCRGB_LINEAR` 判定、`computeVideoTrimMarginRect`、`planSpatialAudio`、分辨率单一真相来源（`VideoResolutionTracker` / `formatVideoResolutionBadge` / `formatVideoSourceInfo`） |

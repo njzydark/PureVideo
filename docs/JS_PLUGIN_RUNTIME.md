@@ -155,7 +155,7 @@ flowchart LR
 
 ---
 
-## 7. 首个生产参考插件：YouTube（`plugins/youtube/` · `v1.3.2`）
+## 7. 首个生产参考插件：YouTube（`plugins/youtube/` · `v1.3.3`）
 
 详见 [`plugins/youtube/README.md`](../plugins/youtube/README.md)。核心能力：
 - **零硬编码密钥（零 OAuth 密钥、零静态 `AIza...` Google API Key）**：默认 **手机扫码设备码 OAuth** 在运行时从 `https://www.youtube.com/tv` 及 `kabuki` JS bundle 动态提取公开客户端参数，经 `oauth2.googleapis.com/device/code` 发起扫码授权，通过 `account/accounts_list` 读取真实昵称与头像，加密持久化进 `Vault` 并在过期前 120s 静默续期；BotGuard 所需的 `X-Goog-Api-Key` 同样在运行时从 YouTube 官方 `base.js` 动态提取并缓存，全仓零静态 Google API Key；
@@ -170,4 +170,4 @@ flowchart LR
 本特性共新增 **40 项** 插件/SABR/YouTube 专属 JVM 单元测试（全仓合计 **314 项**，覆盖 11 个测试套件，Debug / Preview / Release 三变体全绿）：
 - `PluginRuntimeTest`（13 项）：QuickJS-ng 执行、超时中断、域名白名单与重定向/IP 拦截、Vault 隔离、凭据日志脱敏、插件安装/热更新/卸载、`formatLiveControlMeta`、`formatPluginTaskException` JS 堆栈剥离、`isPluginAuthRequiredError`、`resolveArtDecodeMaxDim`、插件互动/评论/实时弹幕桥接契约，以及 `pluginDualWings` 持久化/底栏解耦、`AutoNextKind.PLUGIN_RELATED` 连播与直播禁用、解码器诊断格式化、`adjustPluginCommentLikeCount`。
 - `SabrTransportTest`（18 项）：`UmpVarInt` / O(N) 流式 `UmpParser` 分块解析、Protobuf 编解码、`MediaCapabilities` 协商、`DeviceHardwareCodecCaps` 硬件优先选轨、`isSabrPlayableAudioFormat` 拒绝 IAMF `itag 773`、`selectNextPluginSabrFallback` 三层分级降级（保 4K 换音轨 → 切下一 4K 编码并同步画质选中态 → 末级清空选中态与过期 HDR 提示）、`formatVideoBitrateDiagnostic` 码率格式化与 `resolvePluginActionFeedbackMessage` 静默成功策略、`SabrStreamingSink` 流式透传与半截回滚、`shouldPublishSabrTimeline` 去重、`enrichSabrExtractedFormat` `Format.frameRate` 帧率注入、`tryAcquireSabrFetchSlot` + `CompositeSequenceableLoader` 防在途空转回归与 `SabrSession.isTrackEnded()` 零分配快路径、`initializationFormatIds` 握手、直播 `SABR_SEEK` 续传与非过早结束、WebM 重复头剥离、`PoToken` 刷新与长程 Seek。
-- `YouTubePluginContractTest`（9 项）：真实 QuickJS-ng 运行 `plugins/youtube/plugin.js` (`v1.3.2`)，覆盖打包目录 SHA-256 一致性与零 `AIza` 静态密钥校验、推荐/订阅/直播（含 8 分类筛选与刷新轮换）/换一换/搜索/频道/详情（含 `hq720` + `artFallback`）、IAMF `itag 773` 过滤与 4K HDR10 AV1 正确配对 AAC `140`、TV 设备码动态提取/轮询/续期/Bearer 播放与进度同步/登出、WebView `SAPISIDHASH`、BotGuard 动态提取 `base.js` `X-Goog-Api-Key` + `PoToken` + `base.js` XOR 求解、互动/评论/二级回复/`like_comment`/直播弹幕与贴纸短码净化及游客 `LOGIN_REQUIRED` 报错契约。
+- `YouTubePluginContractTest`（10 项）：真实 QuickJS-ng 运行 `plugins/youtube/plugin.js` (`v1.3.3`)，覆盖打包目录 SHA-256 一致性与零 `AIza` 静态密钥校验、推荐/订阅/直播（含 8 分类筛选与刷新轮换）/换一换/搜索（含 `综合/视频/频道/直播` 4 分类筛选、`TVHTML5` `MUSIC`/`CHANNEL` lockup 解析、Shorts 空续页透明续跳与多分区防串区合并）/频道/详情（含 `hq720` + `artFallback`）、IAMF `itag 773` 过滤与 4K HDR10 AV1 正确配对 AAC `140`、TV 设备码动态提取/轮询/续期/Bearer 播放与进度同步/登出、WebView `SAPISIDHASH`、BotGuard 动态提取 `base.js` `X-Goog-Api-Key` + `PoToken` + `base.js` XOR 求解、互动/评论/二级回复/`like_comment`/直播弹幕与贴纸短码净化及游客 `LOGIN_REQUIRED` 报错契约。

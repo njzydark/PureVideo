@@ -76,7 +76,7 @@ class YouTubePluginContractTest {
         val bundle = loadPackagedYouTubeBundle()
         assertEquals("youtube", bundle.manifest.id)
         assertEquals("YouTube", bundle.manifest.name)
-        assertEquals("1.3.2", bundle.manifest.version)
+        assertEquals("1.3.3", bundle.manifest.version)
         assertEquals(CURRENT_PLUGIN_API_VERSION, bundle.manifest.apiVersion)
         assertEquals(computeSha256Hex(bundle.script), bundle.manifest.sha256)
         assertTrue(bundle.manifest.capabilities.guestBrowse)
@@ -304,14 +304,22 @@ class YouTubePluginContractTest {
             assertTrue(guestMe.leftRailItems.isEmpty())
             assertTrue(guestMe.sections.isEmpty())
 
-            // Search returns both Video and Channel sections
+            // Search returns Bilibili-aligned layout: channels horizontal shelf on top, videos grid below, plus 4 category filters
             val search = rt.search("HDR")
+            assertEquals(listOf("all", "video", "channel", "live"), search.filters.map { it.id })
+            assertEquals("all", search.selectedFilterId)
             assertEquals(2, search.sections.size)
-            assertEquals("srch0000001", search.sections[0].entries[0].id)
-            assertEquals("UChdrlab001", search.sections[1].entries[0].id)
-            assertTrue(search.sections[1].entries[0].folder)
-            assertEquals("Channel", search.sections[1].entries[0].itemType)
-            assertEquals("https://yt3.ggpht.com/avatar.jpg", search.sections[1].entries[0].art)
+            assertEquals("相关频道", search.sections[0].name)
+            assertTrue(search.sections[0].wide)
+            assertFalse(search.sections[0].grid)
+            assertEquals("UChdrlab001", search.sections[0].entries[0].id)
+            assertTrue(search.sections[0].entries[0].folder)
+            assertEquals("Channel", search.sections[0].entries[0].itemType)
+            assertEquals("https://yt3.ggpht.com/avatar.jpg", search.sections[0].entries[0].art)
+            assertEquals("相关视频", search.sections[1].name)
+            assertTrue(search.sections[1].wide)
+            assertTrue(search.sections[1].grid)
+            assertEquals("srch0000001", search.sections[1].entries[0].id)
 
             // Channel videos
             val chan = rt.getChannel("UChdrlab001")
@@ -1871,6 +1879,202 @@ class YouTubePluginContractTest {
             assertEquals(701, play.sabr?.selectedVideoItag)
             assertEquals("4K HDR10 AV1 (701) must pair AAC 140, NEVER IAMF 773", 140, play.sabr?.selectedAudioItag)
             assertTrue("itag 773 must be excluded from audioOptions", play.audioOptions.none { it.itag == 773 })
+        }
+    }
+
+    @Test
+    fun searchSupportsCategoryFiltersTvHtml5MusicAndChannelLockupsAndTransparentEmptyContinuationSkip() {
+        val searchPayloads = mutableListOf<String>()
+        val transport =
+            MockInnertubeTransport { req ->
+                val body = req.body.orEmpty()
+                if (req.url.contains("/youtubei/v1/search")) {
+                    searchPayloads += body
+                }
+                val json =
+                    when {
+                        // Page 1 (TVHTML5-style lockups including MUSIC video + CHANNEL + SHORT)
+                        req.url.contains("/youtubei/v1/search") &&
+                            body.contains("\"query\":\"影视飓风\"") &&
+                            !body.contains("\"params\"") ->
+                            """
+                            {
+                              "contents": {
+                                "sectionListRenderer": {
+                                  "contents": [{
+                                    "shelfRenderer": {
+                                      "content": {
+                                        "horizontalListRenderer": {
+                                          "items": [
+                                            {
+                                              "lockupViewModel": {
+                                                "contentId": "UC2cRwTuSWxxEtrRnT4lrlQA",
+                                                "contentType": "LOCKUP_CONTENT_TYPE_CHANNEL",
+                                                "contentImage": {
+                                                  "thumbnailViewModel": {
+                                                    "image": { "sources": [{ "url": "//yt3.ggpht.com/ms=s88-c-k-c0x00ffffff-no-rj", "width": 88 }] }
+                                                  }
+                                                },
+                                                "metadata": {
+                                                  "lockupMetadataViewModel": {
+                                                    "title": { "content": "Mediastorm影视飓风" },
+                                                    "metadata": {
+                                                      "contentMetadataViewModel": {
+                                                        "metadataRows": [{ "metadataParts": [{ "text": { "content": "102万位订阅者" } }] }]
+                                                      }
+                                                    }
+                                                  }
+                                                }
+                                              }
+                                            },
+                                            {
+                                              "lockupViewModel": {
+                                                "contentId": "9bw5-HNF5qI",
+                                                "contentType": "LOCKUP_CONTENT_TYPE_MUSIC",
+                                                "metadata": {
+                                                  "lockupMetadataViewModel": {
+                                                    "title": { "content": "【HDR10】影视飓风年度样片" }
+                                                  }
+                                                }
+                                              }
+                                            },
+                                            {
+                                              "lockupViewModel": {
+                                                "contentId": "shortOnly01",
+                                                "contentType": "LOCKUP_CONTENT_TYPE_SHORT",
+                                                "metadata": {
+                                                  "lockupMetadataViewModel": {
+                                                    "title": { "content": "Skipped Short" }
+                                                  }
+                                                }
+                                              }
+                                            }
+                                          ],
+                                          "continuations": [{ "nextContinuationData": { "continuation": "SRCH_CONT_SHORTS_ONLY" } }]
+                                        }
+                                      }
+                                    }
+                                  }]
+                                }
+                              }
+                            }
+                            """.trimIndent()
+                        // Page 2 contains ONLY Shorts + continuation -> plugin must transparently hop to Page 3
+                        req.url.contains("/youtubei/v1/search") && body.contains("SRCH_CONT_SHORTS_ONLY") ->
+                            """
+                            {
+                              "continuationContents": {
+                                "sectionListContinuation": {
+                                  "contents": [{
+                                    "shelfRenderer": {
+                                      "content": {
+                                        "horizontalListRenderer": {
+                                          "items": [{
+                                            "lockupViewModel": {
+                                              "contentId": "shortOnly02",
+                                              "contentType": "LOCKUP_CONTENT_TYPE_SHORT",
+                                              "metadata": { "lockupMetadataViewModel": { "title": { "content": "Short 2" } } }
+                                            }
+                                          }],
+                                          "continuations": [{ "nextContinuationData": { "continuation": "SRCH_CONT_REAL_PAGE3" } }]
+                                        }
+                                      }
+                                    }
+                                  }]
+                                }
+                              }
+                            }
+                            """.trimIndent()
+                        // Page 3 has real video + no further continuation
+                        req.url.contains("/youtubei/v1/search") && body.contains("SRCH_CONT_REAL_PAGE3") ->
+                            """
+                            {
+                              "continuationContents": {
+                                "sectionListContinuation": {
+                                  "contents": [{
+                                    "shelfRenderer": {
+                                      "content": {
+                                        "horizontalListRenderer": {
+                                          "items": [{
+                                            "lockupViewModel": {
+                                              "contentId": "realVidPage3",
+                                              "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                                              "metadata": { "lockupMetadataViewModel": { "title": { "content": "Page 3 Real 4K Video" } } }
+                                            }
+                                          }]
+                                        }
+                                      }
+                                    }
+                                  }]
+                                }
+                              }
+                            }
+                            """.trimIndent()
+                        // Filtered search: channel (`EgIQAg%3D%3D`)
+                        req.url.contains("/youtubei/v1/search") && body.contains("EgIQAg%3D%3D") ->
+                            """
+                            {
+                              "contents": {
+                                "channelRenderer": {
+                                  "channelId": "UCchanOnly01",
+                                  "title": { "simpleText": "Channel Filter Result" }
+                                }
+                              }
+                            }
+                            """.trimIndent()
+                        // Filtered search: live (`EgJAAQ%3D%3D`)
+                        req.url.contains("/youtubei/v1/search") && body.contains("EgJAAQ%3D%3D") ->
+                            """
+                            {
+                              "contents": {
+                                "lockupViewModel": {
+                                  "contentId": "liveSrch001",
+                                  "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                                  "metadata": { "lockupMetadataViewModel": { "title": { "content": "Live 4K Stream" } } }
+                                }
+                              }
+                            }
+                            """.trimIndent()
+                        else -> "{}"
+                    }
+                PluginHttpResponse(200, true, req.url, emptyMap(), json)
+            }
+
+        createYouTubeRuntime(transport).use { rt ->
+            // 1. Page 1 parses both LOCKUP_CONTENT_TYPE_CHANNEL (top shelf) and LOCKUP_CONTENT_TYPE_MUSIC (bottom grid), skipping Shorts
+            val p1 = rt.search("影视飓风")
+            assertEquals(listOf("all", "video", "channel", "live"), p1.filters.map { it.id })
+            assertEquals("all", p1.selectedFilterId)
+            assertEquals(listOf("相关频道", "相关视频"), p1.sections.map { it.name })
+            assertEquals(listOf("UC2cRwTuSWxxEtrRnT4lrlQA"), p1.sections[0].entries.map { it.id })
+            assertEquals(listOf("9bw5-HNF5qI"), p1.sections[1].entries.map { it.id })
+            assertEquals("SRCH_CONT_SHORTS_ONLY", p1.cursor)
+            assertTrue(p1.next)
+
+            // 2. Loading Page 2 transparently skips the Shorts-only batch and returns Page 3's video
+            val p2 = rt.search("影视飓风", cursor = p1.cursor, filterId = "all")
+            assertEquals(1, p2.sections.size)
+            assertEquals("相关视频", p2.sections[0].name)
+            assertEquals(listOf("realVidPage3"), p2.sections[0].entries.map { it.id })
+            assertFalse(p2.next)
+
+            // 3. Merging Page 1 + Page 2 preserves top "相关频道" and appends video cleanly with zero cross-contamination
+            val merged = dev.njzy.purevideo.ui.mergePaginatedSections(p1.sections, p2.sections)
+            assertEquals(listOf("相关频道", "相关视频"), merged.map { it.name })
+            assertEquals(listOf("UC2cRwTuSWxxEtrRnT4lrlQA"), merged[0].entries.map { it.id })
+            assertEquals(listOf("9bw5-HNF5qI", "realVidPage3"), merged[1].entries.map { it.id })
+
+            // 4. Category filters forward params cleanly
+            val chOnly = rt.search("影视飓风", filterId = "channel")
+            assertEquals("channel", chOnly.selectedFilterId)
+            assertEquals(1, chOnly.sections.size)
+            assertEquals("", chOnly.sections[0].name)
+            assertEquals(listOf("UCchanOnly01"), chOnly.sections[0].entries.map { it.id })
+
+            val liveOnly = rt.search("影视飓风", filterId = "live")
+            assertEquals("live", liveOnly.selectedFilterId)
+            assertEquals("Live", liveOnly.sections[0].entries[0].itemType)
+            assertEquals("LIVE", liveOnly.sections[0].entries[0].badge)
         }
     }
 }

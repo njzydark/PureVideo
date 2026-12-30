@@ -1,5 +1,5 @@
 /**
- * PureVideo Dynamic JS Plugin — YouTube v1.3.2 (Plugin API v1)
+ * PureVideo Dynamic JS Plugin — YouTube v1.3.3 (Plugin API v1)
  *
  * 100% standalone JavaScript plugin executed inside PureVideo's sandboxed QuickJS-ng runtime:
  * - Zero hardcoded third-party OAuth secrets:
@@ -730,10 +730,9 @@
     };
   }
 
-  function parseLockupViewModel(lockup) {
-    if (!lockup || !lockup.contentId) return null;
-    if (lockup.contentType && lockup.contentType !== "LOCKUP_CONTENT_TYPE_VIDEO") return null;
-    var videoId = String(lockup.contentId);
+  function parseLockupViewModel(lockup, includeChannels) {
+    if (!lockup || typeof lockup !== "object") return null;
+    var ct = lockup.contentType || "";
     var meta = lockup.metadata && lockup.metadata.lockupMetadataViewModel;
     var title = meta && meta.title ? readText(meta.title) : "";
     if (!title) return null;
@@ -752,49 +751,6 @@
         art = normalizeThumbUrl(src.url);
       }
     }
-    if (!art) art = "https://i.ytimg.com/vi/" + videoId + "/hqdefault.jpg";
-
-    var durationMs = 0;
-    var progressMs = 0;
-    var overlays =
-      lockup.contentImage &&
-      lockup.contentImage.thumbnailViewModel &&
-      Array.isArray(lockup.contentImage.thumbnailViewModel.overlays)
-        ? lockup.contentImage.thumbnailViewModel.overlays
-        : [];
-    for (var j = 0; j < overlays.length; j++) {
-      var ov = overlays[j] || {};
-      var badgeSets = [
-        ov.thumbnailOverlayBadgeViewModel && ov.thumbnailOverlayBadgeViewModel.thumbnailBadges,
-        ov.thumbnailBottomOverlayViewModel && ov.thumbnailBottomOverlayViewModel.badges
-      ];
-      for (var bs = 0; bs < badgeSets.length; bs++) {
-        var badges = badgeSets[bs];
-        if (Array.isArray(badges)) {
-          for (var k = 0; k < badges.length; k++) {
-            var txt =
-              badges[k] &&
-              badges[k].thumbnailBadgeViewModel &&
-              badges[k].thumbnailBadgeViewModel.text;
-            var parsed = parseClockDurationMs(txt);
-            if (parsed > 0) durationMs = parsed;
-          }
-        }
-      }
-      var progBar =
-        (ov.thumbnailBottomOverlayViewModel &&
-          ov.thumbnailBottomOverlayViewModel.progressBar &&
-          ov.thumbnailBottomOverlayViewModel.progressBar.thumbnailOverlayProgressBarViewModel) ||
-        ov.thumbnailOverlayProgressBarViewModel;
-      if (progBar && typeof progBar.startPercent === "number" && progBar.startPercent > 0 && progBar.startPercent < 98) {
-        progressMs = progBar.startPercent; // resolved to ms below once durationMs is known
-      }
-    }
-    if (progressMs > 0 && durationMs > 0) {
-      progressMs = Math.floor((durationMs * progressMs) / 100);
-    } else {
-      progressMs = 0;
-    }
 
     var metaRows =
       meta &&
@@ -811,20 +767,104 @@
         if (t) parts.push(t);
       }
     }
+
+    if (ct === "LOCKUP_CONTENT_TYPE_CHANNEL") {
+      if (!includeChannels) return null;
+      var onTapCmd =
+        lockup.rendererContext &&
+        lockup.rendererContext.commandContext &&
+        lockup.rendererContext.commandContext.onTap &&
+        lockup.rendererContext.commandContext.onTap.innertubeCommand;
+      var browseId =
+        (onTapCmd && onTapCmd.browseEndpoint && onTapCmd.browseEndpoint.browseId) ||
+        (lockup.contentId ? String(lockup.contentId) : "");
+      if (!browseId) return null;
+      var chArt = upgradeAvatarUrl(art);
+      return {
+        id: String(browseId),
+        name: title,
+        art: chArt,
+        banner: chArt,
+        subtitle: parts.join(" · "),
+        folder: true,
+        itemType: "Channel",
+        authorName: title,
+        authorMid: String(browseId),
+        authorAvatar: chArt
+      };
+    }
+
+    if (!lockup.contentId) return null;
+    if (ct && ct !== "LOCKUP_CONTENT_TYPE_VIDEO" && ct !== "LOCKUP_CONTENT_TYPE_MUSIC") return null;
+    var videoId = String(lockup.contentId);
+    if (!art) art = "https://i.ytimg.com/vi/" + videoId + "/hqdefault.jpg";
+
+    var durationMs = 0;
+    var progressMs = 0;
+    var live = false;
+    var overlays =
+      lockup.contentImage &&
+      lockup.contentImage.thumbnailViewModel &&
+      Array.isArray(lockup.contentImage.thumbnailViewModel.overlays)
+        ? lockup.contentImage.thumbnailViewModel.overlays
+        : [];
+    for (var j = 0; j < overlays.length; j++) {
+      var ov = overlays[j] || {};
+      var badgeSets = [
+        ov.thumbnailOverlayBadgeViewModel && ov.thumbnailOverlayBadgeViewModel.thumbnailBadges,
+        ov.thumbnailBottomOverlayViewModel && ov.thumbnailBottomOverlayViewModel.badges
+      ];
+      for (var bs = 0; bs < badgeSets.length; bs++) {
+        var badges = badgeSets[bs];
+        if (Array.isArray(badges)) {
+          for (var k = 0; k < badges.length; k++) {
+            var bvm = badges[k] && badges[k].thumbnailBadgeViewModel;
+            var txt = bvm && bvm.text;
+            if (
+              bvm &&
+              (bvm.badgeStyle === "THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE" ||
+                /^(LIVE|直播)$/i.test(String(txt || "").trim()))
+            ) {
+              live = true;
+            }
+            var parsed = parseClockDurationMs(txt);
+            if (parsed > 0) durationMs = parsed;
+          }
+        }
+      }
+      var progBar =
+        (ov.thumbnailBottomOverlayViewModel &&
+          ov.thumbnailBottomOverlayViewModel.progressBar &&
+          ov.thumbnailBottomOverlayViewModel.progressBar.thumbnailOverlayProgressBarViewModel) ||
+        ov.thumbnailOverlayProgressBarViewModel;
+      if (progBar && typeof progBar.startPercent === "number" && progBar.startPercent > 0 && progBar.startPercent < 98) {
+        progressMs = progBar.startPercent; // resolved to ms below once durationMs is known
+      }
+    }
+    if (live) {
+      durationMs = 0;
+      progressMs = 0;
+    } else if (progressMs > 0 && durationMs > 0) {
+      progressMs = Math.floor((durationMs * progressMs) / 100);
+    } else {
+      progressMs = 0;
+    }
+
     var authorName = parts.length > 0 ? parts[0] : "";
-    var cardArt = hdCardCoverUrl(videoId, art, false);
+    var cardArt = hdCardCoverUrl(videoId, art, live);
     return {
       id: videoId,
       name: title,
       art: cardArt,
       artFallback: art || ("https://i.ytimg.com/vi/" + videoId + "/hqdefault.jpg"),
-      banner: hdCoverUrl(videoId, art, false),
+      banner: hdCoverUrl(videoId, art, live),
       subtitle: parts.join(" · "),
       duration: durationMs,
       progress: progressMs,
-      itemType: "Video",
+      itemType: live ? "Live" : "Video",
       authorName: authorName,
-      viewText: parts.length > 1 ? parts[1] : ""
+      viewText: parts.length > 1 ? parts[1] : "",
+      badge: live ? "LIVE" : ""
     };
   }
 
@@ -1018,7 +1058,7 @@
         return;
       }
       if (node.lockupViewModel) {
-        addEntry(parseLockupViewModel(node.lockupViewModel));
+        addEntry(parseLockupViewModel(node.lockupViewModel, includeChannels));
         return;
       }
       if (node.tileRenderer) {
@@ -1945,31 +1985,124 @@
     return getHomeFeed(cursor, refresh, seenIds);
   }
 
+  var SEARCH_FILTERS = [
+    { id: "all", name: "综合" },
+    { id: "video", name: "视频" },
+    { id: "channel", name: "频道" },
+    { id: "live", name: "直播" }
+  ];
+
+  var SEARCH_FILTER_PARAMS = {
+    video: "EgIQAQ%3D%3D",
+    channel: "EgIQAg%3D%3D",
+    live: "EgJAAQ%3D%3D"
+  };
+
   function search(args) {
     var query = (args && args.query) || "";
     var cursor = (args && args.cursor) || "";
-    if (!query && !cursor) return { sections: [], next: false };
-    var payload = cursor ? { continuation: cursor } : { query: query };
-    var json = innertubeAuthBrowse("search", payload);
-    var parsed = collectItemsAndContinuation(json, { includeChannels: true });
+    var rawFilter = (args && args.filterId) || "all";
+    var activeFilter =
+      rawFilter === "video" || rawFilter === "channel" || rawFilter === "live"
+        ? rawFilter
+        : "all";
+    if (!query && !cursor) {
+      return {
+        sections: [],
+        filters: SEARCH_FILTERS,
+        selectedFilterId: activeFilter,
+        cursor: "",
+        next: false
+      };
+    }
+
+    var includeChannels = activeFilter === "all" || activeFilter === "channel";
     var videos = [];
     var channels = [];
-    for (var i = 0; i < parsed.entries.length; i++) {
-      var item = parsed.entries[i];
-      if (item.folder && item.itemType === "Channel") channels.push(item);
-      else videos.push(item);
+    var seenIds = {};
+    var nextCont = "";
+    var currentCursor = cursor;
+    var maxHops = 3; // Transparently skip up to 2 empty/Shorts-only continuation batches
+
+    for (var hop = 0; hop < maxHops; hop++) {
+      var payload;
+      if (currentCursor) {
+        payload = { continuation: currentCursor };
+      } else {
+        payload = { query: query };
+        if (SEARCH_FILTER_PARAMS[activeFilter]) {
+          payload.params = SEARCH_FILTER_PARAMS[activeFilter];
+        }
+      }
+      var json = innertubeAuthBrowse("search", payload);
+      var parsed = collectItemsAndContinuation(json, { includeChannels: includeChannels });
+      for (var i = 0; i < parsed.entries.length; i++) {
+        var item = parsed.entries[i];
+        if (!item || !item.id || seenIds[item.id]) continue;
+        seenIds[item.id] = true;
+        var isChannel = !!(item.folder && item.itemType === "Channel");
+        if (activeFilter === "channel") {
+          if (isChannel) channels.push(item);
+        } else if (activeFilter === "video") {
+          if (!isChannel) videos.push(item);
+        } else if (activeFilter === "live") {
+          if (!isChannel) {
+            item.itemType = "Live";
+            item.badge = "LIVE";
+            item.duration = 0;
+            item.progress = 0;
+            videos.push(item);
+          }
+        } else {
+          if (isChannel) channels.push(item);
+          else videos.push(item);
+        }
+      }
+      var fetchedCont = parsed.continuation || "";
+      nextCont = fetchedCont && fetchedCont !== currentCursor ? fetchedCont : "";
+      if (videos.length > 0 || channels.length > 0 || !nextCont) {
+        break;
+      }
+      currentCursor = nextCont;
     }
+
     var sections = [];
-    if (videos.length > 0) {
-      sections.push({ name: "视频", wide: true, grid: true, action: "detail", entries: videos });
+    if (activeFilter === "all") {
+      // Align with Bilibili "综合" layout: horizontal channels shelf on top, infinite video grid below
+      if (channels.length > 0) {
+        sections.push({
+          name: "相关频道",
+          wide: true,
+          grid: false,
+          action: "detail",
+          entries: channels
+        });
+      }
+      if (videos.length > 0) {
+        sections.push({
+          name: "相关视频",
+          wide: true,
+          grid: true,
+          action: "detail",
+          entries: videos
+        });
+      }
+    } else if (activeFilter === "channel") {
+      if (channels.length > 0) {
+        sections.push({ name: "", wide: true, grid: true, action: "detail", entries: channels });
+      }
+    } else {
+      if (videos.length > 0) {
+        sections.push({ name: "", wide: true, grid: true, action: "detail", entries: videos });
+      }
     }
-    if (channels.length > 0) {
-      sections.push({ name: "频道", wide: false, grid: true, action: "detail", entries: channels });
-    }
+
     return {
       sections: sections,
-      cursor: parsed.continuation || "",
-      next: !!parsed.continuation
+      filters: SEARCH_FILTERS,
+      selectedFilterId: activeFilter,
+      cursor: nextCont,
+      next: !!nextCont
     };
   }
 
