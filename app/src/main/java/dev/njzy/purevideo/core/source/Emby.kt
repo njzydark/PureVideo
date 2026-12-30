@@ -5,6 +5,11 @@ import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import dev.njzy.purevideo.core.model.*
 import java.net.URLEncoder
+import java.util.UUID
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.*
 
 private const val EMBY_FIELDS =
@@ -94,6 +99,397 @@ fun connectJellyfin(
         customUserAgent = customUserAgent,
     )
 
+private val TRAILING_WEB_NOISE_REGEX =
+    Regex("""(?i)/web(?:/index\.html)?/?$""")
+
+/**
+ * Normalizes a user-pasted Emby / Jellyfin server root URL:
+ * - Strips URL fragments (`#!/home`) and browser web-client suffixes (`/web/index.html`, `/web/`, `/web`)
+ * - Preserves legitimate reverse-proxy custom subpaths such as `/emby`, `/jellyfin`, `/secret`
+ * - Preserves `safe()` validation (rejecting embedded credentials or query strings)
+ */
+fun normalizeEmbyServerRoot(rawBase: String): String {
+    val trimmed = rawBase.trim().substringBefore('#').trimEnd('/')
+    val parsed = safe(trimmed)
+    require(parsed.query == null)
+    val cleanedPath =
+        parsed.encodedPath
+            .trimEnd('/')
+            .replace(TRAILING_WEB_NOISE_REGEX, "")
+            .trimEnd('/')
+    val rebuilt =
+        parsed
+            .newBuilder()
+            .encodedPath(if (cleanedPath.isEmpty()) "/" else cleanedPath)
+            .fragment(null)
+            .build()
+            .toString()
+            .trimEnd('/')
+    return rebuilt
+}
+
+/**
+ * Subpath-preserving relative URL resolver for Emby / Jellyfin reverse proxies (e.g. `/emby`,
+ * `/jellyfin`, `/secret`).
+ *
+ * - Absolute `http://` / `https://` (case-insensitive) URLs are returned verbatim.
+ * - Scheme-relative `//host/...` inherits `baseRoot`'s scheme.
+ * - Root-relative `/...`:
+ *   - If `baseRoot` carries a non-empty subpath `basePath` and `raw` does NOT already start with
+ *     `$basePath/` (or exact `$basePath` / `$basePath?`, case-insensitive), preserves `$basePath`.
+ *   - If `raw` ALREADY starts with `$basePath/`, resolves against origin to prevent `/emby/emby/...`.
+ */
+fun resolveEmbyRelativeUrl(baseRoot: String, rawPathOrUrl: String): String {
+    val raw = rawPathOrUrl.trim()
+    if (raw.isEmpty()) return ""
+    if (raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true)) {
+        return raw
+    }
+    val cleanBase = baseRoot.trim().trimEnd('/')
+    val baseHttp =
+        runCatching { safe(cleanBase) }.getOrNull()
+            ?: cleanBase.toHttpUrlOrNull()
+            ?: return if (raw.startsWith("/")) "$cleanBase$raw" else "$cleanBase/$raw"
+    if (raw.startsWith("//")) {
+        return "${baseHttp.scheme}:$raw"
+    }
+    if (raw.startsWith("/")) {
+        val origin =
+            baseHttp
+                .newBuilder()
+                .encodedPath("/")
+                .query(null)
+                .fragment(null)
+                .build()
+                .toString()
+                .trimEnd('/')
+        val basePath = baseHttp.encodedPath.trimEnd('/').let { if (it == "/") "" else it }
+        if (basePath.isEmpty()) {
+            return "$origin$raw"
+        }
+        val alreadyPrefixed =
+            raw.equals(basePath, ignoreCase = true) ||
+                raw.startsWith("$basePath/", ignoreCase = true) ||
+                raw.startsWith("$basePath?", ignoreCase = true)
+        return if (alreadyPrefixed) "$origin$raw" else "$origin$basePath$raw"
+    }
+    return "$cleanBase/$raw"
+}
+
+/**
+ * Appends same-origin Emby / Jellyfin `api_key` and optional `PlaySessionId` query parameters
+ * without duplicating existing keys and strictly NEVER appending credentials onto cross-origin URLs.
+ */
+fun appendEmbyQueryAuth(
+    rawUrl: String,
+    baseRoot: String,
+    apiKey: String = "",
+    playSessionId: String = "",
+    includePlaySessionId: Boolean = true,
+): String {
+    if (rawUrl.isBlank()) return rawUrl
+    val parsed = rawUrl.toHttpUrlOrNull() ?: return rawUrl
+    val rootHttp = baseRoot.trim().trimEnd('/').toHttpUrlOrNull() ?: return rawUrl
+    if (!parsed.same(rootHttp)) return rawUrl
+    val existingLower = parsed.queryParameterNames.mapTo(HashSet()) { it.lowercase() }
+    val builder = parsed.newBuilder()
+    var changed = false
+    if (includePlaySessionId && playSessionId.isNotBlank() && "playsessionid" !in existingLower) {
+        builder.addQueryParameter("PlaySessionId", playSessionId)
+        changed = true
+    }
+    if (apiKey.isNotBlank() && "api_key" !in existingLower && "apikey" !in existingLower) {
+        builder.addQueryParameter("api_key", apiKey)
+        changed = true
+    }
+    return if (changed) builder.build().toString() else rawUrl
+}
+
+private val IPV4_REGEX = Regex("""^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$""")
+
+/**
+ * Returns true when a `MediaSource.Path` HTTP(S) URL points to a loopback, RFC1918/CGNAT/link-local
+ * private address, or dotless/local internal hostname (e.g. `http://alist:5244/...`, `127.0.0.1`,
+ * `192.168.x.x`, `10.x.x.x`, `172.16-31.x.x`) whose host differs from `serverRoot`.
+ * Prevents unreachable container-internal STRM paths from preempting `DirectStreamUrl` or proxy 302.
+ */
+fun isPrivateOrUnreachableDirectPathUrl(rawUrl: String, serverRoot: String): Boolean {
+    val sanitized = runCatching { sanitizeMediaUrl(rawUrl).url }.getOrNull() ?: return true
+    val rootHttp = runCatching { safe(serverRoot.trim().trimEnd('/')) }.getOrNull()
+    val host = sanitized.host.lowercase().trim('[', ']')
+    if (host.isEmpty()) return true
+    val isLoopback =
+        host == "localhost" ||
+            host == "localhost.localdomain" ||
+            host == "::1" ||
+            host == "0:0:0:0:0:0:0:1" ||
+            host == "::" ||
+            host == "0.0.0.0" ||
+            host.startsWith("127.")
+    if (rootHttp != null && sanitized.host.equals(rootHttp.host, ignoreCase = true)) {
+        if (!isLoopback || sanitized.port == rootHttp.port) {
+            return false
+        }
+    }
+    if (isLoopback) {
+        return true
+    }
+    val ipv4 = IPV4_REGEX.matchEntire(host)
+    if (ipv4 != null) {
+        val a = ipv4.groupValues[1].toIntOrNull() ?: return true
+        val b = ipv4.groupValues[2].toIntOrNull() ?: return true
+        val c = ipv4.groupValues[3].toIntOrNull() ?: return true
+        val d = ipv4.groupValues[4].toIntOrNull() ?: return true
+        if (a !in 0..255 || b !in 0..255 || c !in 0..255 || d !in 0..255) return true
+        return a == 0 ||
+            a == 10 ||
+            a == 127 ||
+            (a == 169 && b == 254) ||
+            (a == 172 && b in 16..31) ||
+            (a == 192 && b == 168) ||
+            (a == 100 && b in 64..127)
+    }
+    // IPv6 link-local (fe80::/10) or unique-local (fc00::/7)
+    if (':' in host) {
+        val firstHex = host.substringBefore(':').toIntOrNull(16)
+        if (firstHex != null) {
+            if ((firstHex and 0xFFC0) == 0xFE80) return true // fe80::/10
+            if ((firstHex and 0xFE00) == 0xFC00) return true // fc00::/7
+        }
+        return false
+    }
+    // Single-label internal Docker/LAN hostname (e.g. `alist`, `openlist`, `nas`) or local TLDs
+    if ('.' !in host) return true
+    if (
+        host.endsWith(".local") ||
+            host.endsWith(".internal") ||
+            host.endsWith(".lan") ||
+            host.endsWith(".home.arpa")
+    ) {
+        return true
+    }
+    return false
+}
+
+/**
+ * Builds the lightweight wildcard `DeviceProfile` JSON body for `POST /Items/{id}/PlaybackInfo`:
+ * - Uses wildcard `{ "Type": "Video" }` / `{ "Type": "Audio" }` `DirectPlayProfiles` so official
+ *   Emby / Jellyfin servers never reject DirectPlay due to a narrow codec/container allowlist.
+ * - Declares all common embedded and external subtitle formats (`srt`, `subrip`, `ass`, `ssa`,
+ *   `vtt`, `webvtt`, `ttml`, `mov_text`, `tx3g`, `pgssub`, `dvdsub`, `dvbsub`) so servers do not
+ *   force subtitle burn-in transcoding.
+ * - Intentionally omits `AutoOpenLiveStream = true` so backing out before playback never leaves
+ *   dangling server-side live streams.
+ */
+fun buildEmbyPlaybackInfoRequestBody(
+    mediaSourceId: String = "",
+    maxStreamingBitrate: Long = 140_000_000L,
+    profileName: String = DEFAULT_PUREVIDEO_CLIENT,
+): JSONObject {
+    val resolvedProfileName = profileName.trim().ifBlank { DEFAULT_PUREVIDEO_CLIENT }
+    val directPlayProfiles =
+        JSONArray()
+            .put(JSONObject().put("Type", "Video"))
+            .put(JSONObject().put("Type", "Audio"))
+    val subtitleProfiles =
+        JSONArray()
+            .put(JSONObject().put("Format", "srt").put("Method", "External"))
+            .put(JSONObject().put("Format", "subrip").put("Method", "External"))
+            .put(JSONObject().put("Format", "ass").put("Method", "External"))
+            .put(JSONObject().put("Format", "ssa").put("Method", "External"))
+            .put(JSONObject().put("Format", "vtt").put("Method", "External"))
+            .put(JSONObject().put("Format", "webvtt").put("Method", "External"))
+            .put(JSONObject().put("Format", "ttml").put("Method", "External"))
+            .put(JSONObject().put("Format", "pgssub").put("Method", "External"))
+            .put(JSONObject().put("Format", "srt").put("Method", "Embed"))
+            .put(JSONObject().put("Format", "subrip").put("Method", "Embed"))
+            .put(JSONObject().put("Format", "ass").put("Method", "Embed"))
+            .put(JSONObject().put("Format", "ssa").put("Method", "Embed"))
+            .put(JSONObject().put("Format", "vtt").put("Method", "Embed"))
+            .put(JSONObject().put("Format", "webvtt").put("Method", "Embed"))
+            .put(JSONObject().put("Format", "ttml").put("Method", "Embed"))
+            .put(JSONObject().put("Format", "mov_text").put("Method", "Embed"))
+            .put(JSONObject().put("Format", "tx3g").put("Method", "Embed"))
+            .put(JSONObject().put("Format", "pgssub").put("Method", "Embed"))
+            .put(JSONObject().put("Format", "dvdsub").put("Method", "Embed"))
+            .put(JSONObject().put("Format", "dvbsub").put("Method", "Embed"))
+    val deviceProfile =
+        JSONObject()
+            .put("Name", resolvedProfileName)
+            .put("MaxStreamingBitrate", maxStreamingBitrate)
+            .put("DirectPlayProfiles", directPlayProfiles)
+            .put("SubtitleProfiles", subtitleProfiles)
+    val body =
+        JSONObject()
+            .put("MaxStreamingBitrate", maxStreamingBitrate)
+            .put("EnableDirectPlay", true)
+            .put("EnableDirectStream", true)
+            .put("AllowVideoStreamCopy", true)
+            .put("AllowAudioStreamCopy", true)
+            .put("DeviceProfile", deviceProfile)
+    if (mediaSourceId.isNotBlank()) {
+        body.put("MediaSourceId", mediaSourceId)
+    }
+    return body
+}
+
+/**
+ * Merges `MediaSource.RequiredHttpHeaders` onto candidate request headers while strictly enforcing
+ * origin isolation: Emby server credentials (`X-Emby-Token`, `X-Emby-Authorization`) are NEVER
+ * leaked to cross-origin direct links, while target-declared headers (such as `Referer`,
+ * `User-Agent`, `Origin`, or custom CDN tokens) are preserved strictly on that target.
+ */
+fun mergeMediaSourceRequiredHeaders(
+    baseHeaders: Map<String, String>,
+    media: JSONObject?,
+    targetUrl: HttpUrl,
+    sourceRoot: HttpUrl?,
+    basicAuthHeader: String? = null,
+): Map<String, String> {
+    val merged = LinkedHashMap<String, String>(baseHeaders)
+    val sameAsServer = sourceRoot != null && targetUrl.same(sourceRoot)
+    val reqHeaders = media?.optJSONObject("RequiredHttpHeaders")
+    if (reqHeaders != null) {
+        val keys = reqHeaders.keys()
+        while (keys.hasNext()) {
+            val rawKey = keys.next()?.trim().orEmpty()
+            val cleanKey = sanitizeHttpHeaderValue(rawKey)
+            val cleanVal = sanitizeHttpHeaderValue(reqHeaders.optString(rawKey))
+            if (cleanKey.isBlank() || cleanVal.isBlank()) continue
+            if (
+                !sameAsServer &&
+                    (cleanKey.equals("X-Emby-Token", ignoreCase = true) ||
+                        cleanKey.equals("X-Emby-Authorization", ignoreCase = true))
+            ) {
+                continue
+            }
+            // Replace case-insensitively to avoid duplicate headers (e.g. User-Agent / user-agent)
+            val existingKey = merged.keys.firstOrNull { it.equals(cleanKey, ignoreCase = true) }
+            if (existingKey != null && existingKey != cleanKey) {
+                merged.remove(existingKey)
+            }
+            merged[cleanKey] = cleanVal
+        }
+    }
+    if (!basicAuthHeader.isNullOrBlank()) {
+        val existingAuthKey = merged.keys.firstOrNull { it.equals("Authorization", ignoreCase = true) }
+        if (existingAuthKey != null && existingAuthKey != "Authorization") {
+            merged.remove(existingAuthKey)
+        }
+        merged["Authorization"] = basicAuthHeader
+    }
+    return merged
+}
+
+data class ResolvedEmbyPlaybackStream(
+    val url: String,
+    val headers: Map<String, String>,
+)
+
+/**
+ * Pure JVM primary playback stream resolver for Emby / Jellyfin:
+ * - ISO: `/Items/{downloadId}/Download?Static=true&MediaSourceId=...` (+ same-origin `api_key`).
+ * - Non-ISO (3-tier priority):
+ *   1. `DirectStreamUrl` (subpath-safe via `resolveEmbyRelativeUrl`, same-origin `PlaySessionId` & `api_key`)
+ *   2. Public reachable `http(s)://` `MediaSource.Path` when `SupportsDirectPlay != false` and
+ *      `!isPrivateOrUnreachableDirectPathUrl` (preserves direct public `.strm` playback without NAS proxy)
+ *   3. Fallback `/Videos/{id}/stream.{ext}?Static=true&MediaSourceId=...&PlaySessionId=...&api_key=...`
+ */
+fun resolveEmbyPlaybackStream(
+    source: SourceInstance,
+    itemId: String,
+    media: JSONObject?,
+    fallbackContainer: String,
+    mediaId: String,
+    isIso: Boolean,
+    playSessionId: String,
+    appVersion: String = pureVideoAppVersion,
+): ResolvedEmbyPlaybackStream {
+    val b = source.root.trimEnd('/')
+    val rootHttp = runCatching { safe(b) }.getOrNull()
+
+    fun finalizeStream(
+        rawHref: String,
+        appendAuthQuery: Boolean,
+        includePlaySessionId: Boolean,
+    ): ResolvedEmbyPlaybackStream? {
+        if (rawHref.isBlank()) return null
+        val withAuth =
+            if (appendAuthQuery) {
+                appendEmbyQueryAuth(
+                    rawUrl = rawHref,
+                    baseRoot = b,
+                    apiKey = source.secret,
+                    playSessionId = playSessionId,
+                    includePlaySessionId = includePlaySessionId,
+                )
+            } else {
+                rawHref
+            }
+        val sanitized = runCatching { sanitizeMediaUrl(withAuth) }.getOrNull() ?: return null
+        val baseHeaders = source.headersForUrl(sanitized.url, appVersion = appVersion)
+        val mergedHeaders =
+            mergeMediaSourceRequiredHeaders(
+                baseHeaders = baseHeaders,
+                media = media,
+                targetUrl = sanitized.url,
+                sourceRoot = rootHttp,
+                basicAuthHeader = sanitized.basicAuthHeader,
+            )
+        return ResolvedEmbyPlaybackStream(
+            url = sanitized.url.toString(),
+            headers = mergedHeaders,
+        )
+    }
+
+    if (isIso) {
+        val isoPath =
+            buildEmbyStreamPath(
+                base = b,
+                itemId = itemId,
+                mediaSourceId = mediaId,
+                isIso = true,
+                container = fallbackContainer,
+            )
+        val isoUrl = url(isoPath, "Static" to true, "MediaSourceId" to mediaId)
+        return finalizeStream(isoUrl, appendAuthQuery = true, includePlaySessionId = false)
+            ?: ResolvedEmbyPlaybackStream(isoUrl, source.auth(appVersion))
+    }
+
+    val direct = media?.optString("DirectStreamUrl").orEmpty().trim()
+    if (direct.isNotBlank()) {
+        val resolvedDirect = resolveEmbyRelativeUrl(b, direct)
+        finalizeStream(resolvedDirect, appendAuthQuery = true, includePlaySessionId = true)?.let {
+            return it
+        }
+    }
+
+    val original = media?.optString("Path").orEmpty().trim()
+    val supportsDirectPlay = media?.optBoolean("SupportsDirectPlay", true) ?: true
+    if (
+        supportsDirectPlay &&
+            (original.startsWith("http://", ignoreCase = true) ||
+                original.startsWith("https://", ignoreCase = true)) &&
+            !isPrivateOrUnreachableDirectPathUrl(original, b)
+    ) {
+        finalizeStream(original, appendAuthQuery = false, includePlaySessionId = false)?.let {
+            return it
+        }
+    }
+
+    val streamPath =
+        buildEmbyStreamPath(
+            base = b,
+            itemId = itemId,
+            mediaSourceId = mediaId,
+            isIso = false,
+            container = fallbackContainer,
+        )
+    val streamUrl = url(streamPath, "Static" to true, "MediaSourceId" to mediaId)
+    return finalizeStream(streamUrl, appendAuthQuery = true, includePlaySessionId = true)
+        ?: ResolvedEmbyPlaybackStream(streamUrl, source.auth(appVersion))
+}
+
 fun connectMediaServer(
     kind: Kind,
     name: String,
@@ -112,7 +508,7 @@ fun connectMediaServer(
     customUserAgent: String? = null,
 ): SourceInstance {
     require(kind == Kind.EMBY || kind == Kind.JELLYFIN)
-    val b = safe(base).toString().trimEnd('/')
+    val b = normalizeEmbyServerRoot(base)
     require(safe(b).query == null)
     val resolvedId = existingId?.takeIf { it.isNotBlank() } ?: java.util.UUID.randomUUID().toString()
     val normMode = ClientIdentityMode.fromId(identityMode).id
@@ -163,11 +559,40 @@ fun connectMediaServer(
             scopeValue = j.getJSONObject("User").getString("Id"),
         )
     }
-    val users = request("$b/Users", probe.auth()).use { JSONArray(it.body!!.string()) }
+    val usersReqBuilder = Request.Builder().url(safe("$b/Users"))
+    probe.auth().forEach { (k, v) -> usersReqBuilder.header(k, v) }
+    val usersResp = client.newCall(usersReqBuilder.build()).execute()
+    val usersCode = usersResp.code
+    val usersBody = usersResp.use { if (it.isSuccessful) it.body?.string().orEmpty() else "" }
+    if (usersCode == 403) {
+        // Non-admin API keys return 403 on GET /Users; fall back cleanly to GET /Users/Me
+        val me =
+            runCatching { json("$b/Users/Me", probe.auth()) }.getOrNull()
+                ?: throw Failure("认证失败或无访问权限")
+        val meId = me.optString("Id").trim()
+        val meName = me.optString("Name").trim()
+        if (meId.isBlank()) throw Failure("认证失败或无访问权限")
+        if (user.isNotBlank() && meName.isNotBlank() && !meName.equals(user, ignoreCase = true)) {
+            throw Failure("请指定此密钥对应的用户名")
+        }
+        return buildSource(secretValue = key, scopeValue = meId)
+    }
+    if (usersCode !in 200..299) {
+        throw Failure(
+            when (usersCode) {
+                401,
+                403 -> "认证失败或无访问权限"
+                404 -> "资源不存在"
+                412 -> "访问受限，请稍后再试"
+                else -> "连接失败 · HTTP $usersCode"
+            }
+        )
+    }
+    val users = JSONArray(usersBody)
+    val userObjects = (0 until users.length()).map { users.getJSONObject(it) }
     val account =
-        (0 until users.length())
-            .map { users.getJSONObject(it) }
-            .singleOrNull { user.isBlank() || it.getString("Name") == user }
+        userObjects.singleOrNull { user.isBlank() || it.getString("Name") == user }
+            ?: userObjects.singleOrNull { it.optString("Name").equals(user, ignoreCase = true) }
             ?: throw Failure("请指定此密钥对应的用户名")
     return buildSource(secretValue = key, scopeValue = account.getString("Id"))
 }
@@ -1302,17 +1727,17 @@ fun parseEmbyThemeAudioUrl(base: String, themeMedia: JSONObject): String {
     val ms = item.rows("MediaSources").firstOrNull()
     val originalPath = ms?.optString("Path").orEmpty().trim()
     val directUrl = ms?.optString("DirectStreamUrl").orEmpty().trim()
-    if (originalPath.startsWith("https://", true) || originalPath.startsWith("http://", true)) {
+    if (directUrl.isNotBlank()) {
+        return resolveEmbyRelativeUrl(cleanBase, directUrl)
+    }
+    if (
+        (originalPath.startsWith("https://", true) || originalPath.startsWith("http://", true)) &&
+            !isPrivateOrUnreachableDirectPathUrl(originalPath, cleanBase)
+    ) {
         val remoteUrl = runCatching { sanitizeMediaUrl(originalPath) }.getOrNull()
         if (remoteUrl != null) {
             return originalPath
         }
-    }
-    if (directUrl.isNotBlank()) {
-        val resolved =
-            runCatching { safe("$cleanBase/").resolve(directUrl)?.toString() }.getOrNull()
-                ?: "$cleanBase/${directUrl.trimStart('/')}"
-        return resolved
     }
 
     val itemId = URLEncoder.encode(item.optString("Id").trim(), "UTF-8")
@@ -1426,6 +1851,8 @@ fun parseEmbyExternalSubtitles(
     base: String,
     itemId: String,
     mediaSource: JSONObject,
+    apiKey: String = "",
+    playSessionId: String = "",
 ): List<ExternalSubtitle> {
     val mediaSourceId = mediaSource.optString("Id").ifBlank { itemId }
     val cleanBase = base.trimEnd('/')
@@ -1443,15 +1870,20 @@ fun parseEmbyExternalSubtitles(
         val (ext, mime) = mapExternalSubtitleFormat(codec, path) ?: continue
         val index = st.optInt("Index", -1)
         val delivery = st.optString("DeliveryUrl").trim()
-        val resolvedUrl =
+        val resolvedRaw =
             when {
-                delivery.startsWith("http://", true) || delivery.startsWith("https://", true) -> delivery
-                delivery.isNotBlank() ->
-                    runCatching { safe("$cleanBase/").resolve(delivery)?.toString() }.getOrNull()
-                        ?: "$cleanBase/${delivery.trimStart('/')}"
+                delivery.isNotBlank() -> resolveEmbyRelativeUrl(cleanBase, delivery)
                 index >= 0 -> "$cleanBase/Videos/$encItem/$encSource/Subtitles/$index/Stream.$ext"
                 else -> continue
             }
+        val resolvedUrl =
+            appendEmbyQueryAuth(
+                rawUrl = resolvedRaw,
+                baseRoot = cleanBase,
+                apiKey = apiKey,
+                playSessionId = playSessionId,
+                includePlaySessionId = false,
+            )
         val lang = st.optString("Language").trim()
         val label =
             st.optString("DisplayTitle").trim()
@@ -1852,6 +2284,55 @@ class Emby(val s: SourceInstance) {
         return Page(sections = sections, hero = hero, themeAudioUrl = themeUrl, cast = cast)
     }
 
+    private fun fetchPlaybackInfo(itemId: String, preferredVersionId: String): JSONObject? {
+        val params =
+            mutableListOf<Pair<String, Any>>(
+                "UserId" to s.accountScope,
+                "IsPlayback" to true,
+                "MaxStreamingBitrate" to 140_000_000L,
+            )
+        if (preferredVersionId.isNotBlank()) {
+            params += "MediaSourceId" to preferredVersionId
+        }
+        val postUrl = url("$b/Items/$itemId/PlaybackInfo", *params.toTypedArray())
+        val reqBodyJson =
+            buildEmbyPlaybackInfoRequestBody(
+                mediaSourceId = preferredVersionId,
+                maxStreamingBitrate = 140_000_000L,
+                profileName = resolveMediaServerIdentity(s).clientName,
+            ).toString()
+        val postReq =
+            Request.Builder()
+                .url(safe(postUrl))
+                .apply {
+                    (s.auth() + ("Content-Type" to "application/json")).forEach { (k, v) ->
+                        header(k, v)
+                    }
+                }
+                .post(reqBodyJson.toRequestBody())
+                .build()
+        val postResult =
+            runCatching {
+                client.newCall(postReq).execute().use { r ->
+                    if (r.isSuccessful) {
+                        val txt = r.body?.string().orEmpty()
+                        if (txt.isNotBlank()) JSONObject(txt) to r.code else null to r.code
+                    } else {
+                        null to r.code
+                    }
+                }
+            }.getOrNull()
+        if (postResult?.first != null) return postResult.first
+        val postCode = postResult?.second ?: 0
+        // Fall back to legacy GET PlaybackInfo on all non-2xx / network / parse errors except 401
+        if (postCode != 401) {
+            return runCatching {
+                get("$b/Items/$itemId/PlaybackInfo?UserId=${s.accountScope}")
+            }.getOrNull()
+        }
+        return null
+    }
+
     fun play(e: Entry, knownQueue: List<Entry> = emptyList()): PlaybackTarget {
         val full = get("$u/Items/${e.id}")
         val sources = full.rows("MediaSources")
@@ -1862,14 +2343,9 @@ class Emby(val s: SourceInstance) {
                 itemMedia?.optString("Container").equals("iso", true) ||
                 itemMedia?.optString("Path").orEmpty().endsWith(".iso", true) ||
                 itemMedia?.optString("VideoType").equals("Iso", true)
-        val playbackInfoSources =
-            if (!prelimIso) {
-                runCatching {
-                    get("$b/Items/${e.id}/PlaybackInfo?UserId=${s.accountScope}").rows("MediaSources")
-                }.getOrDefault(emptyList())
-            } else {
-                emptyList()
-            }
+        val playbackInfo =
+            if (!prelimIso) fetchPlaybackInfo(e.id, e.version) else null
+        val playbackInfoSources = playbackInfo?.rows("MediaSources").orEmpty()
         val media =
             if (!prelimIso) {
                 selectPreferredEmbyMediaSource(
@@ -1884,7 +2360,6 @@ class Emby(val s: SourceInstance) {
             if (media != null && media.rows("MediaStreams").isNotEmpty()) media else itemMedia
         val mediaId = media?.optString("Id").orEmpty().ifBlank { e.version }
         val original = media?.optString("Path").orEmpty()
-        val direct = media?.optString("DirectStreamUrl").orEmpty()
         val container =
             media?.optString("Container").orEmpty().ifBlank {
                 itemMedia?.optString("Container").orEmpty()
@@ -1898,6 +2373,16 @@ class Emby(val s: SourceInstance) {
             media?.optLong("Size", 0L)?.takeIf { it > 0L }
                 ?: itemMedia?.optLong("Size", e.size)
                 ?: e.size
+        val playSessionId =
+            playbackInfo?.optString("PlaySessionId").orEmpty().trim().ifBlank {
+                UUID.randomUUID().toString()
+            }
+        val resolvedVersionSpec =
+            when {
+                media != null -> parseEmbyVersionSpec(full, media)
+                itemMedia != null -> parseEmbyVersionSpec(full, itemMedia)
+                else -> e.versionSpec
+            }
         val updatedEntry =
             e.copy(
                 version = mediaId,
@@ -1906,10 +2391,20 @@ class Emby(val s: SourceInstance) {
                 itemType = full.optString("Type").ifBlank { e.itemType },
                 seriesId = full.optString("SeriesId").ifBlank { e.seriesId },
                 colorHint = streamMetaSource?.let { parseEmbyVideoColorHint(it) } ?: e.colorHint,
+                versionSpec = resolvedVersionSpec ?: e.versionSpec,
             )
         val externalSubs =
-            if (!isIso && streamMetaSource != null) parseEmbyExternalSubtitles(b, e.id, streamMetaSource)
-            else emptyList()
+            if (!isIso && streamMetaSource != null) {
+                parseEmbyExternalSubtitles(
+                    base = b,
+                    itemId = e.id,
+                    mediaSource = streamMetaSource,
+                    apiKey = s.secret,
+                    playSessionId = playSessionId,
+                )
+            } else {
+                emptyList()
+            }
         val episodeQueue =
             resolveEpisodeQueue(
                 item = updatedEntry,
@@ -1921,49 +2416,22 @@ class Emby(val s: SourceInstance) {
                 item = updatedEntry,
                 fullObj = full,
             )
-        val href =
-            when {
-                original.startsWith("https://") || original.startsWith("http://") -> original
-                direct.isNotBlank() && !isIso -> safe("$b/").resolve(direct)?.toString()
-                else -> null
-            }
-        if (href != null) {
-            val sanitized = sanitizeMediaUrl(href)
-            // Allow HTTPS Emby -> HTTP CDN/STRM direct media URLs (and strip any embedded
-            // `user:pass@` userinfo into a scoped Basic Auth header); `headersForUrl()` checks
-            // scheme+host+port via `HttpUrl.same()`, so Emby auth headers are stripped whenever
-            // protocol or origin differs (only `User-Agent` is retained).
-            val baseHeaders = s.headersForUrl(sanitized.url)
-            val headers =
-                if (sanitized.basicAuthHeader != null) {
-                    baseHeaders + ("Authorization" to sanitized.basicAuthHeader)
-                } else {
-                    baseHeaders
-                }
-            return PlaybackTarget(
+        val resolvedStream =
+            resolveEmbyPlaybackStream(
                 source = s,
-                item = updatedEntry,
-                url = sanitized.url.toString(),
-                headers = headers,
-                externalSubs = externalSubs,
-                episodeQueue = episodeQueue,
-                seriesSeasons = seriesSeasons,
-                selectedSeasonId = selectedSeasonId,
-            )
-        }
-        val path =
-            buildEmbyStreamPath(
-                base = b,
                 itemId = e.id,
-                mediaSourceId = mediaId,
+                media = media,
+                fallbackContainer = container,
+                mediaId = mediaId,
                 isIso = isIso,
-                container = container,
+                playSessionId = playSessionId,
             )
         return PlaybackTarget(
             source = s,
             item = updatedEntry,
-            url = url(path, "Static" to true, "MediaSourceId" to mediaId),
-            headers = s.auth(),
+            url = resolvedStream.url,
+            headers = resolvedStream.headers,
+            session = playSessionId,
             externalSubs = externalSubs,
             episodeQueue = episodeQueue,
             seriesSeasons = seriesSeasons,
