@@ -22,7 +22,10 @@ internal fun isPluginAuthRequiredError(message: String): Boolean {
         lower.contains("not a bot") ||
         message.contains("请登录") ||
         message.contains("扫码登录") ||
-        message.contains("登录账号")
+        message.contains("登录账号") ||
+        message.contains("重新授权") ||
+        message.contains("授权已失效") ||
+        message.contains("令牌刷新失败")
 }
 
 internal fun formatPluginTaskException(e: Exception): String? {

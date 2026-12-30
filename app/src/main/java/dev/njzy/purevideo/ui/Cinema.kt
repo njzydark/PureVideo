@@ -3266,15 +3266,36 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                     ) {
                         val errMsg =
                             listOfNotNull(e.message, e.cause?.message).joinToString(" | ")
+                        val isAudioErr = isAudioDecodePlaybackError(e.errorCode)
+                        val failureKind =
+                            dev.njzy.purevideo.player.sabr.classifySabrFallbackFailure(errMsg, isAudioErr)
                         val plan =
                             dev.njzy.purevideo.player.sabr.selectNextPluginSabrFallback(
                                 currentDesc = curPluginDesc,
                                 errorMessage = errMsg,
-                                isAudioError = isAudioDecodePlaybackError(e.errorCode),
+                                isAudioError = isAudioErr,
                                 triedVideoItags = triedSabrVideoItags,
                                 triedAudioItags = triedSabrAudioItags,
                                 alreadyTriedDirectFallback = triedSabrFallback,
                             )
+                        dev.njzy.purevideo.core.plugin.PlaybackDiagLog.record(
+                            category = "cinema",
+                            event = if (plan != null) "sabr_fallback" else "sabr_fallback_stopped",
+                            fields =
+                                mapOf(
+                                    "itemId" to t.item.id,
+                                    "errorCode" to e.errorCodeName,
+                                    "failureKind" to failureKind.name,
+                                    "err" to errMsg,
+                                    "curV" to (curPluginDesc.sabr?.selectedVideoItag ?: 0),
+                                    "curA" to (curPluginDesc.sabr?.selectedAudioItag ?: 0),
+                                    "nextV" to (plan?.updatedDescriptor?.sabr?.selectedVideoItag ?: 0),
+                                    "nextA" to (plan?.updatedDescriptor?.sabr?.selectedAudioItag ?: 0),
+                                    "direct" to (plan?.usedDirectFallback == true),
+                                    "triedVCount" to triedSabrVideoItags.size,
+                                    "triedACount" to triedSabrAudioItags.size,
+                                ),
+                        )
                         if (plan != null) {
                             plan.triedAudioItag?.let { triedSabrAudioItags += it }
                             plan.triedVideoItag?.let { triedSabrVideoItags += it }

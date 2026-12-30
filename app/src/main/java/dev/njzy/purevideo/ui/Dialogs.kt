@@ -482,7 +482,9 @@ internal fun Dialogs(
                         ) {
                             Pill("切换来源", icons.List) { l.modal("切换来源") }
                             if (showPluginAuthCta) {
-                                Pill("扫码登录", icons.QrCode, white = true) {
+                                val reloginLabel = if (l.s.user.isNotBlank()) "重新授权" else "扫码登录"
+                                val reloginIcon = if (l.s.user.isNotBlank()) icons.Refresh else icons.QrCode
+                                Pill(reloginLabel, reloginIcon, white = true) {
                                     l.error = ""
                                     l.retry = null
                                     l.openPluginAuth(l.s)

@@ -1,5 +1,5 @@
 /**
- * PureVideo Dynamic JS Plugin — YouTube v1.3.3 (Plugin API v1)
+ * PureVideo Dynamic JS Plugin — YouTube v1.3.4 (Plugin API v1)
  *
  * 100% standalone JavaScript plugin executed inside PureVideo's sandboxed QuickJS-ng runtime:
  * - Zero hardcoded third-party OAuth secrets:
@@ -144,6 +144,14 @@
     } catch (e) {
       return null;
     }
+  }
+
+  function recordDiag(event, fields) {
+    try {
+      if (purevideo.log && typeof purevideo.log.diag === "function") {
+        purevideo.log.diag(event, fields || {});
+      }
+    } catch (e) {}
   }
 
   function getOAuthRecord() {
@@ -386,63 +394,97 @@
       }
     }
 
-    try {
-      var resp = purevideo.http.postJson(
-        OAUTH_TOKEN_URL,
-        {
-          client_id: clientId,
-          client_secret: clientSecret,
-          refresh_token: rec.refreshToken,
-          grant_type: "refresh_token"
-        },
-        {
-          "User-Agent": TVHTML5_CLIENT.userAgent,
-          "Accept": "application/json"
+    for (var attempt = 0; attempt < 2; attempt++) {
+      try {
+        var resp = purevideo.http.postJson(
+          OAUTH_TOKEN_URL,
+          {
+            client_id: clientId,
+            client_secret: clientSecret,
+            refresh_token: rec.refreshToken,
+            grant_type: "refresh_token"
+          },
+          {
+            "User-Agent": TVHTML5_CLIENT.userAgent,
+            "Accept": "application/json"
+          }
+        );
+        var data = (resp && resp.json) || safeJsonParse(resp && resp.body);
+        if (resp && resp.ok && data && data.access_token) {
+          var expiresInSec = parseInt(data.expires_in || "3600", 10) || 3600;
+          var updated = {
+            accessToken: String(data.access_token),
+            refreshToken: data.refresh_token ? String(data.refresh_token) : rec.refreshToken,
+            expiresAtMs: Date.now() + expiresInSec * 1000,
+            tokenType: data.token_type || rec.tokenType || "Bearer",
+            scope: data.scope || rec.scope || OAUTH_DEFAULT_SCOPE,
+            clientId: clientId,
+            clientSecret: clientSecret,
+            deviceId: rec.deviceId || ""
+          };
+          writeJsonStorage(STORAGE_OAUTH, updated);
+          oauthSessionExpired = false;
+          purevideo.log.info("OAuth access_token refreshed ttlSec=" + expiresInSec);
+          recordDiag("oauth_refresh", {
+            ok: true,
+            force: !!forceRefresh,
+            http: resp.status,
+            ttlSec: expiresInSec,
+            attempt: attempt + 1
+          });
+          return updated.accessToken;
         }
-      );
-      var data = (resp && resp.json) || safeJsonParse(resp && resp.body);
-      if (resp && resp.ok && data && data.access_token) {
-        var expiresInSec = parseInt(data.expires_in || "3600", 10) || 3600;
-        var updated = {
-          accessToken: String(data.access_token),
-          refreshToken: data.refresh_token ? String(data.refresh_token) : rec.refreshToken,
-          expiresAtMs: Date.now() + expiresInSec * 1000,
-          tokenType: data.token_type || rec.tokenType || "Bearer",
-          scope: data.scope || rec.scope || OAUTH_DEFAULT_SCOPE,
-          clientId: clientId,
-          clientSecret: clientSecret,
-          deviceId: rec.deviceId || ""
-        };
-        writeJsonStorage(STORAGE_OAUTH, updated);
-        oauthSessionExpired = false;
-        purevideo.log.info("OAuth access_token refreshed ttlSec=" + expiresInSec);
-        return updated.accessToken;
+        var errCode = data && data.error ? String(data.error) : "";
+        if (
+          errCode === "invalid_grant" ||
+          errCode === "unauthorized_client" ||
+          errCode === "invalid_client" ||
+          (resp && (resp.status === 400 || resp.status === 401) && errCode)
+        ) {
+          purevideo.log.warn("OAuth refresh invalidated err=" + errCode + "; falling back to guest");
+          recordDiag("oauth_refresh", {
+            ok: false,
+            force: !!forceRefresh,
+            http: resp ? resp.status : 0,
+            err: errCode,
+            expired: true,
+            attempt: attempt + 1
+          });
+          purevideo.storage.remove(STORAGE_OAUTH);
+          purevideo.storage.remove(STORAGE_ACCOUNT);
+          purevideo.storage.remove(STORAGE_POT_CACHE);
+          purevideo.storage.remove(STORAGE_VISITOR);
+          webCtxCache = null;
+          bgMinterState.tokensById = {};
+          oauthSessionExpired = true;
+          return "";
+        }
+        recordDiag("oauth_refresh", {
+          ok: false,
+          force: !!forceRefresh,
+          http: resp ? resp.status : 0,
+          err: errCode || "http_error",
+          expired: false,
+          attempt: attempt + 1
+        });
+      } catch (eRef) {
+        purevideo.log.warn("OAuth refresh transient error (attempt " + (attempt + 1) + "): " + String(eRef));
+        recordDiag("oauth_refresh", {
+          ok: false,
+          force: !!forceRefresh,
+          err: String(eRef).slice(0, 120),
+          expired: false,
+          attempt: attempt + 1
+        });
       }
-      var errCode = data && data.error ? String(data.error) : "";
-      if (
-        errCode === "invalid_grant" ||
-        errCode === "unauthorized_client" ||
-        errCode === "invalid_client" ||
-        (resp && (resp.status === 400 || resp.status === 401) && errCode)
-      ) {
-        purevideo.log.warn("OAuth refresh invalidated err=" + errCode + "; falling back to guest");
-        purevideo.storage.remove(STORAGE_OAUTH);
-        purevideo.storage.remove(STORAGE_ACCOUNT);
-        purevideo.storage.remove(STORAGE_POT_CACHE);
-        webCtxCache = null;
-        bgMinterState.tokensById = {};
-        oauthSessionExpired = true;
-        return "";
-      }
-    } catch (eRef) {
-      purevideo.log.warn("OAuth refresh transient error: " + String(eRef));
     }
 
-    return rec.accessToken && rec.expiresAtMs && rec.expiresAtMs > now ? rec.accessToken : "";
+    return !forceRefresh && rec.accessToken && rec.expiresAtMs && rec.expiresAtMs > now ? rec.accessToken : "";
   }
 
   function buildInnertubeHeaders(clientSpec, includeAuth, forceTokenRefresh) {
     var isTv = clientSpec && clientSpec.clientName === "TVHTML5";
+    var mode = includeAuth !== false ? getAuthMode() : "guest";
     var headers = {
       "User-Agent": clientSpec.userAgent,
       "Origin": ORIGIN,
@@ -451,12 +493,16 @@
       "X-YouTube-Client-Name": clientSpec.clientNameId,
       "X-YouTube-Client-Version": clientSpec.clientVersion
     };
-    var vd = getVisitorData();
-    if (vd) {
-      headers["X-Goog-Visitor-Id"] = vd;
+    // Per SmartTube / yt-dlp best practices: authenticated TVHTML5 OAuth requests identify the
+    // user solely via Authorization Bearer; attaching an anonymous WEB visitorData causes session
+    // mismatches and triggers LOGIN_REQUIRED.
+    if (mode !== "oauth") {
+      var vd = getVisitorData();
+      if (vd) {
+        headers["X-Goog-Visitor-Id"] = vd;
+      }
     }
     if (includeAuth !== false) {
-      var mode = getAuthMode();
       if (mode === "oauth") {
         var accessToken = ensureOAuthAccessToken(!!forceTokenRefresh);
         if (accessToken) {
@@ -479,7 +525,7 @@
     return headers;
   }
 
-  function buildInnertubeContext(clientSpec) {
+  function buildInnertubeContext(clientSpec, includeAuth) {
     var clientObj = {
       clientName: clientSpec.clientName,
       clientVersion: clientSpec.clientVersion,
@@ -492,8 +538,11 @@
     if (clientSpec.deviceModel) clientObj.deviceModel = clientSpec.deviceModel;
     if (clientSpec.osName) clientObj.osName = clientSpec.osName;
     if (clientSpec.osVersion) clientObj.osVersion = clientSpec.osVersion;
-    var vd = getVisitorData();
-    if (vd) clientObj.visitorData = vd;
+    var mode = includeAuth !== false ? getAuthMode() : "guest";
+    if (mode !== "oauth") {
+      var vd = getVisitorData();
+      if (vd) clientObj.visitorData = vd;
+    }
     return {
       client: clientObj,
       user: { lockedSafetyMode: false },
@@ -503,7 +552,7 @@
 
   function innertubePost(endpoint, payload, clientSpec, includeAuth) {
     var spec = clientSpec || WEB_CLIENT;
-    var body = Object.assign({ context: buildInnertubeContext(spec) }, payload || {});
+    var body = Object.assign({ context: buildInnertubeContext(spec, includeAuth) }, payload || {});
     var url = INNERTUBE_BASE + "/" + endpoint + "?prettyPrint=false";
     var resp = purevideo.http.postJson(url, body, buildInnertubeHeaders(spec, includeAuth, false));
     // If OAuth Bearer returns HTTP 401, attempt one silent refresh and retry cleanly
@@ -527,7 +576,11 @@
           : "";
       throw new Error("YouTube 接口请求失败 (HTTP " + code + apiMsg + ")");
     }
-    saveVisitorDataFromResponse(resp.json);
+    // Never let unauthenticated WEB helper requests (getDetail/comments/liveChat) pollute
+    // global STORAGE_VISITOR while a user session is active.
+    if (includeAuth !== false || getAuthMode() === "guest") {
+      saveVisitorDataFromResponse(resp.json);
+    }
     return resp.json;
   }
 
@@ -1140,7 +1193,7 @@
     return active || firstItem;
   }
 
-  function fetchAccountProfile() {
+  function fetchAccountProfile(strictVerify) {
     var mode = getAuthMode();
     if (mode === "guest") {
       return { isLoggedIn: false, loginExpired: !!oauthSessionExpired };
@@ -1158,6 +1211,8 @@
       mode === "oauth"
         ? [{ ep: "account/accounts_list", body: {}, client: TVHTML5_CLIENT }]
         : [{ ep: "account/account_menu", body: { deviceTheme: "DEVICE_THEME_SUPPORTED" }, client: WEB_CLIENT }];
+    var sawUnauthenticated200 = false;
+    var sawAuthHttpError = false;
     for (var c = 0; c < callsToTry.length; c++) {
       var callSpec = callsToTry[c];
       try {
@@ -1182,9 +1237,29 @@
           writeJsonStorage(STORAGE_ACCOUNT, acc);
           return acc;
         }
+        sawUnauthenticated200 = true;
       } catch (e) {
-        purevideo.log.warn(callSpec.ep + " lookup failed (" + callSpec.client.clientName + "): " + String(e));
+        var errMsg = String(e || "");
+        if (/HTTP\s*(401|403)\b/.test(errMsg)) sawAuthHttpError = true;
+        purevideo.log.warn(callSpec.ep + " lookup failed (" + callSpec.client.clientName + "): " + errMsg);
       }
+    }
+
+    if (strictVerify && (sawUnauthenticated200 || sawAuthHttpError)) {
+      recordDiag("auth_verify_failed", {
+        mode: mode,
+        unauth200: sawUnauthenticated200,
+        authHttpErr: sawAuthHttpError
+      });
+      return {
+        isLoggedIn: false,
+        loginExpired: true,
+        subtitle:
+          mode === "webview"
+            ? "网页登录 Cookie 已失效，请重新登录（推荐改用手机扫码）"
+            : "账号授权已失效，请重新扫码授权",
+        authMethod: methodLabel
+      };
     }
 
     var cached = readJsonStorage(STORAGE_ACCOUNT);
@@ -1197,7 +1272,8 @@
     };
   }
 
-  function getAuthState() {
+  function getAuthState(args) {
+    var verify = !!(args && args.verify);
     var mode = getAuthMode();
     if (mode === "guest") {
       return {
@@ -1216,11 +1292,14 @@
         };
       }
     }
+    if (verify) {
+      return fetchAccountProfile(true);
+    }
     var cached = readJsonStorage(STORAGE_ACCOUNT);
     if (cached && cached.isLoggedIn) {
       return cached;
     }
-    return fetchAccountProfile();
+    return fetchAccountProfile(false);
   }
 
   function beginAuth(args) {
@@ -1417,8 +1496,10 @@
     purevideo.storage.remove(STORAGE_COOKIES);
     purevideo.storage.remove(STORAGE_ACCOUNT);
     purevideo.storage.remove(STORAGE_POT_CACHE);
+    purevideo.storage.remove(STORAGE_VISITOR);
     pendingDeviceAuthSessions = {};
     oauthSessionExpired = false;
+    tvOAuthClientCache = null;
     webCtxCache = null;
     bgMinterState = { ready: false, expiresAtMs: 0, tokensById: {} };
     playbackReportedCpn = {};
@@ -3237,7 +3318,7 @@
           ctx.jsUrl = jsPath.indexOf("http") === 0 ? jsPath : ORIGIN + jsPath;
         }
         var mVd = /"VISITOR_DATA"\s*:\s*"([^"]+)"/.exec(html);
-        if (mVd && mVd[1] && mVd[1].length > 8) {
+        if (mVd && mVd[1] && mVd[1].length > 8 && getAuthMode() !== "oauth") {
           var cleanVd = mVd[1];
           try { if (cleanVd.indexOf("%") >= 0) cleanVd = decodeURIComponent(cleanVd); } catch (eVd) {}
           purevideo.storage.set(STORAGE_VISITOR, cleanVd);
@@ -4418,6 +4499,17 @@
     });
   }
 
+  function isLoginRequiredPlayability(status, reason) {
+    var st = String(status || "").toUpperCase();
+    var r = String(reason || "");
+    return (
+      st === "LOGIN_REQUIRED" ||
+      /LOGIN_REQUIRED|Sign in|not a bot/i.test(r) ||
+      r.indexOf("请登录") >= 0 ||
+      r.indexOf("聊天机器人") >= 0
+    );
+  }
+
   function tryPlayerClient(videoId, clientSpec, extraPayload, includeAuth) {
     try {
       var body = Object.assign(
@@ -4429,18 +4521,29 @@
         extraPayload || {}
       );
       var json = innertubePost("player", body, clientSpec, includeAuth !== false);
-      var status = json && json.playabilityStatus && json.playabilityStatus.status;
+      var status = (json && json.playabilityStatus && json.playabilityStatus.status) || "";
       if (status === "OK" && json.streamingData) {
-        return { ok: true, json: json, clientSpec: clientSpec };
+        return { ok: true, status: status, httpStatus: 200, json: json, clientSpec: clientSpec };
       }
       return {
         ok: false,
+        status: String(status || "UNPLAYABLE"),
+        httpStatus: 200,
         reason: (json && json.playabilityStatus && json.playabilityStatus.reason) || status || "UNPLAYABLE",
         json: json,
         clientSpec: clientSpec
       };
     } catch (e) {
-      return { ok: false, reason: String(e), json: null, clientSpec: clientSpec };
+      var errText = String(e || "");
+      var mHttp = /HTTP\s+(\d{3})/.exec(errText);
+      return {
+        ok: false,
+        status: "HTTP_ERROR",
+        httpStatus: mHttp ? parseInt(mHttp[1], 10) || 0 : 0,
+        reason: errText,
+        json: null,
+        clientSpec: clientSpec
+      };
     }
   }
 
@@ -4470,8 +4573,28 @@
     if (!videoId) throw new Error("缺少视频 ID");
 
     var authMode = getAuthMode();
-    if (authMode === "oauth" && !ensureOAuthAccessToken(false)) {
-      authMode = getAuthMode();
+    if (authMode === "oauth") {
+      var oauthToken = ensureOAuthAccessToken(false);
+      if (!oauthToken && hasOAuthCredentials()) {
+        // Transient network hiccup on proactive refresh: attempt one forced refresh before failing
+        oauthToken = ensureOAuthAccessToken(true);
+      }
+      if (!oauthToken) {
+        if (oauthSessionExpired || !hasOAuthCredentials()) {
+          recordDiag("playback_resolve_failed", {
+            videoId: videoId,
+            authMode: "oauth",
+            reason: "oauth_expired"
+          });
+          throw new Error("YouTube 账号授权已失效，请重新扫码授权后继续播放");
+        }
+        recordDiag("playback_resolve_failed", {
+          videoId: videoId,
+          authMode: "oauth",
+          reason: "oauth_refresh_transient"
+        });
+        throw new Error("YouTube 登录令牌刷新失败（网络异常），请稍后重试或重新授权");
+      }
     }
     var loggedIn = authMode !== "guest";
     var webCtx = ensureWebContext(videoId, false);
@@ -4522,8 +4645,10 @@
     }
 
     // Production client waterfall (strictly isolating OAuth Bearer vs Cookie SAPISIDHASH):
-    // - OAuth Bearer (`device_code`): native `TVHTML5` + Bearer first (instant `sps=0` 4K HDR SABR + account tracking),
-    //   then lazy-minted BotGuard PoToken on unauthenticated `WEB`/`MWEB`, then `ANDROID_VR` / `IOS`.
+    // - OAuth Bearer (`device_code`): native `TVHTML5` + Bearer first (instant `sps=0` 4K HDR SABR +
+    //   account tracking, with 1-shot OAuth refresh retry on HTTP 200 LOGIN_REQUIRED), then lazy-minted
+    //   BotGuard PoToken on unauthenticated `WEB`/`MWEB`, then unauthenticated `ANDROID_VR` / `IOS`
+    //   (never send a TVHTML5 OAuth Bearer token to ANDROID_VR).
     // - WebView Cookie (`webview`) & Guest: `WEB` / `MWEB` + real BotGuard PoToken -> UMP_SABR primary.
     var attemptsSpec =
       authMode === "oauth"
@@ -4531,7 +4656,7 @@
             { spec: liveTvSpec, extra: webExtra, includeAuth: true, preferSabr: true, needsLazyPoToken: false },
             { spec: liveWebSpec, extra: webExtra, includeAuth: false, preferSabr: true, needsLazyPoToken: true },
             { spec: liveMwebSpec, extra: webExtra, includeAuth: false, preferSabr: true, needsLazyPoToken: true },
-            { spec: ANDROID_VR_CLIENT, extra: null, includeAuth: true, preferSabr: false, needsLazyPoToken: false },
+            { spec: ANDROID_VR_CLIENT, extra: null, includeAuth: false, preferSabr: false, needsLazyPoToken: false },
             { spec: IOS_CLIENT, extra: null, includeAuth: false, preferSabr: false, needsLazyPoToken: false }
           ]
         : hasRealPoToken
@@ -4544,7 +4669,7 @@
         : loggedIn
         ? [
             { spec: liveWebSpec, extra: webExtra, includeAuth: true, preferSabr: false },
-            { spec: ANDROID_VR_CLIENT, extra: null, includeAuth: true, preferSabr: false },
+            { spec: ANDROID_VR_CLIENT, extra: null, includeAuth: false, preferSabr: false },
             { spec: IOS_CLIENT, extra: null, includeAuth: false, preferSabr: false }
           ]
         : [
@@ -4555,7 +4680,9 @@
 
     var chosen = null;
     var fallbackAttempt = null;
-    var lastReason = "";
+    var authFailure = null;
+    var guestFailure = null;
+    var oauthRetriedOnLoginRequired = false;
 
     for (var c = 0; c < attemptsSpec.length; c++) {
       var cfg = attemptsSpec[c];
@@ -4570,8 +4697,42 @@
         }
       }
       var attempt = tryPlayerClient(videoId, cfg.spec, cfg.extra, cfg.includeAuth);
+      // Self-heal HTTP 200 playabilityStatus=LOGIN_REQUIRED on TVHTML5 OAuth:
+      // innertubePost only refreshes on HTTP 401, so proactively force-refresh the OAuth token
+      // via refresh_token and retry TVHTML5 once before falling back.
+      if (
+        !attempt.ok &&
+        cfg.includeAuth &&
+        authMode === "oauth" &&
+        cfg.spec.clientName === "TVHTML5" &&
+        !oauthRetriedOnLoginRequired &&
+        isLoginRequiredPlayability(attempt.status, attempt.reason)
+      ) {
+        oauthRetriedOnLoginRequired = true;
+        var refreshedToken = ensureOAuthAccessToken(true);
+        recordDiag("oauth_player_login_required_retry", {
+          videoId: videoId,
+          client: cfg.spec.clientName,
+          status: attempt.status,
+          refreshed: !!refreshedToken,
+          expired: !!oauthSessionExpired
+        });
+        if (refreshedToken) {
+          attempt = tryPlayerClient(videoId, cfg.spec, cfg.extra, true);
+        }
+      }
       if (!attempt.ok) {
-        lastReason = attempt.reason || lastReason;
+        var failRec = {
+          client: cfg.spec.clientName,
+          status: attempt.status || "",
+          httpStatus: attempt.httpStatus || 0,
+          reason: attempt.reason || ""
+        };
+        if (cfg.includeAuth && loggedIn) {
+          if (!authFailure) authFailure = failRec;
+        } else {
+          guestFailure = failRec;
+        }
         continue;
       }
       var sdCheck = attempt.json.streamingData || {};
@@ -4611,16 +4772,40 @@
 
     if (!chosen) chosen = fallbackAttempt;
     if (!chosen || !chosen.json || !chosen.json.streamingData) {
-      var reasonStr = String(lastReason || "");
-      var needsLogin =
-        !loggedIn &&
-        (/LOGIN_REQUIRED|Sign in|not a bot/i.test(reasonStr) ||
-          reasonStr.indexOf("请登录") >= 0 ||
-          reasonStr.indexOf("聊天机器人") >= 0);
-      if (needsLogin) {
+      recordDiag("playback_resolve_failed", {
+        videoId: videoId,
+        authMode: authMode,
+        authClient: authFailure ? authFailure.client : "",
+        authStatus: authFailure ? authFailure.status : "",
+        authHttp: authFailure ? authFailure.httpStatus : 0,
+        authReason: authFailure ? authFailure.reason : "",
+        guestClient: guestFailure ? guestFailure.client : "",
+        guestStatus: guestFailure ? guestFailure.status : "",
+        guestReason: guestFailure ? guestFailure.reason : "",
+        oauthRetried: oauthRetriedOnLoginRequired,
+        oauthExpired: !!oauthSessionExpired
+      });
+      if (loggedIn && authFailure) {
+        if (oauthSessionExpired) {
+          throw new Error("YouTube 账号授权已失效，请重新扫码授权后继续播放");
+        }
+        if (isLoginRequiredPlayability(authFailure.status, authFailure.reason)) {
+          throw new Error(
+            "YouTube 已登录会话被拒绝（LOGIN_REQUIRED · " +
+              authFailure.client +
+              "），可能因授权会话异常或当前节点触发风控，请尝试「重新授权」或切换节点"
+          );
+        }
+        // Preserve authenticated client's true error (e.g. UNPLAYABLE / region / members-only);
+        // NEVER let trailing anonymous IOS/WEB LOGIN_REQUIRED mask the real failure!
+        throw new Error(authFailure.reason || "无法解析 YouTube 播放流");
+      }
+      var guestReasonStr = String((guestFailure && guestFailure.reason) || "");
+      var guestStatusStr = String((guestFailure && guestFailure.status) || "");
+      if (!loggedIn && isLoginRequiredPlayability(guestStatusStr, guestReasonStr)) {
         throw new Error("YouTube 触发游客反爬验证（LOGIN_REQUIRED），请扫码登录账号后继续播放");
       }
-      throw new Error(reasonStr || "无法解析 YouTube 播放流");
+      throw new Error(guestReasonStr || "无法解析 YouTube 播放流");
     }
 
     var playerJson = chosen.json;

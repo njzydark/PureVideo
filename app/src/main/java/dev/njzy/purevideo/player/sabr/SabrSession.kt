@@ -144,6 +144,11 @@ interface SabrHttpClient {
     fun cancelActive() {}
 }
 
+class SabrHttpException(
+    val statusCode: Int,
+    message: String = "SABR HTTP $statusCode",
+) : IOException(message)
+
 class OkHttpSabrHttpClient(
     baseClient: OkHttpClient = client,
 ) : SabrHttpClient {
@@ -179,7 +184,7 @@ class OkHttpSabrHttpClient(
         try {
             call.execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    throw IOException("SABR HTTP ${resp.code}")
+                    throw SabrHttpException(resp.code)
                 }
                 val stream = resp.body?.byteStream() ?: throw IOException("Empty SABR response body")
                 onStream(stream)
@@ -316,18 +321,85 @@ data class SabrFallbackPlan(
     val newHeight: Int = 0,
 )
 
+const val MAX_SABR_AUDIO_FALLBACKS = 2
+const val MAX_SABR_VIDEO_FALLBACKS = 2
+
+enum class SabrFailureKind {
+    AUDIO_TRACK,
+    VIDEO_FORMAT,
+    SESSION_OR_TRANSPORT,
+}
+
 /**
- * Tiered automatic recovery when a `UMP_SABR` playback attempt fails:
- * 1. **Audio-only SABR error** (e.g. `sabr.no_audio_selected` or audio decode error): keeps the
+ * Classifies a SABR playback failure so format-level recovery never blindly loops through 20+
+ * resolutions on HTTP 403/400/429, stream-protection rejections, network timeouts, or session
+ * errors (which previously caused 21-24 rapid ExoPlayer rebuilds and amplified YouTube rate limits).
+ */
+fun classifySabrFallbackFailure(
+    errorMessage: String,
+    isAudioError: Boolean,
+): SabrFailureKind {
+    val msgLower = errorMessage.lowercase()
+    val isNoAudioError =
+        isAudioError ||
+            "no_audio_selected" in msgLower ||
+            "audio_selected" in msgLower ||
+            ("audio" in msgLower && "sabr error" in msgLower)
+    if (isNoAudioError) return SabrFailureKind.AUDIO_TRACK
+
+    val isHttpOrProtectionOrNetwork =
+        "stream protection rejected" in msgLower ||
+            "status=3" in msgLower ||
+            "sabr http " in msgLower ||
+            "empty sabr response" in msgLower ||
+            "unknownhost" in msgLower ||
+            "sockettimeout" in msgLower ||
+            "connectexception" in msgLower ||
+            "sslhandshake" in msgLower ||
+            "failed to connect" in msgLower ||
+            "connection reset" in msgLower ||
+            "network is unreachable" in msgLower ||
+            "error_code_io_network" in msgLower ||
+            "error_code_io_bad_http_status" in msgLower ||
+            "login_required" in msgLower ||
+            "sign in" in msgLower
+    if (isHttpOrProtectionOrNetwork) return SabrFailureKind.SESSION_OR_TRANSPORT
+
+    val isNonTrackSabrError =
+        "sabr error" in msgLower &&
+            "video" !in msgLower &&
+            "format" !in msgLower &&
+            "codec" !in msgLower &&
+            "selected" !in msgLower
+    if (isNonTrackSabrError) return SabrFailureKind.SESSION_OR_TRANSPORT
+
+    return SabrFailureKind.VIDEO_FORMAT
+}
+
+private fun sabrCodecFamilyKey(codecs: String): String {
+    val c = codecs.lowercase()
+    return when {
+        "av01" in c || "av1" in c -> "av1"
+        "vp09" in c || "vp9" in c -> "vp9"
+        "hev1" in c || "hvc1" in c || "hevc" in c -> "hevc"
+        "avc1" in c || "h264" in c -> "avc"
+        else -> c.substringBefore('.')
+    }
+}
+
+/**
+ * Bounded, error-classified automatic recovery when a `UMP_SABR` playback attempt fails:
+ * 1. **Session / HTTP / protection / network errors** (`SABR HTTP 4xx/5xx`, `status=3`, timeouts,
+ *    non-track `SABR error`): **ZERO** format/itag traversal — skips straight to last-resort direct
+ *    fallback (if present) or fails cleanly.
+ * 2. **Audio-only SABR error** (e.g. `sabr.no_audio_selected` or audio decode error): keeps the
  *    exact same 4K/HDR video track and swaps ONLY to the next untried playable audio track
- *    (zero resolution drop).
- * 2. **Video / codec / container error**: switches to the next untried highest-quality SABR video
- *    format (e.g. `4K HDR10 AV1` -> `4K HDR10 VP9` -> `4K SDR VP9` -> `1080p`), updating
- *    `selectedQualityId` and pairing a compatible playable audio track so the Quality panel stays
- *    100% synchronized with the active stream.
- * 3. **Direct progressive fallback (last resort ONLY)**: only after SABR track alternatives are
- *    exhausted or stream protection fatally rejects the session; explicitly clears
- *    `selectedQualityId` so the Quality panel never falsely checks 4K HDR while playing 360p SDR.
+ *    (capped at [MAX_SABR_AUDIO_FALLBACKS]).
+ * 3. **Video / codec / extractor error**: switches to the next untried video format, preferring a
+ *    different codec family first (e.g. `AV1 -> VP9 -> AVC`, capped at [MAX_SABR_VIDEO_FALLBACKS]),
+ *    updating `selectedQualityId` and pairing a compatible playable audio track.
+ * 4. **Direct progressive fallback (last resort ONLY)**: clears `selectedQualityId` so the Quality
+ *    panel never falsely claims 4K HDR while playing fallback SDR.
  */
 fun selectNextPluginSabrFallback(
     currentDesc: dev.njzy.purevideo.core.plugin.PluginPlaybackDescriptor,
@@ -338,21 +410,14 @@ fun selectNextPluginSabrFallback(
     alreadyTriedDirectFallback: Boolean,
 ): SabrFallbackPlan? {
     val sabr = currentDesc.sabr ?: return null
-    val msgLower = errorMessage.lowercase()
-    val isProtectionFatal = "stream protection rejected" in msgLower || "status=3" in msgLower
-    val isNoAudioError =
-        isAudioError ||
-            "no_audio_selected" in msgLower ||
-            "audio_selected" in msgLower ||
-            "audio" in msgLower && "sabr error" in msgLower
-
+    val failureKind = classifySabrFallbackFailure(errorMessage, isAudioError)
     val curVideoItag = sabr.selectedVideoItag
     val curAudioItag = sabr.selectedAudioItag
     val curVideoSpec = sabr.videoFormats.firstOrNull { it.itag == curVideoItag }
 
-    if (!isProtectionFatal) {
+    if (failureKind != SabrFailureKind.SESSION_OR_TRANSPORT) {
         // Tier 1: Audio-only switch — preserve exact 4K/HDR video track!
-        if (isNoAudioError && curVideoItag > 0) {
+        if (failureKind == SabrFailureKind.AUDIO_TRACK && curVideoItag > 0 && triedAudioItags.size < MAX_SABR_AUDIO_FALLBACKS) {
             val nextExcludeAudio = triedAudioItags + curAudioItag
             val altAudio = pickBestSabrAudioForVideo(sabr.audioFormats, curVideoSpec, nextExcludeAudio)
             if (altAudio != null && altAudio.itag != curAudioItag) {
@@ -376,38 +441,49 @@ fun selectNextPluginSabrFallback(
             }
         }
 
-        // Tier 2: Switch to the next untried highest-quality SABR video format (e.g. 4K AV1 -> 4K VP9)
-        val nextExcludeVideo = triedVideoItags + curVideoItag
-        val nextVideo =
-            sabr.videoFormats.firstOrNull { fmt ->
-                fmt.itag > 0 && fmt.itag !in nextExcludeVideo
-            }
-        if (nextVideo != null) {
-            val pairedAudio =
-                pickBestSabrAudioForVideo(
-                    sabr.audioFormats,
-                    nextVideo,
-                    excludeAudioItags = if (isNoAudioError) triedAudioItags + curAudioItag else triedAudioItags,
-                ) ?: pickBestSabrAudioForVideo(sabr.audioFormats, nextVideo)
-            if (pairedAudio != null) {
-                val updated =
-                    currentDesc.copy(
-                        selectedQualityId = nextVideo.qualityId.ifBlank { nextVideo.itag.toString() },
-                        sabr =
-                            sabr.copy(
-                                selectedVideoItag = nextVideo.itag,
-                                selectedAudioItag = pairedAudio.itag,
-                            ),
+        // Tier 2: Bounded video codec/format fallback (prefer untried codec families first: AV1 -> VP9 -> AVC, max 2 swaps)
+        if (triedVideoItags.size < MAX_SABR_VIDEO_FALLBACKS) {
+            val nextExcludeVideo = triedVideoItags + curVideoItag
+            val triedCodecFamilies =
+                sabr.videoFormats
+                    .filter { it.itag in nextExcludeVideo }
+                    .mapNotNull { sabrCodecFamilyKey(it.codecs).takeIf { k -> k.isNotEmpty() } }
+                    .toSet()
+            val untriedVideos = sabr.videoFormats.filter { fmt -> fmt.itag > 0 && fmt.itag !in nextExcludeVideo }
+            val nextVideo =
+                untriedVideos.firstOrNull { fmt ->
+                    val fam = sabrCodecFamilyKey(fmt.codecs)
+                    fam.isNotEmpty() && fam !in triedCodecFamilies
+                } ?: untriedVideos.firstOrNull()
+            if (nextVideo != null) {
+                val pairedAudio =
+                    pickBestSabrAudioForVideo(
+                        sabr.audioFormats,
+                        nextVideo,
+                        excludeAudioItags =
+                            if (failureKind == SabrFailureKind.AUDIO_TRACK) triedAudioItags + curAudioItag
+                            else triedAudioItags,
+                    ) ?: pickBestSabrAudioForVideo(sabr.audioFormats, nextVideo)
+                if (pairedAudio != null) {
+                    val updated =
+                        currentDesc.copy(
+                            selectedQualityId = nextVideo.qualityId.ifBlank { nextVideo.itag.toString() },
+                            sabr =
+                                sabr.copy(
+                                    selectedVideoItag = nextVideo.itag,
+                                    selectedAudioItag = pairedAudio.itag,
+                                ),
+                        )
+                    val lbl = nextVideo.label.ifBlank { "${nextVideo.height}p" }
+                    return SabrFallbackPlan(
+                        updatedDescriptor = updated,
+                        triedVideoItag = curVideoItag,
+                        triedAudioItag = if (failureKind == SabrFailureKind.AUDIO_TRACK) curAudioItag else null,
+                        toastMessage = "画质兼容切换 · $lbl",
+                        newWidth = nextVideo.width,
+                        newHeight = nextVideo.height,
                     )
-                val lbl = nextVideo.label.ifBlank { "${nextVideo.height}p" }
-                return SabrFallbackPlan(
-                    updatedDescriptor = updated,
-                    triedVideoItag = curVideoItag,
-                    triedAudioItag = if (isNoAudioError) curAudioItag else null,
-                    toastMessage = "画质兼容切换 · $lbl",
-                    newWidth = nextVideo.width,
-                    newHeight = nextVideo.height,
-                )
+                }
             }
         }
     }
@@ -505,6 +581,7 @@ class SabrSession(
     private var lastSeekWallTimeMs: Long = sessionStartMs
     private val seekGeneration = AtomicLong(0L)
     private var poTokenRefreshAttempts: Int = 0
+    private var httpReloadAttempts: Int = 0
 
     private val sabrContexts = linkedMapOf<Int, SabrContextUpdate>()
     private val activeContextTypes = linkedSetOf<Int>()
@@ -706,8 +783,82 @@ class SabrSession(
     ): SabrBatchResult {
         var handshakeHops = 0
         while (true) {
-            val res = executeSingleAbrPost(streamingSink, onSegmentReady)
-            if (res.sabrError != null || res.streamProtectionFatal || res.reachedEndOfStream) {
+            val res =
+                try {
+                    executeSingleAbrPost(streamingSink, onSegmentReady)
+                } catch (e: SabrHttpException) {
+                    val canReload =
+                        (e.statusCode == 403 || e.statusCode == 410) &&
+                            onReloadRequested != null &&
+                            httpReloadAttempts < 1
+                    dev.njzy.purevideo.core.plugin.PlaybackDiagLog.record(
+                        category = "sabr",
+                        event = "sabr_http_error",
+                        fields =
+                            mapOf(
+                                "http" to e.statusCode,
+                                "rn" to requestNumber,
+                                "vItag" to (videoFormat?.itag ?: 0),
+                                "aItag" to (audioFormat?.itag ?: 0),
+                                "willReload" to canReload,
+                            ),
+                    )
+                    if (canReload) {
+                        httpReloadAttempts++
+                        val refreshed =
+                            runCatching { onReloadRequested?.invoke("http_${e.statusCode}") }.getOrNull()
+                        val reloaded = refreshed != null && refreshed.serverAbrStreamingUrl.isNotBlank()
+                        dev.njzy.purevideo.core.plugin.PlaybackDiagLog.record(
+                            category = "sabr",
+                            event = "sabr_http_reload",
+                            fields = mapOf("http" to e.statusCode, "ok" to reloaded),
+                        )
+                        if (reloaded) {
+                            synchronized(this) {
+                                streamingUrl = refreshed!!.serverAbrStreamingUrl
+                                ustreamerConfigBytes =
+                                    decodeBase64Flexible(refreshed.videoPlaybackUstreamerConfig)
+                                if (refreshed.poToken.isNotBlank()) {
+                                    poTokenBytes = decodeBase64Flexible(refreshed.poToken)
+                                }
+                                playbackCookie = null
+                                sabrContexts.clear()
+                                activeContextTypes.clear()
+                            }
+                            continue
+                        }
+                    }
+                    throw e
+                }
+            if (res.sabrError != null) {
+                dev.njzy.purevideo.core.plugin.PlaybackDiagLog.record(
+                    category = "sabr",
+                    event = "sabr_error",
+                    fields =
+                        mapOf(
+                            "code" to res.sabrError.code,
+                            "type" to res.sabrError.type,
+                            "vItag" to (videoFormat?.itag ?: 0),
+                            "aItag" to (audioFormat?.itag ?: 0),
+                        ),
+                )
+                return res
+            }
+            if (res.streamProtectionFatal) {
+                dev.njzy.purevideo.core.plugin.PlaybackDiagLog.record(
+                    category = "sabr",
+                    event = "sabr_protection_fatal",
+                    fields =
+                        mapOf(
+                            "sps" to res.streamProtectionStatus,
+                            "potRefreshAttempts" to poTokenRefreshAttempts,
+                            "vItag" to (videoFormat?.itag ?: 0),
+                            "aItag" to (audioFormat?.itag ?: 0),
+                        ),
+                )
+                return res
+            }
+            if (res.reachedEndOfStream) {
                 return res
             }
             val shouldContinueHandshake =

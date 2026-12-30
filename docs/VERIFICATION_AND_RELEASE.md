@@ -9,7 +9,7 @@ PureVideo **`v1.0.58`** 的离线构建测试、16 KiB（全部 16 个 `.so`）�
 所有 Gradle 任务在首次执行 `:app:prepareQuickJsSource` 缓存 QuickJS-ng `v0.19.0` 归档（`~/.gradle/caches/purevideo-native/quickjs-ng-v0.19.0-amalgam.zip`，SHA-256 强校验；亦可传入 `-Ppurevideo.quickjsArchive=<本地路径>`）后均支持完全离线执行（`--offline`）：
 
 ```bash
-# 1. 运行全量 Release JVM 单元测试（423 项，覆盖 19 个测试套件）并编译 R8 Release APK
+# 1. 运行全量 Release JVM 单元测试（428 项，覆盖 19 个测试套件）并编译 R8 Release APK
 ./gradlew :app:testReleaseUnitTest :app:assembleRelease --offline
 
 # 1b. 构建与正式版同级性能的 Preview 预览包（R8 优化 + 非 debuggable + 包名 dev.njzy.purevideo.preview；有独立 preview-signing.properties 时使用专用预览密钥，无私钥时自动回退 debug 签名）
@@ -20,7 +20,7 @@ bash scripts/verify_release.sh
 ```
 
 `scripts/verify_release.sh` 依次校验并落盘证据：
-1. **Release JVM 单元测试**：运行 `:app:testReleaseUnitTest`（**423 / 423 PASS**：`CoreTest` 192 + `SpatialScreenGesturesTest` 38 + `UpdatePolicyTest` 28 + `MediaSkipSegmentsTest` 18 + `SabrTransportTest` 18 + `BiliHighBitrateStreamingTest` 16 + `CinemaMultiWindowTest` 16 + `SeekPreviewTest` 15 + `BiliKeepAliveAndPlaybackStabilityTest` 14 + `PluginRuntimeTest` 13 + `EmbyJellyfinCompatTest` 11 + `LanMediaDiscoveryTest` 9 + `YouTubePluginContractTest` 9 + `MainlineFixesTest` 6 + `SpatialOnboardingTest` 6 + `SmbServerRootTest` 5 + `LanDiscoverySessionTest` 4 + `PlayerControlsAutoHideTest` 4 + `VaultSourceTest` 1，`0 failures, 0 errors, 0 skipped`），归档 XML 至 `evidence/TEST-dev.njzy.purevideo.CoreTest.xml`。
+1. **Release JVM 单元测试**：运行 `:app:testReleaseUnitTest`（**428 / 428 PASS**：`CoreTest` 192 + `SpatialScreenGesturesTest` 38 + `UpdatePolicyTest` 28 + `SabrTransportTest` 20 + `MediaSkipSegmentsTest` 18 + `BiliHighBitrateStreamingTest` 16 + `CinemaMultiWindowTest` 16 + `SeekPreviewTest` 15 + `BiliKeepAliveAndPlaybackStabilityTest` 14 + `PluginRuntimeTest` 13 + `EmbyJellyfinCompatTest` 11 + `YouTubePluginContractTest` 11 + `LanMediaDiscoveryTest` 9 + `MainlineFixesTest` 7 + `SpatialOnboardingTest` 6 + `SmbServerRootTest` 5 + `LanDiscoverySessionTest` 4 + `PlayerControlsAutoHideTest` 4 + `VaultSourceTest` 1，`0 failures, 0 errors, 0 skipped`），归档 XML 至 `evidence/TEST-dev.njzy.purevideo.CoreTest.xml`。
 2. **包体元数据（`aapt2 dump badging`）**：校验包名 `dev.njzy.purevideo`、`minSdk = 35`、`targetSdk = 35`、目标 `versionName`/`versionCode`，以及 `mipmap-{mdpi..xxxhdpi}` 全部 5 档多密度启动图标齐备。
 3. **签名验证（`apksigner verify`）**：确认 **APK Signature Scheme v3** 校验通过（`1 signer`）。
 4. **ZIP 16 KiB 对齐（`zipalign -c -P 16 4`）**：确认 APK 内未压缩 `.so` 按 16 KiB 边界对齐。

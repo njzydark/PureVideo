@@ -76,7 +76,7 @@ class YouTubePluginContractTest {
         val bundle = loadPackagedYouTubeBundle()
         assertEquals("youtube", bundle.manifest.id)
         assertEquals("YouTube", bundle.manifest.name)
-        assertEquals("1.3.3", bundle.manifest.version)
+        assertEquals("1.3.4", bundle.manifest.version)
         assertEquals(CURRENT_PLUGIN_API_VERSION, bundle.manifest.apiVersion)
         assertEquals(computeSha256Hex(bundle.script), bundle.manifest.sha256)
         assertTrue(bundle.manifest.capabilities.guestBrowse)
@@ -2075,6 +2075,177 @@ class YouTubePluginContractTest {
             assertEquals("live", liveOnly.selectedFilterId)
             assertEquals("Live", liveOnly.sections[0].entries[0].itemType)
             assertEquals("LIVE", liveOnly.sections[0].entries[0].badge)
+        }
+    }
+
+    @Test
+    fun oauthHardening_http200LoginRequiredRefreshesTokenPreservesAuthErrorAndIsolatesVisitorData() {
+        val storage = InMemoryPluginStorageBackend()
+        storage.set(
+            "youtube:yt-test-src",
+            "yt_oauth_json",
+            """
+            {
+              "accessToken": "ya29.stale_token_v1",
+              "refreshToken": "1//valid_refresh_tok",
+              "expiresAtMs": ${System.currentTimeMillis() + 3_600_000L},
+              "tokenType": "Bearer",
+              "clientId": "123456789-mock.apps.googleusercontent.com",
+              "clientSecret": "mock_secret_1234567890"
+            }
+            """.trimIndent(),
+        )
+        storage.set(
+            "youtube:yt-test-src",
+            "yt_account_json",
+            """{"isLoggedIn":true,"accountName":"Cached TV User","authMethod":"device_code"}""",
+        )
+
+        var scenario = "http200_login_required_heal" // -> "preserve_unplayable" -> "verify_expired"
+        var refreshCalls = 0
+        var tvPlayerCalls = 0
+        var androidVrSawAuth = false
+        var tvPlayerSawVisitorHeader = false
+        var tvPlayerSawVisitorContext = false
+
+        val transport =
+            MockInnertubeTransport { req ->
+                val body = req.body.orEmpty()
+                when {
+                    req.url == "https://oauth2.googleapis.com/token" && body.contains("refresh_token") -> {
+                        refreshCalls++
+                        PluginHttpResponse(
+                            200,
+                            true,
+                            req.url,
+                            emptyMap(),
+                            """{"access_token":"ya29.fresh_token_v2","expires_in":3600,"token_type":"Bearer"}""",
+                        )
+                    }
+                    req.url.contains("/watch") ->
+                        PluginHttpResponse(
+                            200,
+                            true,
+                            req.url,
+                            emptyMap(),
+                            """<html>"INNERTUBE_CLIENT_VERSION":"2.20260417.01.00","STS":20802,"VISITOR_DATA":"CgtBTk9OX1dBVENIX1ZE"</html>""",
+                        )
+                    req.url.contains("/youtubei/v1/next") ->
+                        PluginHttpResponse(
+                            200,
+                            true,
+                            req.url,
+                            emptyMap(),
+                            """{"responseContext":{"visitorData":"CgtBTk9OX0RFVEFJT"}, "contents":{}}""",
+                        )
+                    req.url.contains("/youtubei/v1/player") -> {
+                        val isTv = body.contains("\"clientName\":\"TVHTML5\"")
+                        val isAndroidVr = body.contains("\"clientName\":\"ANDROID_VR\"")
+                        val authHeader = req.headers["Authorization"].orEmpty()
+                        if (isAndroidVr && authHeader.isNotBlank()) androidVrSawAuth = true
+                        if (isTv) {
+                            tvPlayerCalls++
+                            if (req.headers.containsKey("X-Goog-Visitor-Id")) tvPlayerSawVisitorHeader = true
+                            if (body.contains("\"visitorData\"")) tvPlayerSawVisitorContext = true
+                        }
+                        when (scenario) {
+                            "http200_login_required_heal" ->
+                                if (isTv && authHeader == "Bearer ya29.stale_token_v1") {
+                                    PluginHttpResponse(
+                                        200,
+                                        true,
+                                        req.url,
+                                        emptyMap(),
+                                        """{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you're not a bot"}}""",
+                                    )
+                                } else if (isTv && authHeader == "Bearer ya29.fresh_token_v2") {
+                                    PluginHttpResponse(
+                                        200,
+                                        true,
+                                        req.url,
+                                        emptyMap(),
+                                        """
+                                        {
+                                          "playabilityStatus": { "status": "OK" },
+                                          "videoDetails": { "videoId": "healVid0001", "lengthSeconds": "120" },
+                                          "playerConfig": { "mediaCommonConfig": { "mediaUstreamerRequestConfig": { "videoPlaybackUstreamerConfig": "AQ==" } } },
+                                          "streamingData": {
+                                            "serverAbrStreamingUrl": "https://rr1.googlevideo.com/videoplayback?expire=9999999999",
+                                            "adaptiveFormats": [
+                                              { "itag": 337, "mimeType": "video/webm; codecs=\"vp9.2\"", "width": 3840, "height": 2160, "fps": 30, "bitrate": 20000000 },
+                                              { "itag": 251, "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 130000 }
+                                            ]
+                                          }
+                                        }
+                                        """.trimIndent(),
+                                    )
+                                } else {
+                                    PluginHttpResponse(200, true, req.url, emptyMap(), """{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"guest blocked"}}""")
+                                }
+                            "preserve_unplayable" ->
+                                if (isTv) {
+                                    PluginHttpResponse(
+                                        200,
+                                        true,
+                                        req.url,
+                                        emptyMap(),
+                                        """{"playabilityStatus":{"status":"UNPLAYABLE","reason":"上传者未在您所在的国家/地区提供此视频"}}""",
+                                    )
+                                } else {
+                                    // Trailing anonymous WEB/MWEB/ANDROID_VR/IOS return LOGIN_REQUIRED
+                                    PluginHttpResponse(
+                                        200,
+                                        true,
+                                        req.url,
+                                        emptyMap(),
+                                        """{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you're not a bot"}}""",
+                                    )
+                                }
+                            else -> PluginHttpResponse(200, true, req.url, emptyMap(), "{}")
+                        }
+                    }
+                    req.url.contains("account/accounts_list") ->
+                        // Unauthenticated 200 with no active account header -> strict verify must report expired!
+                        PluginHttpResponse(200, true, req.url, emptyMap(), """{"actions":[]}""")
+                    else -> PluginHttpResponse(200, true, req.url, emptyMap(), "{}")
+                }
+            }
+
+        createYouTubeRuntime(transport, storage).use { rt ->
+            // 1. Anonymous WEB detail fetch must NOT pollute STORAGE_VISITOR under OAuth
+            rt.getDetail("healVid0001")
+            assertTrue(
+                "Anonymous WEB getDetail must not overwrite STORAGE_VISITOR while OAuth is active",
+                storage.get("youtube:yt-test-src", "yt_visitor_data").isNullOrBlank(),
+            )
+
+            // 2. HTTP 200 LOGIN_REQUIRED on TVHTML5 triggers forced OAuth refresh & succeeds on retry;
+            //    TVHTML5 OAuth requests never send anonymous visitorData
+            val healed = rt.resolvePlayback("healVid0001")
+            assertEquals(PluginStreamTransport.UMP_SABR, healed.transport)
+            assertEquals("Expected 1 forced refresh on HTTP 200 LOGIN_REQUIRED", 1, refreshCalls)
+            assertEquals("Expected initial TVHTML5 call + 1 post-refresh retry", 2, tvPlayerCalls)
+            assertFalse("TVHTML5 OAuth must omit X-Goog-Visitor-Id", tvPlayerSawVisitorHeader)
+            assertFalse("TVHTML5 OAuth must omit context.client.visitorData", tvPlayerSawVisitorContext)
+
+            // 3. When authenticated TVHTML5 returns UNPLAYABLE and anonymous fallbacks return LOGIN_REQUIRED,
+            //    resolvePlayback MUST preserve TVHTML5's real error and NEVER leak TV Bearer to ANDROID_VR!
+            scenario = "preserve_unplayable"
+            var preservedErr = ""
+            try {
+                rt.resolvePlayback("geoBlocked1")
+            } catch (e: Exception) {
+                preservedErr = e.message.orEmpty()
+            }
+            assertFalse("ANDROID_VR fallback must never receive TVHTML5 OAuth Bearer", androidVrSawAuth)
+            assertTrue("Expected real UNPLAYABLE error, got: $preservedErr", preservedErr.contains("国家/地区"))
+            assertFalse("Trailing anonymous IOS LOGIN_REQUIRED must NOT mask real error: $preservedErr", preservedErr.contains("LOGIN_REQUIRED"))
+
+            // 4. getAuthState(verify = true) catches dead sessions instead of blindly returning cached yt_account_json
+            assertTrue("Default cached getAuthState stays fast", rt.getAuthState(verify = false).isLoggedIn)
+            val verified = rt.getAuthState(verify = true)
+            assertFalse("Strict verify must surface dead session instead of stale cache", verified.isLoggedIn)
+            assertTrue("Strict verify must mark loginExpired=true", verified.loginExpired)
         }
     }
 }

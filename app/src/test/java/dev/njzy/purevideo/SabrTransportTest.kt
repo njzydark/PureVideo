@@ -1149,4 +1149,160 @@ class SabrTransportTest {
             dev.njzy.purevideo.ui.resolvePluginActionFeedbackMessage("save", ok = false, requiresAuth = false, rawMessage = "网络异常"),
         )
     }
+
+    @Test
+    fun sabrFallbackPlan_blocksFormatTraversalOnHttpAndTransportErrorsAndCapsVideoSwaps() {
+        val formats =
+            listOf(
+                PluginFormatSpec(itag = 701, qualityId = "701", label = "4K AV1", mimeType = "video/mp4", codecs = "av01.0.12M.10", width = 3840, height = 2160, bitrate = 20_000_000L),
+                PluginFormatSpec(itag = 399, qualityId = "399", label = "1080p AV1", mimeType = "video/mp4", codecs = "av01.0.08M.08", width = 1920, height = 1080, bitrate = 4_000_000L),
+                PluginFormatSpec(itag = 337, qualityId = "337", label = "4K VP9", mimeType = "video/webm", codecs = "vp9.2", width = 3840, height = 2160, bitrate = 22_000_000L),
+                PluginFormatSpec(itag = 248, qualityId = "248", label = "1080p VP9", mimeType = "video/webm", codecs = "vp9", width = 1920, height = 1080, bitrate = 3_500_000L),
+                PluginFormatSpec(itag = 137, qualityId = "137", label = "1080p AVC", mimeType = "video/mp4", codecs = "avc1.640028", width = 1920, height = 1080, bitrate = 3_000_000L),
+                PluginFormatSpec(itag = 136, qualityId = "136", label = "720p AVC", mimeType = "video/mp4", codecs = "avc1.4d401f", width = 1280, height = 720, bitrate = 1_500_000L),
+            )
+        val audios =
+            listOf(
+                PluginFormatSpec(itag = 140, mimeType = "audio/mp4", codecs = "mp4a.40.2", bitrate = 128_000L, isAudio = true),
+                PluginFormatSpec(itag = 251, mimeType = "audio/webm", codecs = "opus", bitrate = 160_000L, isAudio = true),
+            )
+        val baseDesc =
+            dev.njzy.purevideo.core.plugin.PluginPlaybackDescriptor(
+                transport = dev.njzy.purevideo.core.plugin.PluginStreamTransport.UMP_SABR,
+                selectedQualityId = "701",
+                videoOptions = formats,
+                audioOptions = audios,
+                fallbackVideoUrl = "",
+                sabr =
+                    PluginSabrSpec(
+                        serverAbrStreamingUrl = "https://rr1.googlevideo.com/videoplayback",
+                        videoPlaybackUstreamerConfig = "AQ==",
+                        videoFormats = formats,
+                        audioFormats = audios,
+                        selectedVideoItag = 701,
+                        selectedAudioItag = 140,
+                    ),
+            )
+
+        // 1. HTTP 403/400/429, network timeouts, and non-track SABR errors MUST stop immediately (zero 24-itag storm!)
+        for (err in listOf(
+            "SABR HTTP 403",
+            "SABR HTTP 400",
+            "SABR HTTP 429",
+            "SocketTimeoutException: timeout",
+            "SABR error 5: sabr.playback_rejected",
+        )) {
+            assertEquals(SabrFailureKind.SESSION_OR_TRANSPORT, classifySabrFallbackFailure(err, false))
+            assertNull(
+                "Error '$err' must NOT loop across video formats when no direct fallback exists",
+                selectNextPluginSabrFallback(baseDesc, err, false, emptySet(), emptySet(), false),
+            )
+        }
+
+        // 2. When a direct fallback URL exists, HTTP 403 jumps straight to direct fallback (skipping all 6 video formats)
+        val withFallback = baseDesc.copy(fallbackVideoUrl = "https://cdn.example/360p.mp4")
+        val directPlan = selectNextPluginSabrFallback(withFallback, "SABR HTTP 403", false, emptySet(), emptySet(), false)
+        assertNotNull(directPlan)
+        assertTrue(directPlan!!.usedDirectFallback)
+        assertEquals("", directPlan.updatedDescriptor.selectedQualityId)
+
+        // 3. Real video decoder error prefers switching codec family (AV1 701 -> VP9 337 -> AVC 137) and caps at 2 swaps!
+        val triedVideo = mutableSetOf<Int>()
+        var cur = baseDesc
+        val swappedItags = mutableListOf<Int>()
+        repeat(10) {
+            val plan = selectNextPluginSabrFallback(cur, "ERROR_CODE_DECODING_FAILED", false, triedVideo, emptySet(), true) ?: return@repeat
+            plan.triedVideoItag?.let { triedVideo += it }
+            cur = plan.updatedDescriptor
+            swappedItags += cur.sabr!!.selectedVideoItag
+        }
+        assertEquals(
+            "Codec failure must switch codec family (VP9 -> AVC) and cap strictly at MAX_SABR_VIDEO_FALLBACKS",
+            listOf(337, 137),
+            swappedItags,
+        )
+    }
+
+    @Test
+    fun sabrSession_http403TriggersSingleReloadAndPersistsSanitizedDiagLog() {
+        val tempDir = java.nio.file.Files.createTempDirectory("pv_diag_test").toFile()
+        try {
+            dev.njzy.purevideo.core.plugin.PlaybackDiagLog.init(tempDir)
+            val vFmt = PluginFormatSpec(itag = 337, lastModified = 10L, mimeType = "video/webm", codecs = "vp9.2", width = 3840, height = 2160, bitrate = 20_000_000L)
+            val aFmt = PluginFormatSpec(itag = 251, lastModified = 10L, mimeType = "audio/webm", codecs = "opus", bitrate = 160_000L, isAudio = true)
+            val vFid = SabrFormatId(337, 10L)
+            val okWire =
+                UmpWriter()
+                    .writePart(UmpPartId.MEDIA_HEADER, SabrMediaHeader(headerId = 1, itag = 337, lmt = 10L, segmentNum = 1, startMs = 0L, durationMs = 5_000L, formatId = vFid).encode())
+                    .writePart(UmpPartId.MEDIA, byteArrayOf(1, 0x1F, 0x43, 0xB6.toByte(), 0x75))
+                    .writePart(UmpPartId.MEDIA_END, byteArrayOf(1))
+                    .toByteArray()
+
+            var postCount = 0
+            var reloadCount = 0
+            val seenUrls = mutableListOf<String>()
+            val session =
+                SabrSession(
+                    initialSpec =
+                        PluginSabrSpec(
+                            serverAbrStreamingUrl = "https://rr1.googlevideo.com/videoplayback?id=old",
+                            videoPlaybackUstreamerConfig = Base64.getEncoder().encodeToString(byteArrayOf(1)),
+                            videoFormats = listOf(vFmt),
+                            audioFormats = listOf(aFmt),
+                            selectedVideoItag = 337,
+                            selectedAudioItag = 251,
+                        ),
+                    httpClient =
+                        object : SabrHttpClient {
+                            override fun postAbr(url: String, body: ByteArray, headers: Map<String, String>, onStream: (InputStream) -> Unit) {
+                                seenUrls += url
+                                postCount++
+                                if (postCount == 1) throw SabrHttpException(403)
+                                onStream(ByteArrayInputStream(okWire))
+                            }
+                        },
+                    onReloadRequested = { token ->
+                        reloadCount++
+                        assertEquals("http_403", token)
+                        PluginSabrSpec(
+                            serverAbrStreamingUrl = "https://rr2.googlevideo.com/videoplayback?id=fresh",
+                            videoPlaybackUstreamerConfig = Base64.getEncoder().encodeToString(byteArrayOf(2)),
+                            videoFormats = listOf(vFmt),
+                            audioFormats = listOf(aFmt),
+                            selectedVideoItag = 337,
+                            selectedAudioItag = 251,
+                        )
+                    },
+                )
+
+            val batch = session.fetchNextBatch()
+            assertEquals(1, reloadCount)
+            assertEquals(2, postCount)
+            assertTrue(seenUrls[1].startsWith("https://rr2.googlevideo.com/videoplayback"))
+            assertEquals(1, batch.segments.size)
+
+            // Verify PlaybackDiagLog persisted events and strictly strips sensitive tokens/URL query params
+            dev.njzy.purevideo.core.plugin.PlaybackDiagLog.record(
+                category = "test",
+                event = "secret_scrub_check",
+                fields =
+                    mapOf(
+                        "accessToken" to "ya29.MUST_BE_DROPPED",
+                        "msg" to "failed with ya29.abc123 and 1//refreshXYZ at https://api.example/x?api_key=secret",
+                    ),
+            )
+            val recent = dev.njzy.purevideo.core.plugin.PlaybackDiagLog.readRecent(10)
+            assertTrue(recent.any { it.get("ev")?.asString == "sabr_http_error" && it.get("http")?.asInt == 403 })
+            assertTrue(recent.any { it.get("ev")?.asString == "sabr_http_reload" && it.get("ok")?.asBoolean == true })
+            val scrubEntry = recent.first { it.get("ev")?.asString == "secret_scrub_check" }
+            assertFalse("Sensitive key accessToken must be omitted", scrubEntry.has("accessToken"))
+            val scrubbedMsg = scrubEntry.get("msg")?.asString.orEmpty()
+            assertFalse(scrubbedMsg.contains("ya29.abc123"))
+            assertFalse(scrubbedMsg.contains("1//refreshXYZ"))
+            assertFalse(scrubbedMsg.contains("api_key=secret"))
+        } finally {
+            dev.njzy.purevideo.core.plugin.PlaybackDiagLog.resetForTest()
+            tempDir.deleteRecursively()
+        }
+    }
 }

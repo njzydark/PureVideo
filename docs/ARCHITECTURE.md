@@ -1,6 +1,6 @@
 # PureVideo 架构设计（`docs/ARCHITECTURE.md`）
 
-本文档记录 PureVideo **`v1.0.55` (`versionCode = 155`)** 的模块边界、源码职责、16 个原生库清单、动态 JS 插件底座与纯 Kotlin Media3 UMP/SABR 传输层、3 层设置持久化架构、离线缓存与前台通知体系、双窗口尺寸收敛持久化、双引擎数据流与 B3110 原生 Mono2Stereo 实时 2D→3D 管线。
+本文档记录 PureVideo **`v1.0.56` (`versionCode = 156`)** 的模块边界、源码职责、16 个原生库清单、动态 JS 插件底座与纯 Kotlin Media3 UMP/SABR 传输层、3 层设置持久化架构、离线缓存与前台通知体系、双窗口尺寸收敛持久化、双引擎数据流与 B3110 原生 Mono2Stereo 实时 2D→3D 管线。
 
 ---
 
@@ -55,7 +55,7 @@
 
 ---
 
-## 2. 源码目录与模块归属（`v1.0.55`）
+## 2. 源码目录与模块归属（`v1.0.56`）
 
 | 分层 | 文件路径（均位于 `app/src/main/` 下） | 核心职责 |
 | --- | --- | --- |
@@ -75,7 +75,7 @@
 | | `core/source/Smb.kt` | SMB v2/v3 URL 解析与路径拼接、引用计数 20s 保活 `SmbSessionPool`、目录浏览与 NAS 杂项过滤 |
 | | `core/source/Files.kt` | WebDAV（`PROPFIND`、Basic/Digest、302 跳转、同目录外挂字幕配对）与 Android SAF 本机目录浏览 |
 | **JS 插件底座** | `core/plugin/JsEngine.kt` · `PluginModels.kt` · `PureVideoHostBridge.kt` · `WebViewChallengeRunner.kt` · `PluginRuntime.kt` · `PluginManager.kt` · `PluginSourceClient.kt` | 平台无关动态 JS 插件底座：QuickJS-ng `v0.19.0`（MIT）JNI 桥接、域名白名单 + 重定向拦截 + 日志脱敏、Vault AES-GCM 命名空间存储、常驻隐身 WebView 挑战执行器、API v1 契约运行时、SHA-256 安装/热更新/彻底卸载管理（详见 [`docs/JS_PLUGIN_RUNTIME.md`](JS_PLUGIN_RUNTIME.md)） |
-| | `plugins/youtube/*` | 独立可热更 YouTube JS 插件（`v1.3.3`，含零硬编码密钥 TV 设备码 OAuth、动态 `base.js` BotGuard `X-Goog-Api-Key` + `PoToken`、WebView 备选登录、推荐/订阅/直播 8 分类/我的/搜索 4 分类/频道/详情、互动/评论/直播弹幕与进度同步）及打包脚本 `package.py` |
+| | `plugins/youtube/*` | 独立可热更 YouTube JS 插件（`v1.3.4`，含零硬编码密钥 TV 设备码 OAuth 保活与 HTTP 200 `LOGIN_REQUIRED` 自愈、动态 `base.js` BotGuard `X-Goog-Api-Key` + `PoToken`、WebView 备选登录、推荐/订阅/直播 8 分类/我的/搜索 4 分类/频道/详情、互动/评论/直播弹幕与进度同步）及打包脚本 `package.py` |
 | **播放引擎层** | `player/Media.kt` · `player/sabr/*` | Media3 `1.6.1` `ExoPlayer` 封装、轨道选择、纯 Kotlin UMP/SABR 传输层（`UmpParser`/`SabrProto`/`SabrSession`/`SabrMediaSource`，支持 4K HDR AV1/VP9/H.264 + Opus/AAC 点播与 WebM/fMP4 直播）、多 CDN 字节级热切 `ResilientChunkedDataSource`、同目录外挂字幕主轨识别、`AssCapturingExtractorsFactory` 与实时网速监听 |
 | | `player/ScreenRenderers.java` | 自定义 `DefaultRenderersFactory`：FFmpeg 音频扩展优先、PICO 空间音频主线程安全绑定、DV Profile 8.1 解码器排序与 HEVC 回退、H.264/HEVC SEI 3D 自动探测 |
 | | `player/VideoColorPolicy.kt` | Frame-0 + SPS VUI 双通道 HDR/DV/HDR Vivid 识别、`ColorMappingMode`、零拷贝/前遮罩/`DV_RGBA16F + SCRGB_LINEAR` 判定、`computeVideoTrimMarginRect`、`planSpatialAudio`、分辨率单一真相来源（`VideoResolutionTracker` / `formatVideoResolutionBadge` / `formatVideoSourceInfo`） |
@@ -110,7 +110,7 @@
 | | `ui/Controls.kt` | `+7°` 前倾对称底控胶囊、音量/倍速/空间场景互斥浮层、2D/3D 严格隔离的右翼设置抽屉（含原生 2D 转 3D 开关与柔和/标准/强烈三档强度及实时状态） |
 | | `ui/SeriesWing.kt` | Emby/Jellyfin 追剧左侧 `+16°`（`304 dp`, `z = 28 dp`）多季选集浮窗（含正序/倒序切换与自动连播开关） |
 | | `ui/BiliWings.kt` | B 站左翼 `+16°`（`312 dp`, `z = 28 dp`）Photon 气泡弹幕流与带 16:9 缩略图/正序倒序的选集面板、右翼 `-16°`（`396 dp`, `z = 28 dp`）原生评论区与紧凑互动条 |
-| | `ui/SpatialTimeline.kt` | `44 dp` 宽容眼控进度条、松手防抖与按需挂载悬浮时间预览 |
+| | `ui/SpatialTimeline.kt` · `ui/SpatialScreenGestures.kt` · `ui/SpatialGestureHud.kt` · `ui/GestureSettingsDemo.kt` | `44 dp` 宽容眼控进度条与按需挂载悬浮时间预览；全银幕双击/长按倍速/无上限横滑调进度手势仲裁器、变形 Mini HUD 与暂停常驻提示、设置页实时矢量演示窗与手感微调 |
 | | `ui/OverlayLayout.kt` | 纯 JVM 几何布局计算：`computeFittedVideoRect`、`computePlayerAugmentOffsets`（`bottomBarOffsetY = -vertInset + 14f`）、`computeTargetPlayerWindowSize`、`resolveWindowResizePlan`、`resolvePlayerCaptionBarVisible`、`computePgsCueRect`、片头片尾区间判定 |
 | | `ui/Screen.kt` | `SpatialView` 3D 银幕宿主：`videoEntity`、`vignetteEntity`、屏后无裁切柔光 `Augment`、碰撞盒眼控点击与 `depthWrite = false` 渲染分层 |
 | | `ui/Ambient.kt` | `24×14` 色场提取与 24 Hz 平滑、圆角 SDF `PhotonGlowBitmapRenderer`、`PhotonGlowRenderGate`、单 Stage 双球面 `CinemaEnvironmentStage`（程序化 `-Z→+Z` 极轴球 + `PICO_BITMAP_TEXTURE_V_FLIPPED` 定向幕布）与 `CinemaEnvironmentStageController` |
@@ -121,7 +121,7 @@
 | | `player/stereo/Mono2StereoModelStore.kt` · `app/src/main/jniLibs/arm64-v8a/` | 8 个随包原生库（Mono2Stereo JNI/module、QNN HTP V81、libc++/dmabufheap）；模型不随包，在 B3110 上从当前系统播放器 APK 动态提取整个 `assets/mono2stereo/` 子树，按源快照刷新缓存，不设固定模型版本/哈希门槛；原生初始化失败时自动恢复 2D 播放 |
 | | `scripts/align_elf_16k.py` | 对 3 个 `PT_LOAD` 段的 `libmono2stereo_{jni,module}.so` 执行 16 KiB 虚拟地址重排 + ADRP/动态指针/符号/重定位修正；已对齐文件幂等跳过 |
 | **图标资源** | `app/src/main/res/mipmap-{mdpi..xxxhdpi}/ic_spatial_launcher.png` · `res/drawable/icon_3d_*` | 3 层 3D 空间图标与 5 档全密度启动器图标（覆盖 B3110 原生 `320 dpi`） |
-| **自动化测试** | `app/src/test/java/dev/njzy/purevideo/*Test.kt` | **342 项 JVM 单元测试**（跨 15 个测试套件：`CoreTest` 186、`UpdatePolicyTest` 28、`SabrTransportTest` 18、`BiliHighBitrateStreamingTest` 16、`CinemaMultiWindowTest` 16、`BiliKeepAliveAndPlaybackStabilityTest` 14、`PluginRuntimeTest` 13、`EmbyJellyfinCompatTest` 11、`LanMediaDiscoveryTest` 9、`YouTubePluginContractTest` 9、`MainlineFixesTest` 6、`SpatialOnboardingTest` 6、`SmbServerRootTest` 5、`LanDiscoverySessionTest` 4、`VaultSourceTest` 1），覆盖动态 JS 插件沙箱与真实 QuickJS-ng 插件契约、纯 Kotlin UMP/SABR 直播与点播、Emby/Jellyfin 局域网发现与方案 A 兼容回归、Vault 未来类型宽容跳过、B 站模块化核心、3 层持久化、离线缓存、HDR/DV、3D MVC、原生 Mono2Stereo 与空间交互策略 |
+| **自动化测试** | `app/src/test/java/dev/njzy/purevideo/*Test.kt` | **389 项 JVM 单元测试**（跨 17 个测试套件：`CoreTest` 186、`SpatialScreenGesturesTest` 38、`UpdatePolicyTest` 28、`SabrTransportTest` 20、`BiliHighBitrateStreamingTest` 16、`CinemaMultiWindowTest` 16、`BiliKeepAliveAndPlaybackStabilityTest` 14、`PluginRuntimeTest` 13、`EmbyJellyfinCompatTest` 11、`YouTubePluginContractTest` 11、`LanMediaDiscoveryTest` 9、`MainlineFixesTest` 7、`SpatialOnboardingTest` 6、`SmbServerRootTest` 5、`LanDiscoverySessionTest` 4、`PlayerControlsAutoHideTest` 4、`VaultSourceTest` 1），覆盖原生空间银幕快捷手势与控制栏自动收起、动态 JS 插件沙箱与真实 QuickJS-ng 插件契约、纯 Kotlin UMP/SABR 直播与点播、Emby/Jellyfin 局域网发现与方案 A 兼容回归、Vault 未来类型宽容跳过、B 站模块化核心、3 层持久化、离线缓存、HDR/DV、3D MVC、原生 Mono2Stereo 与空间交互策略 |
 
 ---
 

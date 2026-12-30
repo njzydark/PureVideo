@@ -161,8 +161,9 @@ class PluginRuntime(
         return parsePageObject(obj)
     }
 
-    fun getAuthState(): PluginAuthState {
-        val obj = invokeMethod("getAuthState", optional = true) ?: return PluginAuthState()
+    fun getAuthState(verify: Boolean = false): PluginAuthState {
+        val args = JsonObject().apply { if (verify) addProperty("verify", true) }
+        val obj = invokeMethod("getAuthState", args, optional = true) ?: return PluginAuthState()
         return parseAuthState(obj)
     }
 

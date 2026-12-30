@@ -442,9 +442,12 @@ internal fun PluginAuthSheetContent(l: Library) {
         session = null
         status = if (selectedMethod == "webview") "正在初始化安全网页登录…" else "正在获取登录信息…"
         try {
-            val state = withContext(Dispatchers.IO) { client.authState() }
+            val state = withContext(Dispatchers.IO) { client.authState(verify = true) }
             authState = state
             if (!state.isLoggedIn) {
+                if (state.loginExpired) {
+                    l.onPluginAuthChanged(src, state)
+                }
                 status =
                     if (selectedMethod == "webview") "正在加载安全登录页…"
                     else "正在申请设备码与二维码…"
@@ -592,7 +595,7 @@ internal fun PluginAuthSheetContent(l: Library) {
                     l.cancel()
                     l.choose(src)
                 }
-                Pill("退出登录", icons.Delete, compact = true) {
+                Pill("重新授权", icons.Refresh, compact = true) {
                     l.scope.launch {
                         withContext(Dispatchers.IO) { runCatching { client.signOut() } }
                         val signedOut = PluginAuthState(isLoggedIn = false)
@@ -601,6 +604,17 @@ internal fun PluginAuthSheetContent(l: Library) {
                         selectedMethod = ""
                         l.onPluginAuthChanged(src, signedOut)
                         attempt++
+                    }
+                }
+                Pill("退出登录", icons.Delete, compact = true) {
+                    l.scope.launch {
+                        withContext(Dispatchers.IO) { runCatching { client.signOut() } }
+                        val signedOut = PluginAuthState(isLoggedIn = false)
+                        authState = signedOut
+                        session = null
+                        selectedMethod = ""
+                        l.onPluginAuthChanged(src, signedOut)
+                        l.cancel()
                     }
                 }
             }

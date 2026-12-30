@@ -24,7 +24,7 @@
 | HDR zero-copy / `RGBA16F`, B3110 DV DM v4.0 `BT.2020 + gamma 2.16`, 2D/3D MVC auto-crop lock, canonical resolution tracker, 3D MVC fast-open & hot-swap, SMB/WebDAV/Emby/Bili, `libpureass.so`, audio, headset-off auto-pause | [docs/PLAYBACK_AND_MEDIA.md](docs/PLAYBACK_AND_MEDIA.md) | `player/Media.kt`, `player/ScreenRenderers.java`, `player/VideoColorPolicy.kt`, `player/Eyes.kt`, `player/MvcPipeline.kt`, `player/MvcSource.kt`, `player/SmbDataSource.kt`, `player/Disc.kt`, `player/TrueHd.kt`, `player/AssSubtitleEngine.kt`, `player/MkvFontScanner.kt`, `player/SubtitleCharset.kt`, `player/PgsCueCache.kt`, `player/SeiStereoParser.kt`, `player/PlaybackResilience.kt`, `player/HeadsetPresenceMonitor.kt`, `probe/AuthReader.java` |
 | Real-time 2D-to-3D (B3110 native Mono2Stereo), system-player model extraction, package-size and feature-off impact, HDR/feather/PhotonGlow integration, native 16 KiB relayout & release instrumentation | [docs/NATIVE_2D_TO_3D.md](docs/NATIVE_2D_TO_3D.md) | `player/stereo/AiStereoProcessor.kt`, `player/stereo/NativeMono2StereoEngine.kt`, `player/stereo/Mono2StereoModelStore.kt`, `com/ss/android/spatial/videoplayer/mono2stereo/Mono2StereoJNI.kt`, `ui/Screen.kt`, `ui/Controls.kt`, `ui/Dialogs.kt`, `AndroidManifest.xml`, `scripts/align_elf_16k.py` |
 | 3D MVC native C++ demuxer / `edge264-mvc` / GLES3 renderer / MVC black-bar stabilizer | `../SpaceMvcEngine/AGENTS.md` | `SpaceMvcEngine/native/src/*` → rebuild `PureMvc.aar` → `app/libs/PureMvc.aar` |
-| Dynamic JS Plugin Runtime (`libpurejs.so` QuickJS-ng MIT), PureVideo Plugin API v1 (`interactions`/`comments`/`liveChat`), Pure-Kotlin Streaming Media3 UMP/SABR transport, Dual-Wing spatial UI, standalone YouTube JS plugin (`v1.3.2`) | [docs/JS_PLUGIN_RUNTIME.md](docs/JS_PLUGIN_RUNTIME.md) | `app/src/main/cpp/pure_js_jni.c`, `core/plugin/*`, `player/sabr/*`, `ui/PluginUi.kt`, `ui/PluginCinemaWings.kt`, `plugins/youtube/*` |
+| Dynamic JS Plugin Runtime (`libpurejs.so` QuickJS-ng MIT), PureVideo Plugin API v1 (`interactions`/`comments`/`liveChat`), Pure-Kotlin Streaming Media3 UMP/SABR transport, Dual-Wing spatial UI, standalone YouTube JS plugin (`v1.3.4`) | [docs/JS_PLUGIN_RUNTIME.md](docs/JS_PLUGIN_RUNTIME.md) | `app/src/main/cpp/pure_js_jni.c`, `core/plugin/*`, `player/sabr/*`, `ui/PluginUi.kt`, `ui/PluginCinemaWings.kt`, `plugins/youtube/*` |
 | Unit tests, R8 Release build, 16 KiB/v3 gate, GitHub Actions CI/Release/Pages, `pico-cli` visual QA, cleanup | [docs/VERIFICATION_AND_RELEASE.md](docs/VERIFICATION_AND_RELEASE.md) | `scripts/verify_release.sh`, `scripts/cleanup_emulator.sh`, `.github/workflows/*`, `app/src/test/java/dev/njzy/purevideo/CoreTest.kt` |
 
 **Project-local skills**:
@@ -37,7 +37,7 @@
 ## 3. Canonical Offline Commands
 
 ```bash
-# 1. JVM unit tests (423 tests across 19 suites including CoreTest / SpatialScreenGesturesTest / UpdatePolicyTest / MediaSkipSegmentsTest / SabrTransportTest / BiliHighBitrateStreamingTest / CinemaMultiWindowTest / SeekPreviewTest / BiliKeepAliveAndPlaybackStabilityTest / PluginRuntimeTest / EmbyJellyfinCompatTest / LanMediaDiscoveryTest / YouTubePluginContractTest / MainlineFixesTest / SpatialOnboardingTest / SmbServerRootTest / LanDiscoverySessionTest / PlayerControlsAutoHideTest / VaultSourceTest) + signed R8 Release APK (first run without --offline or with -Ppurevideo.quickjsArchive=... populates ~/.gradle/caches/purevideo-native/)
+# 1. JVM unit tests (428 tests across 19 suites including CoreTest / SpatialScreenGesturesTest / UpdatePolicyTest / SabrTransportTest / MediaSkipSegmentsTest / BiliHighBitrateStreamingTest / CinemaMultiWindowTest / SeekPreviewTest / BiliKeepAliveAndPlaybackStabilityTest / PluginRuntimeTest / EmbyJellyfinCompatTest / YouTubePluginContractTest / LanMediaDiscoveryTest / MainlineFixesTest / SpatialOnboardingTest / SmbServerRootTest / LanDiscoverySessionTest / PlayerControlsAutoHideTest / VaultSourceTest) + signed R8 Release APK (first run without --offline or with -Ppurevideo.quickjsArchive=... populates ~/.gradle/caches/purevideo-native/)
 ./gradlew :app:testReleaseUnitTest :app:assembleRelease --offline
 
 # 1b. Keyless Release-grade PR preview APK (R8 + non-debuggable, coexisting dev.njzy.purevideo.preview)
@@ -144,7 +144,7 @@ bash scripts/cleanup_emulator.sh
 
 ## 5. Definition of Done
 
-- [ ] Changes cleanly scoped; `./gradlew :app:testReleaseUnitTest :app:assembleRelease --offline` 100% PASS (**423 tests**).
+- [ ] Changes cleanly scoped; `./gradlew :app:testReleaseUnitTest :app:assembleRelease --offline` 100% PASS (**428 tests**).
 - [ ] `bash scripts/verify_release.sh` PASS (release `CoreTest`, v3 signature, 16 KiB ZIP, all 16 `.so` `PT_LOAD 0x4000`, 5 launcher mipmap densities intact).
 - [ ] Real spatial screenshots (`--spatial --size 1920x1080`) inspected when UI/optics/rendering changed; `bash scripts/cleanup_emulator.sh` executed after emulator runs.
 - [ ] On version release: bump `versionCode`/`versionName` (`app/build.gradle.kts`, `Dialogs.kt`, `Http.kt`), verify APK byte-size + SHA-256 parity (or tag `vX.Y.Z` for `.github/workflows/release.yml`), and update `REPORT.md` + `docs/CHANGELOG.md`.

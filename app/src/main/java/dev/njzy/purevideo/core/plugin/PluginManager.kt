@@ -340,6 +340,7 @@ class PluginManager(
             return synchronized(this) {
                 instance?.let { return@synchronized it }
                 val appCtx = ctx.applicationContext
+                PlaybackDiagLog.init(appCtx.filesDir)
                 val vault = Vault(appCtx)
                 PluginManager(
                     pluginsRootDir = File(appCtx.filesDir, "plugins"),
@@ -388,7 +389,7 @@ class PluginSourceClient(
 
     fun tabs(): PluginTabsResult = runtime().getTabs()
 
-    fun authState(): PluginAuthState = runtime().getAuthState()
+    fun authState(verify: Boolean = false): PluginAuthState = runtime().getAuthState(verify)
 
     fun beginAuth(method: String = ""): PluginAuthSession = runtime().beginAuth(method)
 

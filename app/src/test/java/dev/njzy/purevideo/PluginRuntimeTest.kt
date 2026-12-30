@@ -604,6 +604,37 @@ class PluginRuntimeTest {
                 persistentBiliDualWings = persistent,
             )
         )
+        // Persistent plugin Dual Wings also stay non-blocking for v1.0.56 deterministic auto-hide
+        // and persistent pause HUD pill once the bottom control bar is hidden.
+        val blockingWithPluginWings = dev.njzy.purevideo.ui.hasBlockingPlayerDrawer("评论", "详情", persistent)
+        assertFalse(blockingWithPluginWings)
+        assertEquals(
+            dev.njzy.purevideo.ui.PlayerControlsAutoHideDecision.AUTO_HIDE,
+            dev.njzy.purevideo.ui.resolvePlayerControlsAutoHide(
+                visible = true,
+                locked = false,
+                activePlaying = true,
+                elapsedSinceLastTouchMs = dev.njzy.purevideo.ui.PLAYER_CONTROLS_AUTO_HIDE_MS,
+                hasBlockingDrawer = blockingWithPluginWings,
+                hasBottomPopoverOpen = false,
+                isTimelineScrubbing = false,
+                autoNextCountdownSec = 0,
+                hasError = false,
+            ),
+        )
+        assertEquals(
+            dev.njzy.purevideo.ui.SpatialGestureHudState.PlayPauseToggle(playing = false, seq = 0),
+            dev.njzy.purevideo.ui.resolveEffectiveGestureHudState(
+                rawHudState = dev.njzy.purevideo.ui.SpatialGestureHudState.Hidden,
+                persistentPauseHudEnabled = true,
+                isPlaying = false,
+                bottomBarVisuallyOpen = blockingWithPluginWings,
+                hasBlockingOverlay = blockingWithPluginWings,
+                hasError = false,
+                isBuffering = false,
+                isLocked = false,
+            ),
+        )
 
         // 3. Plugin VOD 5-second auto-next candidate resolution (live disabled, skips self & live items)
         val pluginSrc = dev.njzy.purevideo.core.model.SourceInstance(dev.njzy.purevideo.core.model.Kind.PLUGIN, "YouTube", id = "src_yt", pluginId = "com.purevideo.youtube")

@@ -391,6 +391,7 @@ class PureVideoHostBridge(
             "crypto.randomBytesHex" -> handleRandomBytesHex(payload.optInt("length", 16))
             "webview.evalChallenge" -> handleWebViewChallenge(payload)
             "log.info", "log.warn", "log.error" -> handleLog(op.substringAfter('.'), payload.optStr("message"))
+            "log.diag" -> handleDiagLog(payload)
             "runtime.info" -> handleRuntimeInfo()
             else -> throw IllegalArgumentException("Unsupported host bridge op: $op")
         }
@@ -561,6 +562,28 @@ class PureVideoHostBridge(
         return "{\"ok\":true}"
     }
 
+    private fun handleDiagLog(payload: JsonObject): String {
+        val event = payload.optStr("event").ifBlank { "plugin_event" }
+        val fieldsObj = payload.get("fields")?.takeIf { it.isJsonObject }?.asJsonObject
+        val fields = linkedMapOf<String, Any?>()
+        fieldsObj?.entrySet()?.forEach { (k, v) ->
+            if (!v.isJsonNull && v.isJsonPrimitive) {
+                val p = v.asJsonPrimitive
+                fields[k] =
+                    when {
+                        p.isBoolean -> p.asBoolean
+                        p.isNumber -> p.asLong
+                        else -> p.asString
+                    }
+            }
+        }
+        PlaybackDiagLog.record("plugin:${manifest.id}", event, fields)
+        val summary =
+            fields.entries.take(8).joinToString(" ") { (k, v) -> "$k=$v" }
+        logger("info", manifest.id, redactSensitiveForPluginLog("diag[$event] $summary").take(512))
+        return "{\"ok\":true}"
+    }
+
     private fun handleRuntimeInfo(): String {
         val out = JsonObject()
         out.addProperty("apiVersion", CURRENT_PLUGIN_API_VERSION)
@@ -651,7 +674,10 @@ internal const val PUREVIDEO_JS_PRELUDE = """
     log: {
       info: function(msg) { hostCall("log.info", { message: String(msg) }); },
       warn: function(msg) { hostCall("log.warn", { message: String(msg) }); },
-      error: function(msg) { hostCall("log.error", { message: String(msg) }); }
+      error: function(msg) { hostCall("log.error", { message: String(msg) }); },
+      diag: function(event, fields) {
+        hostCall("log.diag", { event: String(event || "event"), fields: fields || {} });
+      }
     },
     runtime: {
       info: function() { return hostCall("runtime.info", {}); }
