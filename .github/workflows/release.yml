@@ -155,6 +155,34 @@ jobs:
           STEP_END="$(date +%s)"
           echo "SDK/NDK/CMake preparation finished in $((STEP_END - STEP_START))s"
 
+      - name: Run release unit tests (keyless)
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          GRADLE_START="$(date +%s)"
+
+          GRADLE_ARGS=(
+            :app:testReleaseUnitTest
+            -Ppurevideo.selfUpdate=true
+            --build-cache
+            --parallel
+            --stacktrace
+            "-Dorg.gradle.jvmargs=-Xmx6g -XX:+UseParallelGC -Dfile.encoding=UTF-8"
+            "-Pkotlin.daemon.jvmargs=-Xmx3g -XX:+UseParallelGC"
+            -Dorg.gradle.vfs.watch=false
+          )
+          if [ -n "${NDK_PROP:-}" ]; then
+            GRADLE_ARGS+=("${NDK_PROP}")
+          fi
+          if [ -n "${CMAKE_PROP:-}" ]; then
+            GRADLE_ARGS+=("${CMAKE_PROP}")
+          fi
+
+          ./gradlew "${GRADLE_ARGS[@]}"
+
+          GRADLE_END="$(date +%s)"
+          echo "Release unit tests finished in $((GRADLE_END - GRADLE_START))s"
+
       - name: Prepare temporary signing config
         env:
           PUREVIDEO_KEYSTORE_BASE64: ${{ secrets.PUREVIDEO_KEYSTORE_BASE64 }}
@@ -196,7 +224,7 @@ jobs:
 
           echo "PUREVIDEO_SIGNING_PROPS=${PROPS_PATH}" >> "$GITHUB_ENV"
 
-      - name: Run release unit tests & build signed APK
+      - name: Build signed Release APK
         run: |
           set -euo pipefail
           chmod +x gradlew
@@ -204,7 +232,6 @@ jobs:
 
           # Full release build: intentionally keeps lintVitalRelease and compileReleaseArtProfile (Baseline Profile).
           GRADLE_ARGS=(
-            :app:testReleaseUnitTest
             :app:assembleRelease
             -Ppurevideo.selfUpdate=true
             --build-cache
@@ -224,7 +251,7 @@ jobs:
           ./gradlew "${GRADLE_ARGS[@]}"
 
           GRADLE_END="$(date +%s)"
-          echo "Release Gradle build + unit tests finished in $((GRADLE_END - GRADLE_START))s"
+          echo "Signed Release APK build finished in $((GRADLE_END - GRADLE_START))s"
 
       - name: Verify signature, 16 KiB alignment & stage artifacts
         env:

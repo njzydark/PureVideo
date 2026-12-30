@@ -217,58 +217,7 @@ jobs:
           path: app/.cxx
           key: cxx-${{ runner.os }}-${{ steps.sdk.outputs.ndk }}-${{ steps.sdk.outputs.cmake }}-${{ hashFiles('app/src/main/cpp/**', 'app/build.gradle.kts') }}
 
-      - name: Prepare preview signing config (same-repo PR only)
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
-        env:
-          PUREVIDEO_KEYSTORE_BASE64: ${{ secrets.PUREVIDEO_KEYSTORE_BASE64 }}
-          PUREVIDEO_STORE_PASSWORD: ${{ secrets.PUREVIDEO_STORE_PASSWORD }}
-          PUREVIDEO_KEY_ALIAS: ${{ secrets.PUREVIDEO_KEY_ALIAS }}
-          PUREVIDEO_KEY_PASSWORD: ${{ secrets.PUREVIDEO_KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-          if [ -n "${PUREVIDEO_KEYSTORE_BASE64}" ] && [ -n "${PUREVIDEO_STORE_PASSWORD}" ] && [ -n "${PUREVIDEO_KEY_ALIAS}" ] && [ -n "${PUREVIDEO_KEY_PASSWORD}" ]; then
-            SIGNING_DIR="${RUNNER_TEMP}/purevideo-preview-signing"
-            mkdir -p "${SIGNING_DIR}"
-            chmod 700 "${SIGNING_DIR}"
-
-            KEYSTORE_PATH="${SIGNING_DIR}/release.jks"
-            printf '%s' "${PUREVIDEO_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > "${KEYSTORE_PATH}"
-            chmod 600 "${KEYSTORE_PATH}"
-
-            PROPS_PATH="${SIGNING_DIR}/signing.properties"
-            python3 - "${KEYSTORE_PATH}" "${PROPS_PATH}" <<'PY'
-          import os, sys
-
-          keystore_path, props_path = sys.argv[1], sys.argv[2]
-
-          def esc(val: str) -> str:
-              return (
-                  val.replace("\\", "\\\\")
-                  .replace("\r", "\\r")
-                  .replace("\n", "\\n")
-              )
-
-          lines = [
-              f"storeFile={esc(keystore_path)}",
-              f"storePassword={esc(os.environ['PUREVIDEO_STORE_PASSWORD'])}",
-              f"keyAlias={esc(os.environ['PUREVIDEO_KEY_ALIAS'])}",
-              f"keyPassword={esc(os.environ['PUREVIDEO_KEY_PASSWORD'])}",
-          ]
-          fd = os.open(props_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-          with os.fdopen(fd, "w", encoding="utf-8") as f:
-              f.write("\n".join(lines) + "\n")
-          PY
-
-            echo "PUREVIDEO_SIGNING_PROPS=${PROPS_PATH}" >> "$GITHUB_ENV"
-            echo "PREVIEW_SIGNING_MODE=release" >> "$GITHUB_ENV"
-            echo "PREVIEW_SIGNING: Using repository release signing key (v2+v3) for same-repo PR preview APK."
-          else
-            echo "PREVIEW_SIGNING_MODE=debug" >> "$GITHUB_ENV"
-            echo "PREVIEW_SIGNING: Signing secrets unavailable; falling back to ephemeral debug keystore."
-          fi
-
-      - name: Run preview unit tests, build manifests & PR Preview APK
-        if: github.event_name == 'pull_request'
+      - name: Run preview unit tests & build keyless manifests
         run: |
           set -euo pipefail
           chmod +x gradlew
@@ -279,12 +228,7 @@ jobs:
             :app:processDebugManifest
             :app:processPreviewManifest
             :app:processReleaseManifest
-            :app:assemblePreview
             -Ppurevideo.selfUpdate=false
-            -x lintVitalAnalyzePreview
-            -x lintVitalReportPreview
-            -x lintVitalPreview
-            -x compilePreviewArtProfile
             --build-cache
             --parallel
             --stacktrace
@@ -302,32 +246,9 @@ jobs:
           ./gradlew "${GRADLE_ARGS[@]}"
 
           GRADLE_END="$(date +%s)"
-          GRADLE_ELAPSED="$((GRADLE_END - GRADLE_START))"
-          echo "GRADLE_ELAPSED=${GRADLE_ELAPSED}" >> "$GITHUB_ENV"
-          echo "PR Gradle build + preview unit tests finished in ${GRADLE_ELAPSED}s"
-
-      - name: Run preview unit tests & build manifests (main)
-        if: github.event_name != 'pull_request'
-        run: |
-          set -euo pipefail
-          chmod +x gradlew
-          GRADLE_START="$(date +%s)"
-
-          ./gradlew \
-            :app:testPreviewUnitTest \
-            :app:processDebugManifest \
-            :app:processPreviewManifest \
-            :app:processReleaseManifest \
-            -Ppurevideo.selfUpdate=false \
-            --build-cache \
-            --parallel \
-            --stacktrace \
-            "-Dorg.gradle.jvmargs=-Xmx6g -XX:+UseParallelGC -Dfile.encoding=UTF-8" \
-            "-Pkotlin.daemon.jvmargs=-Xmx3g -XX:+UseParallelGC" \
-            -Dorg.gradle.vfs.watch=false
-
-          GRADLE_END="$(date +%s)"
-          echo "Main Gradle build + preview unit tests finished in $((GRADLE_END - GRADLE_START))s"
+          TEST_ELAPSED="$((GRADLE_END - GRADLE_START))"
+          echo "TEST_ELAPSED=${TEST_ELAPSED}" >> "$GITHUB_ENV"
+          echo "Keyless unit tests & manifests finished in ${TEST_ELAPSED}s"
 
       - name: Verify Vibe Lab compliance (keyless merged manifests have zero REQUEST_INSTALL_PACKAGES)
         run: |
@@ -353,6 +274,92 @@ jobs:
           done
           STEP_END="$(date +%s)"
           echo "Manifest compliance verification finished in $((STEP_END - STEP_START))s"
+
+      - name: Prepare isolated preview signing config (same-repo PR only)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          PUREVIDEO_PREVIEW_KEYSTORE_BASE64: ${{ secrets.PUREVIDEO_PREVIEW_KEYSTORE_BASE64 }}
+          PUREVIDEO_PREVIEW_STORE_PASSWORD: ${{ secrets.PUREVIDEO_PREVIEW_STORE_PASSWORD }}
+          PUREVIDEO_PREVIEW_KEY_ALIAS: ${{ secrets.PUREVIDEO_PREVIEW_KEY_ALIAS }}
+          PUREVIDEO_PREVIEW_KEY_PASSWORD: ${{ secrets.PUREVIDEO_PREVIEW_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${PUREVIDEO_PREVIEW_KEYSTORE_BASE64}" ] && [ -n "${PUREVIDEO_PREVIEW_STORE_PASSWORD}" ] && [ -n "${PUREVIDEO_PREVIEW_KEY_ALIAS}" ] && [ -n "${PUREVIDEO_PREVIEW_KEY_PASSWORD}" ]; then
+            SIGNING_DIR="${RUNNER_TEMP}/purevideo-preview-signing"
+            mkdir -p "${SIGNING_DIR}"
+            chmod 700 "${SIGNING_DIR}"
+
+            KEYSTORE_PATH="${SIGNING_DIR}/preview.jks"
+            printf '%s' "${PUREVIDEO_PREVIEW_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > "${KEYSTORE_PATH}"
+            chmod 600 "${KEYSTORE_PATH}"
+
+            PROPS_PATH="${SIGNING_DIR}/preview-signing.properties"
+            python3 - "${KEYSTORE_PATH}" "${PROPS_PATH}" <<'PY'
+          import os, sys
+
+          keystore_path, props_path = sys.argv[1], sys.argv[2]
+
+          def esc(val: str) -> str:
+              return (
+                  val.replace("\\", "\\\\")
+                  .replace("\r", "\\r")
+                  .replace("\n", "\\n")
+              )
+
+          lines = [
+              f"storeFile={esc(keystore_path)}",
+              f"storePassword={esc(os.environ['PUREVIDEO_PREVIEW_STORE_PASSWORD'])}",
+              f"keyAlias={esc(os.environ['PUREVIDEO_PREVIEW_KEY_ALIAS'])}",
+              f"keyPassword={esc(os.environ['PUREVIDEO_PREVIEW_KEY_PASSWORD'])}",
+          ]
+          fd = os.open(props_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+          with os.fdopen(fd, "w", encoding="utf-8") as f:
+              f.write("\n".join(lines) + "\n")
+          PY
+
+            echo "PUREVIDEO_PREVIEW_SIGNING_PROPS=${PROPS_PATH}" >> "$GITHUB_ENV"
+            echo "PREVIEW_SIGNING_MODE=preview" >> "$GITHUB_ENV"
+            echo "PREVIEW_SIGNING: Using isolated preview signing key (v2+v3) for same-repo PR preview APK."
+          else
+            echo "PREVIEW_SIGNING_MODE=debug" >> "$GITHUB_ENV"
+            echo "PREVIEW_SIGNING: Preview signing secrets unavailable; falling back to ephemeral debug keystore."
+          fi
+
+      - name: Build PR Preview APK
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          GRADLE_START="$(date +%s)"
+
+          GRADLE_ARGS=(
+            :app:assemblePreview
+            -Ppurevideo.selfUpdate=false
+            -x lintVitalAnalyzePreview
+            -x lintVitalReportPreview
+            -x lintVitalPreview
+            -x compilePreviewArtProfile
+            --build-cache
+            --parallel
+            --stacktrace
+            "-Dorg.gradle.jvmargs=-Xmx6g -XX:+UseParallelGC -Dfile.encoding=UTF-8"
+            "-Pkotlin.daemon.jvmargs=-Xmx3g -XX:+UseParallelGC"
+            -Dorg.gradle.vfs.watch=false
+          )
+          if [ -n "${NDK_PROP:-}" ]; then
+            GRADLE_ARGS+=("${NDK_PROP}")
+          fi
+          if [ -n "${CMAKE_PROP:-}" ]; then
+            GRADLE_ARGS+=("${CMAKE_PROP}")
+          fi
+
+          ./gradlew "${GRADLE_ARGS[@]}"
+
+          GRADLE_END="$(date +%s)"
+          ASSEMBLE_ELAPSED="$((GRADLE_END - GRADLE_START))"
+          TOTAL_ELAPSED="$((${TEST_ELAPSED:-0} + ASSEMBLE_ELAPSED))"
+          echo "GRADLE_ELAPSED=${TOTAL_ELAPSED}" >> "$GITHUB_ENV"
+          echo "PR Preview APK build finished in ${ASSEMBLE_ELAPSED}s (total Gradle: ${TOTAL_ELAPSED}s)"
 
       - name: Verify PR Preview APK (Release-grade R8, non-debuggable, 16 KiB)
         if: github.event_name == 'pull_request'
@@ -401,17 +408,17 @@ jobs:
 
           VERIFY_OUT="$("${BT}/apksigner" verify --verbose --min-sdk-version 35 --print-certs "${APK}")"
           echo "${VERIFY_OUT}"
-          if [ "${PREVIEW_SIGNING_MODE:-debug}" = "release" ]; then
+          if [ "${PREVIEW_SIGNING_MODE:-debug}" = "preview" ]; then
             if ! grep -q "Verified using v3 scheme (APK Signature Scheme v3): true" <<< "${VERIFY_OUT}"; then
-              echo "::error::Same-repo PR Preview APK expected release v3 signing, but v3 scheme was not verified."
+              echo "::error::Same-repo PR Preview APK expected isolated preview v3 signing, but v3 scheme was not verified."
               exit 1
             fi
             if grep -q "CN=Android Debug" <<< "${VERIFY_OUT}"; then
               echo "::error::Same-repo PR Preview APK unexpectedly fell back to Android Debug signing."
               exit 1
             fi
-            SIGNING_DESC="正式签名密钥（v2+v3，与正式版同密钥；包名 \`dev.njzy.purevideo.preview\` 独立共存，后续同仓 PR 预览包可直接覆盖升级不丢数据；从旧版 Debug 签名预览包首次迁移需先卸载一次）"
-            echo "APKSIGNER_OK: verified release v3 signing for minSdk 35."
+            SIGNING_DESC="独立 Preview 专用签名密钥（v2+v3，与正式版私钥物理隔离；包名 \`dev.njzy.purevideo.preview\` 独立共存，后续同仓 PR 预览包可直接覆盖升级不丢数据；从旧版 Debug 或其他签名预览包首次迁移需先卸载一次）"
+            echo "APKSIGNER_OK: verified isolated preview v3 signing for minSdk 35."
           else
             SIGNING_DESC="Debug 测试签名（外部 Fork PR 或无私钥环境自动回退；跨 CI run 覆盖安装如遇签名不一致，先卸载旧版 \`dev.njzy.purevideo.preview\` 再安装即可）"
             echo "APKSIGNER_OK: verified debug signing for minSdk 35."

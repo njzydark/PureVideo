@@ -28,6 +28,15 @@ val releaseSigningProps = Properties().apply {
     if (signingPropsFile.isFile) signingPropsFile.inputStream().use { load(it) }
 }
 
+val previewSigningPropsFile =
+    System.getenv("PUREVIDEO_PREVIEW_SIGNING_PROPS")?.takeIf { it.isNotBlank() }?.let(::file)
+        ?: localProps.getProperty("preview.signing.properties")?.takeIf { it.isNotBlank() }?.let(::file)
+        ?: file("${System.getProperty("user.home")}/.pico-signing/preview-signing.properties")
+
+val previewSigningProps = Properties().apply {
+    if (previewSigningPropsFile.isFile) previewSigningPropsFile.inputStream().use { load(it) }
+}
+
 val explicitSelfUpdateProp =
     (project.findProperty("purevideo.selfUpdate") as? String)?.toBooleanStrictOrNull()
 val enableInAppUpdater =
@@ -87,6 +96,17 @@ android {
                 enableV3Signing = true
             }
         }
+        if (previewSigningProps.containsKey("storeFile")) {
+            create("preview") {
+                storeFile = file(previewSigningProps.getProperty("storeFile"))
+                storePassword = previewSigningProps.getProperty("storePassword")
+                keyAlias = previewSigningProps.getProperty("keyAlias")
+                keyPassword = previewSigningProps.getProperty("keyPassword")
+                enableV1Signing = false
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
     }
 
     packaging {
@@ -134,7 +154,7 @@ android {
             initWith(getByName("release"))
             applicationIdSuffix = ".preview"
             versionNameSuffix = "-preview"
-            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("preview") ?: signingConfigs.getByName("debug")
             matchingFallbacks += listOf("release")
             buildConfigField("boolean", "IN_APP_UPDATE_ENABLED", "false")
         }
