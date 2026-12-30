@@ -1,6 +1,6 @@
 # PureVideo 架构设计（`docs/ARCHITECTURE.md`）
 
-本文档记录 PureVideo **`v1.0.43` (`versionCode = 143`)** 的模块边界、源码职责、15 个原生库清单、3 层设置持久化架构、离线缓存与前台通知体系、双窗口尺寸收敛持久化、双引擎数据流与 B3110 原生 Mono2Stereo 实时 2D→3D 管线。
+本文档记录 PureVideo **`v1.0.55` (`versionCode = 155`)** 的模块边界、源码职责、16 个原生库清单、动态 JS 插件底座与纯 Kotlin Media3 UMP/SABR 传输层、3 层设置持久化架构、离线缓存与前台通知体系、双窗口尺寸收敛持久化、双引擎数据流与 B3110 原生 Mono2Stereo 实时 2D→3D 管线。
 
 ---
 
@@ -8,9 +8,10 @@
 
 ```text
 +---------------------------------------------------------------------------------+
-|  媒体源层 (core/source/)                                                        |
+|  媒体源层 (core/source/ · core/plugin/)                                           |
 |  Emby.kt (Emby/Jellyfin) · Bili.kt (B站 VIP/弹幕/评论) · Smb.kt (SMB 3.1.1 池)   |
-|  Files.kt (WebDAV/SAF) · Http.kt (OkHttp 安全跨源 302 + 96 MiB 图床缓存)         |
+|  Files.kt (WebDAV/SAF) · PluginManager/PluginRuntime (QuickJS-ng 动态 JS 插件)  |
+|  Http.kt (OkHttp 安全跨源 302 + 96 MiB 图床缓存)                                 |
 +----------------------------------------+----------------------------------------+
                                          | Entry / PlaybackTarget / Dan / Comments
                                          v
@@ -54,7 +55,7 @@
 
 ---
 
-## 2. 源码目录与模块归属（`v1.0.43`）
+## 2. 源码目录与模块归属（`v1.0.55`）
 
 | 分层 | 文件路径（均位于 `app/src/main/` 下） | 核心职责 |
 | --- | --- | --- |
@@ -73,7 +74,9 @@
 | | `core/source/Bili.kt` · `core/source/bili/*` | 哔哩哔哩模块化核心门面及 13 个子模块（`BiliModels`/`BiliWbi`/`BiliAuth`/`BiliClient`/`BiliCdnSelector`/`BiliPlayUrl`/`BiliPgc`/`BiliFeed`/`BiliPersonal`/`BiliLive`/`BiliLiveDanmaku`/`BiliActions`/`BiliParsers`）：QR 登录与 RSA-OAEP Cookie 续期、WBI 签名与 `-352` 自愈、6 大频道（推荐/发现 `ranking/v2`+`newlist`/直播/热门/动态/我的）、PGC 番剧与 UGC 多 CDN 打分（SDR 规避 Media3 `HevcConfig` 崩溃）、直播 HLS + WSS 实时弹幕、全套 CSRF 互动闭环 |
 | | `core/source/Smb.kt` | SMB v2/v3 URL 解析与路径拼接、引用计数 20s 保活 `SmbSessionPool`、目录浏览与 NAS 杂项过滤 |
 | | `core/source/Files.kt` | WebDAV（`PROPFIND`、Basic/Digest、302 跳转、同目录外挂字幕配对）与 Android SAF 本机目录浏览 |
-| **播放引擎层** | `player/Media.kt` | Media3 `1.6.1` `ExoPlayer` 封装、轨道选择、多 CDN 字节级热切 `ResilientChunkedDataSource`、同目录外挂字幕主轨识别、`AssCapturingExtractorsFactory` 与实时网速监听 |
+| **JS 插件底座** | `core/plugin/JsEngine.kt` · `PluginModels.kt` · `PureVideoHostBridge.kt` · `WebViewChallengeRunner.kt` · `PluginRuntime.kt` · `PluginManager.kt` · `PluginSourceClient.kt` | 平台无关动态 JS 插件底座：QuickJS-ng `v0.19.0`（MIT）JNI 桥接、域名白名单 + 重定向拦截 + 日志脱敏、Vault AES-GCM 命名空间存储、常驻隐身 WebView 挑战执行器、API v1 契约运行时、SHA-256 安装/热更新/彻底卸载管理（详见 [`docs/JS_PLUGIN_RUNTIME.md`](JS_PLUGIN_RUNTIME.md)） |
+| | `plugins/youtube/*` | 独立可热更 YouTube JS 插件（`v1.3.2`，含零硬编码密钥 TV 设备码 OAuth、动态 `base.js` BotGuard `X-Goog-Api-Key` + `PoToken`、WebView 备选登录、推荐/订阅/直播 8 分类/我的/搜索/频道/详情、互动/评论/直播弹幕与进度同步）及打包脚本 `package.py` |
+| **播放引擎层** | `player/Media.kt` · `player/sabr/*` | Media3 `1.6.1` `ExoPlayer` 封装、轨道选择、纯 Kotlin UMP/SABR 传输层（`UmpParser`/`SabrProto`/`SabrSession`/`SabrMediaSource`，支持 4K HDR AV1/VP9/H.264 + Opus/AAC 点播与 WebM/fMP4 直播）、多 CDN 字节级热切 `ResilientChunkedDataSource`、同目录外挂字幕主轨识别、`AssCapturingExtractorsFactory` 与实时网速监听 |
 | | `player/ScreenRenderers.java` | 自定义 `DefaultRenderersFactory`：FFmpeg 音频扩展优先、PICO 空间音频主线程安全绑定、DV Profile 8.1 解码器排序与 HEVC 回退、H.264/HEVC SEI 3D 自动探测 |
 | | `player/VideoColorPolicy.kt` | Frame-0 + SPS VUI 双通道 HDR/DV/HDR Vivid 识别、`ColorMappingMode`、零拷贝/前遮罩/`DV_RGBA16F + SCRGB_LINEAR` 判定、`computeVideoTrimMarginRect`、`planSpatialAudio`、分辨率单一真相来源（`VideoResolutionTracker` / `formatVideoResolutionBadge` / `formatVideoSourceInfo`） |
 | | `player/Eyes.kt` | GLES 3.0/2.0 离屏视频处理器：`RGBA16F + SCRGB_LINEAR`（含非 BT.2020 原色兜底与 DV `BT.2020 + POWER 2.16` 线性化）、`DV_RGBA16F`、`BT.2390-10` MaxRGB、`HW_SDR_LIFT`、Perlin C2 羽化、`36×144` 采样 FBO、`BlackBarStabilizer` 单调时钟四边黑边防抖锁死 |
@@ -102,7 +105,7 @@
 | | `ui/SpatialFeedback.kt` · `ui/SpatialSoundEffects.kt` | 原生立体空间交互动效（主窗口按钮临时非触摸悬浮 `Augment` 无裁切 3D 光波/粒子/720° 翻转硬币 + 双翼原位动效）与 48 kHz 纯程序化玻璃钟琴/金属投币音效合成器 |
 | | `ui/FileBrowser.kt` | SMB/WebDAV/SAF 文件名智能清洗（`formatDisplayFileName`）、列表/网格双视图切换、行尾/底部离线图标、`SpatialPullToRefreshBox` 与自动分页守卫 |
 | | `ui/OfflineScreen.kt` | 内置零网络「离线缓存」页面（存储概览、下载任务实时进度/网速、已缓存影片本地海报/播放/删除）、剧集季缓存烟熏浮层与暗玻璃状态下载钮 |
-| | `ui/Dialogs.kt` | 来源切换与添加表单（含 B 站 QR 登录）、应用设置（`620 dp` 限高 + 窗口预设 + AI 实验室原生 Mono2Stereo 开关）、带历史的搜索弹窗与播放记录 |
+| | `ui/Dialogs.kt` · `ui/PluginUi.kt` · `ui/VideoDetail.kt` · `ui/SharedArtLoads.kt` | 来源切换与添加表单、插件管理与 `FLAG_SECURE` 双模式登录（设备码扫码 / WebView）、通用详情控件与封面并发去重取消、应用设置（`620 dp` 限高 + 窗口预设 + AI 实验室原生 Mono2Stereo 开关）、搜索弹窗与播放记录 |
 | | `ui/Cinema.kt` | 播放器总容器：Media3 / 3D MVC 分发、首帧激活微标、字幕/ASS/PGS/弹幕锁 `fittedRect`、片头片尾跳过、系统 `STREAM_MUSIC` 音量双向同步 |
 | | `ui/Controls.kt` | `+7°` 前倾对称底控胶囊、音量/倍速/空间场景互斥浮层、2D/3D 严格隔离的右翼设置抽屉（含原生 2D 转 3D 开关与柔和/标准/强烈三档强度及实时状态） |
 | | `ui/SeriesWing.kt` | Emby/Jellyfin 追剧左侧 `+16°`（`304 dp`, `z = 28 dp`）多季选集浮窗（含正序/倒序切换与自动连播开关） |
@@ -112,19 +115,19 @@
 | | `ui/Screen.kt` | `SpatialView` 3D 银幕宿主：`videoEntity`、`vignetteEntity`、屏后无裁切柔光 `Augment`、碰撞盒眼控点击与 `depthWrite = false` 渲染分层 |
 | | `ui/Ambient.kt` | `24×14` 色场提取与 24 Hz 平滑、圆角 SDF `PhotonGlowBitmapRenderer`、`PhotonGlowRenderGate`、单 Stage 双球面 `CinemaEnvironmentStage`（程序化 `-Z→+Z` 极轴球 + `PICO_BITMAP_TEXTURE_V_FLIPPED` 定向幕布）与 `CinemaEnvironmentStageController` |
 | | `ui/VignetteOverlay.kt` | 纯黑影院零拷贝 `P010` 前遮罩像素生成器（C2 五次 SDF + 双坐标蓝噪声三角抖动） |
-| **原生与预编译** | `cpp/titles.c` · `cpp/pure_ass_jni.c` | CMake 构建的 `libpure.so` 与 `libpureass.so`（`-Wl,-z,max-page-size=16384`） |
+| **原生与预编译** | `cpp/titles.c` · `cpp/pure_ass_jni.c` · `cpp/pure_js_jni.c` | CMake 构建的 `libpure.so`、`libpureass.so` 与 `libpurejs.so`（`-Wl,-z,max-page-size=16384`；QuickJS-ng `v0.19.0` 源码由 Gradle `:app:prepareQuickJsSource` 按 SHA-256 缓存拉取，零第三方 C 源码入库） |
 | | `app/libs/PureMvc.aar` | 源自 `SpaceMvcEngine` 的 3D MVC 原生 AAR（权威 16 KiB `libpuremvc.so` + `libedge264mvc.so`） |
 | | `app/libs/SpaceIsoProbe.aar` | FFmpeg JNI 音频解码库（`libffmpegJNI.so`）与辅助原生库（`libdiscprobe.so`） |
 | | `player/stereo/Mono2StereoModelStore.kt` · `app/src/main/jniLibs/arm64-v8a/` | 8 个随包原生库（Mono2Stereo JNI/module、QNN HTP V81、libc++/dmabufheap）；模型不随包，在 B3110 上从当前系统播放器 APK 动态提取整个 `assets/mono2stereo/` 子树，按源快照刷新缓存，不设固定模型版本/哈希门槛；原生初始化失败时自动恢复 2D 播放 |
 | | `scripts/align_elf_16k.py` | 对 3 个 `PT_LOAD` 段的 `libmono2stereo_{jni,module}.so` 执行 16 KiB 虚拟地址重排 + ADRP/动态指针/符号/重定位修正；已对齐文件幂等跳过 |
 | **图标资源** | `app/src/main/res/mipmap-{mdpi..xxxhdpi}/ic_spatial_launcher.png` · `res/drawable/icon_3d_*` | 3 层 3D 空间图标与 5 档全密度启动器图标（覆盖 B3110 原生 `320 dpi`） |
-| **自动化测试** | `app/src/test/java/dev/njzy/purevideo/CoreTest.kt` | **160 项 JVM 单元测试**，覆盖 B 站模块化核心（WBI/PGC/多 CDN 与 SDR 编码选路/直播/互动/发现分区）、蓝牙键盘与 90 Hz 弹幕引擎、乐观 Seek 与长缓冲测速、SMB Seek 预读重置与空间动效/音效合成、滑块方向仲裁、3 层持久化、离线缓存策略、摘下头显自动暂停防抖、CaptionBar 与窗口收敛计划、定向幕布球体几何与纹理、Emby 主题曲/伪 `theme.strm`/合并季封面、HDR/DV `BT.2020 + gamma 2.16` `SCRGB_LINEAR` 与非 BT.2020 兜底、2D 自动去黑边防抖锁死、分辨率单一真相来源与宽幅分档、3D 预热与热切、SMB/ASS/PGS 与 Hero/顶栏逻辑、原生 Mono2Stereo 解码计划/帧率/元数据/强度映射、系统模型 APK 动态提取/任意版本兼容/源快照缓存刷新/路径安全与旧持久化兼容 |
+| **自动化测试** | `app/src/test/java/dev/njzy/purevideo/*Test.kt` | **342 项 JVM 单元测试**（跨 15 个测试套件：`CoreTest` 186、`UpdatePolicyTest` 28、`SabrTransportTest` 18、`BiliHighBitrateStreamingTest` 16、`CinemaMultiWindowTest` 16、`BiliKeepAliveAndPlaybackStabilityTest` 14、`PluginRuntimeTest` 13、`EmbyJellyfinCompatTest` 11、`LanMediaDiscoveryTest` 9、`YouTubePluginContractTest` 9、`MainlineFixesTest` 6、`SpatialOnboardingTest` 6、`SmbServerRootTest` 5、`LanDiscoverySessionTest` 4、`VaultSourceTest` 1），覆盖动态 JS 插件沙箱与真实 QuickJS-ng 插件契约、纯 Kotlin UMP/SABR 直播与点播、Emby/Jellyfin 局域网发现与方案 A 兼容回归、Vault 未来类型宽容跳过、B 站模块化核心、3 层持久化、离线缓存、HDR/DV、3D MVC、原生 Mono2Stereo 与空间交互策略 |
 
 ---
 
-## 3. 原生动态库清单（`arm64-v8a`，共 15 个）
+## 3. 原生动态库清单（`arm64-v8a`，共 16 个）
 
-Release APK 中全部 15 个原生 `.so` 均强制通过 `llvm-readelf -l` 校验，所有 `PT_LOAD` 段对齐严格为 `0x4000`（16 KiB）：
+Release APK 中全部 16 个原生 `.so` 均强制通过 `llvm-readelf -l` 校验，所有 `PT_LOAD` 段对齐严格为 `0x4000`（16 KiB）：
 
 1. `libpuremvc.so` — 来自 `PureMvc.aar`（`SpaceMvcEngine` 3D MVC 解复用、多线程调度与 GLES 3.0 渲染）
 2. `libedge264mvc.so` — 来自 `PureMvc.aar`（`app/build.gradle.kts` 将 `PureMvc.aar` 置顶并配置 `pickFirsts` 锁定 16 KiB 权威版本）
@@ -141,6 +144,7 @@ Release APK 中全部 15 个原生 `.so` 均强制通过 `llvm-readelf -l` 校�
 13. `libc++_shared.so` — NDK 27 16 KiB 对齐版 C++ 共享运行库
 14. `libc++.so` — Mono2Stereo 依赖的 C++ 运行库
 15. `libdmabufheap.so` — Mono2Stereo 依赖的 dmabuf heap 库
+16. `libpurejs.so` — CMake 编译 `pure_js_jni.c` + Gradle SHA-256 缓存拉取的 QuickJS-ng `v0.19.0`（MIT）amalgamation（~767 KiB，不含 `QJS_BUILD_LIBC`，`-Wl,-z,max-page-size=16384`）
 
 ---
 
