@@ -1,7 +1,32 @@
-# PureVideo 完整版本变更归档（`v1.0.0` → `v1.0.53`）
+# PureVideo 完整版本变更归档（`v1.0.0` → `v1.0.54`）
 
-> 本文件完整归档 PureVideo 自 `v1.0.0` 至 `v1.0.53` 的历次正式版功能清单、B3110 真机硬件实证数据、性能基准对比与空间实拍验收矩阵。  
+> 本文件完整归档 PureVideo 自 `v1.0.0` 至 `v1.0.54` 的历次正式版功能清单、B3110 真机硬件实证数据、性能基准对比与空间实拍验收矩阵。  
 > 最新正式版交付概要请见根目录 [REPORT.md](../REPORT.md)。
+
+---
+
+## `v1.0.54` B 站 HD 登录态 OAuth2 深度保活与 VOD / 直播防重连防缓冲全面加固（2026-12-30）
+
+<!-- release-notes:start -->
+### B 站登录态长效保活（对齐社区主流方案）
+- **HD OAuth2 双通道续期**：修复此前 Android HD 扫码账号误走 Web Cookie 刷新导致续期静默失败的问题；对齐 PiliPlus / BV / bilimiao2，采用 `oauth2/info` 主动巡检 + `POST /x/passport-login/oauth2/refresh_token`（兼容 `api/v2` 回退）原子续期 `access_key`、`refresh_token` 与 Web `SESSDATA`/`bili_jct`，即便网页态已报 `-101` 也能无感救活，并自动为升级前老账号回填到期时间
+- **并发防撞与同步落盘安全**：全局按来源 ID 复用受管客户端并加跨实例续期互斥锁，彻底消除游离播放器实例把有效账号刷失效的风险；新凭据先校验非空并同步落盘加密 Vault 再吊销旧票；「我的」页刷新失败时如实提示，不再误报「已刷新账号」
+
+### 根治 B 站视频与直播反复重连和缓冲
+- **满缓冲续连与稳态抗切线风暴**：修复满缓冲停读后内核 TCP 残留缓存绕过空闲重连判定、误拉黑健康主节点并反复触发「重连 1/3」的问题；已测速的慢节点冷却锁定 3 分钟防多节点每 15 秒无休止切线，断流换线即时中止旧连接并跨重建记住坏节点
+- **原生官方 CDN 优先与快速交接**：遵循社区主流四层节点优先级，始终优先连接 B 站服务端原生返回的官方节点，跨云合成镜像退至官方节点之后、PCDN 之前作为兜底；放宽读取超时至 15 秒并精简外层重复重试，避免失效链接死卡缓冲
+- **B 站直播追帧与多格式回退**：直播新增微倍速自动追帧（`0.97×–1.05×`）与 `BEHIND_LIVE_WINDOW` 原地回正（不再整机重建播放器或频繁切换线路），同时保留 `fmp4 → ts → flv` 多格式备用链路
+<!-- release-notes:end -->
+
+> 正式版 `v1.0.54` (`versionCode = 154`) · 字节数 `55,330,547` B（`52.77 MiB`） · SHA-256 `950a71e7090822a863800e29685be12a4bc02b8ed931c188e6876a072b05a703` · JVM 单测 `288 / 288 PASS`（`CoreTest` 186 + `UpdatePolicyTest` 28 + `BiliHighBitrateStreamingTest` 16 + `CinemaMultiWindowTest` 16 + `BiliKeepAliveAndPlaybackStabilityTest` 14 + `EmbyJellyfinCompatTest` 11 + `MainlineFixesTest` 6 + `SpatialOnboardingTest` 6 + `SmbServerRootTest` 5） · 全部 15 个 `arm64-v8a` `.so` 通过 16 KiB `PT_LOAD` 对齐校验 · PICO 模拟器完成双进程连续线上 OAuth2 真续期（`1814170710 → 1814170757 → 1814170988`）与 1080P60 实播验证。
+
+1. **B 站 HD OAuth2 / Cookie 双通道保活与 Vault 同步落盘加固（`core/source/bili/BiliModels.kt` · `core/source/bili/BiliAuth.kt` · `core/source/bili/BiliClient.kt` · `core/storage/Vault.kt` · `ui/Library.kt` · `ui/Cinema.kt` · `ui/BiliProfile.kt`）**
+   - `BiliCredentials` 新增 `accessKeyExpiresSec` 持久化字段；`BiliAuth` 新增 `checkAppOAuthInfo()`（`GET /x/passport-login/oauth2/info`，支持 `61000`/`-101`/`-663`/`86000` 失效识别与老账号 `expires_in` 回填）、`refreshAppOAuthToken()`（主路径 `POST /x/passport-login/oauth2/refresh_token` + `api/v2` 非过期错误回退）、`buildBiliAppOAuthHeaders()`（统一附带持久化 `Buvid` 与设备指纹 Cookie）。
+   - 旧 Web 扫码通道新增 `Set-Cookie` 强制非空校验与 `onBeforeConfirmWebRefresh` 先同步落盘再调用 `confirm/refresh`；`Vault.save(..., commitSync = true)` 线程安全同步提交；`Library.biliFor(source)` 托管单实例替代 `Cinema.kt` 全部 5 处游离 `Bili(src)`，`BiliClient` 按 `sourceId` 加并发续期互斥锁并将非 WBI 接口与 `postAppForm()` 纳入保活与 `-101` 自愈；`BiliProfile.kt` 真实区分 `Failed` / `Expired` / `Skipped` 提示。
+2. **B 站 VOD 与直播防重连、防缓冲全链路修复（`core/source/bili/BiliCdnSelector.kt` · `core/source/bili/BiliLive.kt` · `core/source/Http.kt` · `player/ChunkedStreamEngine.kt` · `player/Media.kt` · `player/PlaybackResilience.kt` · `ui/Cinema.kt` · `BiliKeepAliveAndPlaybackStabilityTest.kt`）**
+   - `ResilientChunkedStreamEngine` 新增 `IDLE_RECOVERY_BUDGET_BYTES = 2 MiB` 解决满缓冲停读后内核 `SO_RCVBUF` 残留字节冲掉 `idleCandidate` 导致误封主节点；单 URL 流支持中途断连原地重连 1 次；`buildAttemptOrder()` 将 `excludeFirstIdx` 放队尾保底而非永久删除；`closeUpstream()` 中途关闭补调 `upstream.abort()`；`ChunkNodeHealthTracker` 区分未探明节点与已测速节点并加 `SLOW_REPROBE_INTERVAL_MS = 180s` 防多节点 15s 无限轮切；新增 `CdnHostHealthRegistry` 跨 `retry++` 重建保留坏节点黑名单。
+   - `expandDomesticUposMirrors()` 严格遵循社区四层优先级（服务端原生 Tier 1/2/3 官方节点优先，最多 3 个跨云合成镜像排在官方之后、PCDN 之前）；`AGILE_MULTI_CDN_READ_TIMEOUT_SEC` 放宽至 `15s`；新增 `ResilientStreamLoadErrorPolicy`（HTTP 403/404/410/416 零外层重试、瞬态 IO 最多 1 次 `500ms` 重试）。
+   - `BiliLive` 扩展 `BiliLivePlaySelection.fallbackUrls` 保留 `ts`/`flv` 降级线路；直播 `ExoPlayer` 启用 `DefaultLivePlaybackSpeedControl`（`0.97×–1.05×`）与 `BehindLiveWindowRecoveryTracker`（30s 内最多 3 次原地 `seekToDefaultPosition() + prepare()`），刷新直播流时清空 `triedFallbackVideoUrls`。
 
 ---
 
