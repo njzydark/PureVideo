@@ -362,6 +362,7 @@ jobs:
           echo "PR Preview APK build finished in ${ASSEMBLE_ELAPSED}s (total Gradle: ${TOTAL_ELAPSED}s)"
 
       - name: Verify PR Preview APK (Release-grade R8, non-debuggable, 16 KiB)
+        id: verify_preview
         if: github.event_name == 'pull_request'
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -456,6 +457,7 @@ jobs:
 
           APK_SIZE="$(stat -c%s "dist-pr/${OUT_NAME}")"
           SHA256="$(awk '{print $1}' dist-pr/SHA256SUMS.txt)"
+          echo "apk_name=${OUT_NAME}" >> "$GITHUB_OUTPUT"
           STEP_END="$(date +%s)"
           echo "Preview APK verification & staging finished in $((STEP_END - STEP_START))s"
           {
@@ -475,10 +477,8 @@ jobs:
         if: github.event_name == 'pull_request'
         uses: actions/upload-artifact@v7
         with:
-          name: PureVideo-pr-${{ github.event.pull_request.number }}-preview-apk
-          path: |
-            dist-pr/*.apk
-            dist-pr/SHA256SUMS.txt
+          path: dist-pr/${{ steps.verify_preview.outputs.apk_name }}
+          archive: false
           retention-days: 14
 
       - name: Clean up temporary preview signing files
