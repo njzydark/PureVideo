@@ -1,0 +1,46 @@
+{
+  "id": "youtube",
+  "name": "YouTube",
+  "version": "1.3.2",
+  "apiVersion": 1,
+  "description": "4K HDR · AV1/VP9/H.264 · 直播弹幕 · 评论与订阅互动 · 手机扫码/网页登录 · BotGuard PoToken + Media3 SABR",
+  "author": "PureVideo",
+  "accentColor": "#FF3344",
+  "icon": "play_screen",
+  "allowedDomains": [
+    "www.youtube.com",
+    "youtube.com",
+    "m.youtube.com",
+    "youtubei.googleapis.com",
+    "oauth2.googleapis.com",
+    "jnn-pa.googleapis.com",
+    "www.gstatic.com",
+    "www.google.com",
+    "accounts.google.com",
+    "googlevideo.com",
+    "ytimg.com",
+    "ggpht.com"
+  ],
+  "capabilities": {
+    "tabs": true,
+    "search": true,
+    "detail": true,
+    "channel": true,
+    "auth": true,
+    "guestBrowse": true,
+    "progressSync": true,
+    "qualitySwitch": true,
+    "leftRail": true,
+    "live": true,
+    "interactions": true,
+    "comments": true,
+    "liveChat": true,
+    "authMethods": [
+      "device_code",
+      "webview"
+    ]
+  },
+  "updateUrl": "https://raw.githubusercontent.com/njzydark/PureVideo/main/plugins/youtube/dist/youtube.pvplugin.json",
+  "entry": "plugin.js",
+  "sha256": "063e2823922f784f2b982092270c2b1eb55d794f2b76a57389f4b630a9cd5df1"
+}
