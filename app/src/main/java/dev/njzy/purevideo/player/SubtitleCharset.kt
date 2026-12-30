@@ -2,6 +2,7 @@ package dev.njzy.purevideo.player
 
 import android.net.Uri
 import androidx.media3.common.C
+import androidx.media3.common.MimeTypes
 import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
@@ -20,6 +21,25 @@ import java.nio.charset.CodingErrorAction
 object SubtitleCharset {
     private const val MAX_SUBTITLE_BYTES = 16 * 1024 * 1024
 
+    private val TEXT_SUBTITLE_EXTENSIONS = listOf(".srt", ".vtt", ".ass", ".ssa", ".ttml", ".dfxp")
+    private val TEXT_SUBTITLE_MIMES =
+        setOf(
+            MimeTypes.APPLICATION_SUBRIP,
+            MimeTypes.TEXT_VTT,
+            MimeTypes.TEXT_SSA,
+            MimeTypes.APPLICATION_TTML,
+        )
+    private val BINARY_SUBTITLE_EXTENSIONS = listOf(".sup", ".idx", ".vob")
+    private val BINARY_SUBTITLE_CODECS =
+        setOf("hdmv_pgs_subtitle", "pgssub", "pgs", "sup", "dvdsub", "vobsub")
+
+    fun isBiliSubtitleUrl(rawUrl: String): Boolean {
+        val clean = rawUrl.substringBefore('?').lowercase()
+        val host = clean.substringAfter("://", "").substringBefore('/').substringBefore(':')
+        return ("hdslb.com" in host || "bilibili.com" in host) &&
+            ("/bfs/subtitle/" in clean || "/bfs/ai_subtitle/" in clean || clean.endsWith(".json"))
+    }
+
     fun isBiliSubtitleUri(uri: Uri?): Boolean {
         val host = uri?.host.orEmpty().lowercase()
         val full = uri?.toString().orEmpty().substringBefore('?').lowercase()
@@ -27,13 +47,50 @@ object SubtitleCharset {
             ("/bfs/subtitle/" in full || "/bfs/ai_subtitle/" in full || full.endsWith(".json"))
     }
 
+    fun isBinarySubtitleUrl(rawUrl: String, mimeType: String = "", codec: String = ""): Boolean {
+        val clean = rawUrl.substringBefore('?').lowercase()
+        val normMime = mimeType.trim().lowercase()
+        val normCodec = codec.trim().lowercase()
+        return BINARY_SUBTITLE_EXTENSIONS.any { clean.endsWith(it) } ||
+            normMime == MimeTypes.APPLICATION_PGS ||
+            normMime == MimeTypes.APPLICATION_VOBSUB ||
+            normCodec in BINARY_SUBTITLE_CODECS
+    }
+
+    fun isTextSubtitleUrl(rawUrl: String, mimeType: String = "", codec: String = ""): Boolean {
+        if (rawUrl.isBlank()) return false
+        if (isBinarySubtitleUrl(rawUrl, mimeType, codec)) return false
+        if (isBiliSubtitleUrl(rawUrl)) return true
+        val normMime = mimeType.trim().lowercase()
+        if (normMime in TEXT_SUBTITLE_MIMES) return true
+        val clean = rawUrl.substringBefore('?').lowercase()
+        return TEXT_SUBTITLE_EXTENSIONS.any { clean.endsWith(it) }
+    }
+
+    fun shouldTranscodeSubtitleUrl(
+        rawUrl: String,
+        textSubtitleUris: Set<String>? = null,
+        excludedMediaUris: Set<String> = emptySet(),
+    ): Boolean {
+        if (rawUrl.isBlank()) return false
+        if (rawUrl in excludedMediaUris) return false
+        if (isBinarySubtitleUrl(rawUrl)) return false
+        if (textSubtitleUris != null) {
+            return rawUrl in textSubtitleUris || isBiliSubtitleUrl(rawUrl)
+        }
+        return isTextSubtitleUrl(rawUrl)
+    }
+
     fun isSubtitleUri(uri: Uri?): Boolean {
+        if (uri == null) return false
         if (isBiliSubtitleUri(uri)) return true
-        val path = uri?.lastPathSegment.orEmpty().lowercase()
-        val full = uri?.toString().orEmpty().substringBefore('?').lowercase()
-        return listOf(".srt", ".vtt", ".ass", ".ssa", ".sub", ".ttml").any { ext ->
-            path.endsWith(ext) || full.endsWith(ext)
-        } || "/subtitles/" in full
+        val full = uri.toString()
+        if (isBinarySubtitleUrl(full)) return false
+        val path = uri.lastPathSegment.orEmpty().lowercase()
+        val clean = full.substringBefore('?').lowercase()
+        return TEXT_SUBTITLE_EXTENSIONS.any { ext ->
+            path.endsWith(ext) || clean.endsWith(ext)
+        }
     }
 
     fun detectCharsetName(raw: ByteArray): String {
@@ -256,13 +313,17 @@ object SubtitleCharset {
 }
 
 /**
- * Transparent Media3 DataSource decorator: passes video/audio streams straight through with zero
- * overhead, while auto-transcoding non-UTF-8 external subtitle streams (GBK/Big5/UTF-16/Shift_JIS)
- * into clean UTF-8 and converting Bilibili BCC JSON subtitles into standard WebVTT on open.
+ * Transparent Media3 DataSource decorator: passes video/audio and binary PGS (`.sup`) streams
+ * straight through with zero overhead, while auto-transcoding ONLY explicit text subtitle URIs
+ * (`.srt`/`.vtt`/`.ass`/`.ssa`/`.ttml` and Bilibili BCC JSON) into clean UTF-8 on open.
  */
 class SubtitleTranscodingDataSource(
     private val upstream: DataSource,
     private val subtitleUpstream: DataSource = upstream,
+    private val textSubtitleUris: Set<String>? = null,
+    private val excludedMediaUris: Set<String> = emptySet(),
+    private val cachedSubtitleLookup: ((uri: String) -> ByteArray?)? = null,
+    private val onTextSubtitleLoaded: ((uri: String, utf8Bytes: ByteArray) -> Unit)? = null,
 ) : BaseDataSource(true) {
     private var transcoded: ByteArray? = null
     private var pos = 0
@@ -271,25 +332,45 @@ class SubtitleTranscodingDataSource(
     private var passThrough = false
     private var opened = false
 
+    private fun shouldTranscode(uri: Uri?): Boolean {
+        if (uri == null) return false
+        return SubtitleCharset.shouldTranscodeSubtitleUrl(
+            rawUrl = uri.toString(),
+            textSubtitleUris = textSubtitleUris,
+            excludedMediaUris = excludedMediaUris,
+        )
+    }
+
     override fun open(dataSpec: DataSpec): Long {
         activeUri = dataSpec.uri
-        if (!SubtitleCharset.isSubtitleUri(dataSpec.uri)) {
+        if (!shouldTranscode(dataSpec.uri)) {
             passThrough = true
             opened = true
             return upstream.open(dataSpec)
         }
         passThrough = false
         transferInitializing(dataSpec)
-        val fullSpec =
-            dataSpec.buildUpon().setPosition(0L).setLength(C.LENGTH_UNSET.toLong()).build()
-        val raw = SubtitleCharset.readAllBounded(subtitleUpstream, fullSpec)
-        val utf8Raw = SubtitleCharset.transcodeToUtf8(raw)
+        val uriStr = dataSpec.uri.toString()
+        val cached = cachedSubtitleLookup?.invoke(uriStr)
         val utf8 =
-            if (SubtitleCharset.isBiliSubtitleUri(dataSpec.uri)) {
-                val vtt = convertBiliBccJsonToWebVtt(String(utf8Raw, Charsets.UTF_8))
-                vtt?.toByteArray(Charsets.UTF_8) ?: utf8Raw
+            if (cached != null && cached.isNotEmpty()) {
+                cached
             } else {
-                utf8Raw
+                val fullSpec =
+                    dataSpec.buildUpon().setPosition(0L).setLength(C.LENGTH_UNSET.toLong()).build()
+                val raw = SubtitleCharset.readAllBounded(subtitleUpstream, fullSpec)
+                val utf8Raw = SubtitleCharset.transcodeToUtf8(raw)
+                val converted =
+                    if (SubtitleCharset.isBiliSubtitleUri(dataSpec.uri)) {
+                        val vtt = convertBiliBccJsonToWebVtt(String(utf8Raw, Charsets.UTF_8))
+                        vtt?.toByteArray(Charsets.UTF_8) ?: utf8Raw
+                    } else {
+                        utf8Raw
+                    }
+                if (converted.isNotEmpty()) {
+                    onTextSubtitleLoaded?.invoke(uriStr, converted)
+                }
+                converted
             }
         val start = dataSpec.position.coerceIn(0L, utf8.size.toLong()).toInt()
         val avail = utf8.size - start

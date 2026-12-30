@@ -17,6 +17,7 @@ import dev.njzy.purevideo.core.source.*
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicInteger
 import okhttp3.Call
+import okhttp3.HttpUrl
 import okhttp3.Request
 
 class SpeedTransferListener(private val meter: TransferSpeedMeter) : TransferListener {
@@ -63,6 +64,7 @@ fun refreshPlaybackTarget(
                 audio = fresh.audio,
                 titles = current.titles,
                 title = current.title,
+                session = fresh.session,
                 externalSubs = fresh.externalSubs,
                 episodeQueue = current.episodeQueue.ifEmpty { fresh.episodeQueue },
                 seriesSeasons = current.seriesSeasons.ifEmpty { fresh.seriesSeasons },
@@ -79,6 +81,7 @@ fun refreshPlaybackTarget(
                 audio = current.audio,
                 titles = current.titles,
                 title = current.title,
+                session = current.session,
                 videoOptions = current.videoOptions,
                 audioOptions = current.audioOptions,
                 selectedVideoQn = current.selectedVideoQn,
@@ -166,6 +169,37 @@ private class BluRayReaders : TsPayloadReader.Factory {
         }
 }
 
+data class SubtitleHttpClientConfig(
+    val allowedOriginUrls: List<HttpUrl>,
+    val headers: Map<String, String>,
+)
+
+/**
+ * Pure JVM subtitle HTTP client config isolating Emby / Jellyfin / WebDAV external subtitle
+ * credentials from the primary video stream's `effectiveHeaders` (so a cross-origin CDN's
+ * `Authorization`/`Cookie`/`RequiredHttpHeaders` never leak into Emby subtitle requests or
+ * cause Emby 401), while keeping Bilibili `Referer`/`Origin`/`User-Agent` headers untouched.
+ */
+fun resolveSubtitleClientConfig(
+    source: SourceInstance,
+    effectiveHeaders: Map<String, String>,
+    parsedAllowedUrls: List<HttpUrl>,
+    appVersion: String = pureVideoAppVersion,
+): SubtitleHttpClientConfig {
+    if (source.isMediaServer || source.kind == Kind.DAV) {
+        val rootHttp =
+            source.root.takeIf { it.isNotBlank() }?.let { runCatching { safe(it) }.getOrNull() }
+        return SubtitleHttpClientConfig(
+            allowedOriginUrls = listOfNotNull(rootHttp),
+            headers = source.headersForUrl(rootHttp, appVersion = appVersion),
+        )
+    }
+    return SubtitleHttpClientConfig(
+        allowedOriginUrls = parsedAllowedUrls,
+        headers = effectiveHeaders,
+    )
+}
+
 fun media(
     ctx: Context,
     t: PlaybackTarget,
@@ -196,6 +230,9 @@ fun media(
         t.url.startsWith("file:", ignoreCase = true) ||
             t.url.startsWith("/") ||
             t.url.startsWith("content:", ignoreCase = true)
+    val sourceRootHttp =
+        t.source.root.takeIf { it.isNotBlank() }?.let { runCatching { safe(it) }.getOrNull() }
+    val primaryHttp = runCatching { safe(t.url) }.getOrNull()
     val allTargetUrls =
         buildList {
             if (t.url.isNotBlank()) add(t.url)
@@ -203,6 +240,14 @@ fun media(
             addAll(t.videoUrls)
             addAll(t.audioUrls)
             t.videoSegments.forEach { addAll(it) }
+            t.externalSubs.forEach { ext ->
+                val parsed = runCatching { safe(ext.url) }.getOrNull()
+                val sameOrigin =
+                    parsed != null &&
+                        ((sourceRootHttp != null && parsed.same(sourceRootHttp)) ||
+                            (primaryHttp != null && parsed.same(primaryHttp)))
+                if (sameOrigin) add(ext.url)
+            }
         }
     val parsedAllowedUrls =
         allTargetUrls.mapNotNull { u -> runCatching { safe(u) }.getOrNull() }
@@ -211,7 +256,7 @@ fun media(
             isLocalFile -> emptyMap()
             t.source.isMediaServer || t.source.kind == Kind.DAV -> {
                 val base =
-                    t.source.headersForUrl(runCatching { safe(t.url) }.getOrNull())
+                    t.source.headersForUrl(primaryHttp)
                 base + t.headers
             }
             else -> t.headers
@@ -342,11 +387,121 @@ fun media(
                 }
             else -> DefaultDataSource.Factory(ctx, http)
         }
+    val subtitleClientCfg =
+        resolveSubtitleClientConfig(
+            source = t.source,
+            effectiveHeaders = effectiveHeaders,
+            parsedAllowedUrls = parsedAllowedUrls,
+        )
+    val subtitleScoped =
+        if (isLocalFile) {
+            client
+        } else {
+            buildSubtitleScopedHttpClient(
+                base = client,
+                source = t.source,
+                allowedOriginUrls = subtitleClientCfg.allowedOriginUrls,
+                hasInitialAuthHeaders = subtitleClientCfg.headers.isNotEmpty(),
+            )
+        }
+    val subtitleHttp =
+        OkHttpDataSource.Factory(subtitleScoped)
+            .setDefaultRequestProperties(subtitleClientCfg.headers)
+    val subRawFactory: DataSource.Factory =
+        when {
+            t.source.kind == Kind.SMB -> DataSource.Factory { SmbDataSource(t.source) }
+            else -> DefaultDataSource.Factory(ctx, subtitleHttp)
+        }
+    val mainMediaUris =
+        buildSet {
+            if (t.url.isNotBlank()) add(t.url)
+            if (t.audio.isNotBlank()) add(t.audio)
+            addAll(t.videoUrls)
+            addAll(t.audioUrls)
+            t.videoSegments.forEach { addAll(it) }
+        }
+    val textSubtitleUris =
+        buildSet {
+            t.externalSubs.forEach { ext ->
+                if (SubtitleCharset.isTextSubtitleUrl(ext.url, ext.mimeType, ext.codec)) {
+                    add(ext.url)
+                }
+            }
+            if (t.source.caps.files) {
+                t.item.subs.forEach { u ->
+                    if (SubtitleCharset.isTextSubtitleUrl(u)) {
+                        add(u)
+                    }
+                }
+            }
+            removeAll(mainMediaUris)
+        }
+    val binarySubtitleUris =
+        buildSet {
+            t.externalSubs.forEach { ext ->
+                if (SubtitleCharset.isBinarySubtitleUrl(ext.url, ext.mimeType, ext.codec)) {
+                    add(ext.url)
+                }
+            }
+            if (t.source.caps.files) {
+                t.item.subs.forEach { u ->
+                    if (SubtitleCharset.isBinarySubtitleUrl(u)) {
+                        add(u)
+                    }
+                }
+            }
+            removeAll(mainMediaUris)
+        }
+    val sourceIdForSubCache = t.source.id
     val ds =
         DataSource.Factory {
             val mainDs = rawFactory.createDataSource()
-            val subDs = if (useResilientChunked) http.createDataSource() else mainDs
-            SubtitleTranscodingDataSource(upstream = mainDs, subtitleUpstream = subDs)
+            val subDs = subRawFactory.createDataSource()
+            val routingMainDs =
+                if (binarySubtitleUris.isEmpty()) {
+                    mainDs
+                } else {
+                    object : DataSource {
+                        private var active: DataSource = mainDs
+
+                        override fun addTransferListener(transferListener: TransferListener) {
+                            mainDs.addTransferListener(transferListener)
+                            subDs.addTransferListener(transferListener)
+                        }
+
+                        override fun open(dataSpec: DataSpec): Long {
+                            active = if (dataSpec.uri.toString() in binarySubtitleUris) subDs else mainDs
+                            return active.open(dataSpec)
+                        }
+
+                        override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+                            active.read(buffer, offset, length)
+
+                        override fun getUri(): Uri? = active.uri
+
+                        override fun getResponseHeaders(): Map<String, List<String>> = active.responseHeaders
+
+                        override fun close() {
+                            active.close()
+                        }
+                    }
+                }
+            SubtitleTranscodingDataSource(
+                upstream = routingMainDs,
+                subtitleUpstream = subDs,
+                textSubtitleUris = textSubtitleUris,
+                excludedMediaUris = mainMediaUris,
+                cachedSubtitleLookup = { uri ->
+                    ExternalSubtitleFetchCache.get(sourceIdForSubCache, uri)
+                },
+                onTextSubtitleLoaded = { uri, utf8 ->
+                    ExternalSubtitleFetchCache.put(sourceIdForSubCache, uri, utf8)
+                    val lower = uri.substringBefore('?').lowercase()
+                    if (lower.endsWith(".ass") || lower.endsWith(".ssa")) {
+                        assSession?.registerExternalScript(uri, utf8)
+                    }
+                },
+            )
         }
     val builder = MediaItem.Builder().setUri(t.url)
 

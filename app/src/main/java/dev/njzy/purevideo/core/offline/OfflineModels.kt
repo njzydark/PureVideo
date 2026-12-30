@@ -4,8 +4,38 @@ import dev.njzy.purevideo.core.model.ExternalSubtitle
 import dev.njzy.purevideo.core.model.VideoColorHint
 import java.io.File
 import java.io.FileOutputStream
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+
+private val SENSITIVE_OFFLINE_QUERY_PARAMS =
+    setOf("api_key", "apikey", "playsessionid", "x-emby-token", "x-mediabrowser-token")
+
+/**
+ * Strips sensitive Emby / Jellyfin query parameters (`api_key`, `apikey`, `PlaySessionId`,
+ * `X-Emby-Token`) and any embedded `user:pass@` userinfo before persisting remote URLs into
+ * external storage (`offline/<taskId>/index.json`). Leaves clean/non-HTTP URLs untouched.
+ */
+fun stripSensitiveUrlQueryParams(rawUrl: String): String {
+    if (rawUrl.isBlank()) return rawUrl
+    if (
+        !rawUrl.startsWith("http://", ignoreCase = true) &&
+            !rawUrl.startsWith("https://", ignoreCase = true)
+    ) {
+        return rawUrl
+    }
+    val parsed = rawUrl.toHttpUrlOrNull() ?: return rawUrl
+    val hasUserInfo = parsed.username.isNotEmpty() || parsed.password.isNotEmpty()
+    val sensitiveNames =
+        parsed.queryParameterNames.filter { it.lowercase() in SENSITIVE_OFFLINE_QUERY_PARAMS }
+    if (!hasUserInfo && sensitiveNames.isEmpty()) return rawUrl
+    val builder = parsed.newBuilder()
+    if (hasUserInfo) {
+        builder.username("").password("")
+    }
+    sensitiveNames.forEach { name -> builder.removeAllQueryParameters(name) }
+    return builder.build().toString()
+}
 
 enum class OfflineStatus {
     QUEUED,
@@ -132,13 +162,13 @@ object OfflineIndexStore {
         j.put("mediaExt", task.mediaExt)
         j.put("mediaFileName", task.mediaFileName)
         j.put("posterFileName", task.posterFileName)
-        j.put("remoteUrl", task.remoteUrl)
-        j.put("remotePosterUrl", task.remotePosterUrl)
+        j.put("remoteUrl", stripSensitiveUrlQueryParams(task.remoteUrl))
+        j.put("remotePosterUrl", stripSensitiveUrlQueryParams(task.remotePosterUrl))
         val rSubs = JSONArray()
         task.remoteSubs.forEach { s ->
             rSubs.put(
                 JSONObject()
-                    .put("url", s.url)
+                    .put("url", stripSensitiveUrlQueryParams(s.url))
                     .put("label", s.label)
                     .put("language", s.language)
                     .put("mimeType", s.mimeType)

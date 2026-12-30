@@ -133,7 +133,8 @@ class Disc(ctx: Context, val target: PlaybackTarget) : Closeable {
 
     fun bytesPerSec(): Long = remote?.bytesPerSec() ?: smb?.bytesPerSec() ?: 0L
 
-    fun totalBytesRead(): Long = remote?.totalBytesRead() ?: 0L
+    fun totalBytesRead(): Long =
+        resolveDiscTotalBytesRead(remote?.totalBytesRead(), smb?.totalBytesRead())
 
     fun clearRedirectCache() {
         remote?.clearRedirectCache()
@@ -344,14 +345,77 @@ object PrewarmedMvcRegistry {
     fun activeCount(): Int = delegate.activeCount()
 }
 
-fun resolveDisc(ctx: Context, t: PlaybackTarget): PlaybackTarget {
-    if (t.source.kind == Kind.BILI) return t
+private val KNOWN_NON_DISC_CONTAINERS =
+    setOf(
+        "mkv", "matroska", "mp4", "m4v", "mov", "ts", "mpegts", "m2ts", "mts",
+        "webm", "avi", "flv", "wmv", "asf", "mpg", "mpeg", "3gp", "ogv", "ogg",
+        "m3u8", "hls", "mpd", "dash", "rmvb", "rm",
+    )
+
+private val EXPLICIT_DISC_CONTAINERS = setOf("iso", "bluray", "bdmv", "dvd", "udf")
+
+internal fun resolveDiscTotalBytesRead(remoteBytes: Long?, smbBytes: Long?): Long =
+    remoteBytes ?: smbBytes ?: 0L
+
+/**
+ * Pure JVM decision gate for UDF Blu-ray disc probing:
+ * For Emby / Jellyfin (`isMediaServer`), probes ONLY when `item.iso == true`, URL path ends with
+ * `.iso`, or container metadata explicitly identifies disc / unknown disc media (`iso`/`bluray`/
+ * `bdmv`, non-HLS). Known streaming containers (`mkv`/`mp4`/`mov`/`ts`/`m2ts`/`webm`/`avi`/`flv`/
+ * `m3u8`, etc.) skip UDF probing with strictly 0 HTTP requests.
+ */
+fun shouldProbeDiscUdf(t: PlaybackTarget): Boolean {
+    if (t.source.kind == Kind.BILI || t.isLive) return false
+    val cleanPath = t.url.substringBefore('?').lowercase()
+    if (cleanPath.endsWith(".m3u8")) return false
+    if (t.item.iso || cleanPath.endsWith(".iso")) return true
+
+    if (t.source.isMediaServer) {
+        val rawContainer = t.item.versionSpec?.container?.trim()?.lowercase().orEmpty()
+        val containerTokens =
+            rawContainer.split(',', ';', ' ').map { it.trim() }.filter { it.isNotEmpty() }
+        val urlExt = cleanPath.substringAfterLast('/', "").substringAfterLast('.', "")
+        val pathExt =
+            t.item.versionSpec?.path?.substringBefore('?')?.substringAfterLast('/', "")
+                ?.substringAfterLast('.', "")?.trim()?.lowercase().orEmpty()
+        val nameExt =
+            t.item.name.substringAfterLast('/', "").substringAfterLast('.', "").trim().lowercase()
+
+        if (
+            containerTokens.any { it in KNOWN_NON_DISC_CONTAINERS } ||
+                urlExt in KNOWN_NON_DISC_CONTAINERS ||
+                pathExt in KNOWN_NON_DISC_CONTAINERS ||
+                nameExt in KNOWN_NON_DISC_CONTAINERS
+        ) {
+            return false
+        }
+        return containerTokens.any { it in EXPLICIT_DISC_CONTAINERS } ||
+            pathExt in EXPLICIT_DISC_CONTAINERS ||
+            rawContainer == "unknown" ||
+            t.item.tags.any { it.equals("BD ISO", ignoreCase = true) }
+    }
+
+    return t.source.kind == Kind.LINK
+}
+
+fun resolveDisc(ctx: Context, t: PlaybackTarget): PlaybackTarget =
+    resolveDiscInternal(
+        t = t,
+        blockSourceOpener = { target -> openMvcBlockSource(ctx, target) },
+        legacyInspector = { target -> Disc(ctx, target).use { d -> d.inspect() } },
+    )
+
+internal fun resolveDiscInternal(
+    t: PlaybackTarget,
+    blockSourceOpener: (PlaybackTarget) -> MvcBlockSource,
+    legacyInspector: (PlaybackTarget) -> List<Title> = { emptyList() },
+): PlaybackTarget {
+    if (!shouldProbeDiscUdf(t)) return t
     val known = t.item.iso || t.url.substringBefore('?').endsWith(".iso", true)
-    if (!known && t.source.kind != Kind.LINK && !t.source.isMediaServer) return t
 
     val startNs = System.nanoTime()
     // Probe UDF signature on extensionless URLs using the same 64-bit block source
-    val src = openMvcBlockSource(ctx, t)
+    val src = blockSourceOpener(t)
     val isUdf =
         if (known) true
         else {
@@ -420,7 +484,7 @@ fun resolveDisc(ctx: Context, t: PlaybackTarget): PlaybackTarget {
 
     val titles =
         mvcTitles.ifEmpty {
-            Disc(ctx, t).use { d -> d.inspect() }
+            legacyInspector(t)
         }
     return PlaybackTarget(
         t.source,
@@ -429,6 +493,7 @@ fun resolveDisc(ctx: Context, t: PlaybackTarget): PlaybackTarget {
         t.headers,
         titles = titles,
         title = titles.first(),
+        session = t.session,
         externalSubs = t.externalSubs,
         episodeQueue = t.episodeQueue,
         prewarmToken = prewarmToken,
