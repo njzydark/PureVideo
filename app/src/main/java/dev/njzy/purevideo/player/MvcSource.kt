@@ -40,8 +40,13 @@ class AuthReaderMvcBlockSource(
     @Volatile var lastIoError: String? = null
         private set
 
-    constructor(url: String, headers: Map<String, String>, knownSize: Long = -1L) : this(
-        AuthReader(url, headers),
+    constructor(
+        url: String,
+        headers: Map<String, String>,
+        knownSize: Long = -1L,
+        disablePrefetch: Boolean = false,
+    ) : this(
+        AuthReader(url, headers, disablePrefetch),
         knownSize,
     )
 
@@ -159,7 +164,11 @@ class SafMvcBlockSource(private val pfd: ParcelFileDescriptor) : MvcBlockSource 
     }
 }
 
-fun openMvcBlockSource(ctx: Context, target: PlaybackTarget): MvcBlockSource {
+fun openMvcBlockSource(
+    ctx: Context,
+    target: PlaybackTarget,
+    disablePrefetch: Boolean = false,
+): MvcBlockSource {
     val u = target.url
     return when {
         u.startsWith("content:", ignoreCase = true) -> {
@@ -181,7 +190,12 @@ fun openMvcBlockSource(ctx: Context, target: PlaybackTarget): MvcBlockSource {
                 } else {
                     target.headers
                 }
-            AuthReaderMvcBlockSource(u, effectiveHeaders, target.item.size.takeIf { it > 0L } ?: -1L)
+            AuthReaderMvcBlockSource(
+                url = u,
+                headers = effectiveHeaders,
+                knownSize = target.item.size.takeIf { it > 0L } ?: -1L,
+                disablePrefetch = disablePrefetch,
+            )
         }
     }
 }
