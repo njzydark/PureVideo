@@ -19,6 +19,8 @@ import dev.njzy.purevideo.ui.GESTURE_SCRUB_CANCEL_ENTER_UPWARD_DP
 import dev.njzy.purevideo.ui.GESTURE_SCRUB_CANCEL_EXIT_UPWARD_DP
 import dev.njzy.purevideo.ui.GESTURE_VERTICAL_CANCEL_TAP_DP
 import dev.njzy.purevideo.ui.GESTURE_WINDOW_FOCUS_LOSS_DEBOUNCE_MS
+import dev.njzy.purevideo.ui.GestureDemoCapsuleKind
+import dev.njzy.purevideo.ui.GestureDemoMode
 import dev.njzy.purevideo.ui.GestureHudAnchor
 import dev.njzy.purevideo.ui.GestureHudAvoidance
 import dev.njzy.purevideo.ui.GestureInputChannel
@@ -36,11 +38,16 @@ import dev.njzy.purevideo.ui.SpatialSoundKind
 import dev.njzy.purevideo.ui.classifyScreenPointerFrame
 import dev.njzy.purevideo.ui.computeFittedVideoRect
 import dev.njzy.purevideo.ui.computePlayerAugmentOffsets
+import dev.njzy.purevideo.ui.evaluateGestureDemoFrame
+import dev.njzy.purevideo.ui.formatGestureDemoSpeedStatus
 import dev.njzy.purevideo.ui.formatGestureSettingsSummary
 import dev.njzy.purevideo.ui.formatGestureSpeedLabel
 import dev.njzy.purevideo.ui.formatSpatialScrubDelta
 import dev.njzy.purevideo.ui.generateSpatialSoundPcm
 import dev.njzy.purevideo.ui.mapSpatialScrubDeltaMs
+import dev.njzy.purevideo.ui.resolveGestureDemoCapsuleOffsetYDp
+import dev.njzy.purevideo.ui.resolveGestureDemoCycleDurationMs
+import dev.njzy.purevideo.ui.resolveGestureDemoDisabledLabel
 import dev.njzy.purevideo.ui.resolveGestureHudPlacement
 import dev.njzy.purevideo.ui.resolveOnScreenDanmakuAlphaMultiplier
 import dev.njzy.purevideo.ui.resolveSpatialGestureCapabilities
@@ -1085,5 +1092,180 @@ class SpatialScreenGesturesTest {
             "双击暂停 · 2.0× 长按 · 水平滑动 · 银幕下方",
             formatGestureSettingsSummary(GestureHudPosition.BELOW_SCREEN, true, 2.0f, true),
         )
+    }
+
+    @Test
+    fun gestureDemoFrame_doubleTap_coversTapsPauseResumeAndDisabled() {
+        // Approach: playing smoothly with visible open pinch halo
+        val intro = evaluateGestureDemoFrame(GestureDemoMode.DOUBLE_TAP, 0.04f)
+        assertTrue(intro.enabled)
+        assertTrue(intro.cursorVisible)
+        assertTrue(intro.screenPlaying)
+        assertEquals(1f, intro.screenMotionSpeed, 0.001f)
+        assertEquals(GestureDemoCapsuleKind.NONE, intro.capsuleKind)
+        assertEquals(0f, intro.pinchAmount, 0.001f)
+
+        // First & second taps contract pinch ring and emit concentric ripples
+        val tap1 = evaluateGestureDemoFrame(GestureDemoMode.DOUBLE_TAP, 0.115f)
+        val tap2 = evaluateGestureDemoFrame(GestureDemoMode.DOUBLE_TAP, 0.195f)
+        assertTrue("Tap 1 should pinch", tap1.pinchAmount > 0.6f)
+        assertTrue("Tap 1 should emit ripple", tap1.rippleAlpha > 0.2f)
+        assertTrue("Tap 2 should pinch", tap2.pinchAmount > 0.6f)
+        assertTrue("Tap 2 should emit ripple", tap2.rippleAlpha > 0.2f)
+
+        // Paused phase: screen frozen + "已暂停" capsule visible, flow phase remains completely frozen
+        val pausedEarly = evaluateGestureDemoFrame(GestureDemoMode.DOUBLE_TAP, 0.30f)
+        val pausedLate = evaluateGestureDemoFrame(GestureDemoMode.DOUBLE_TAP, 0.45f)
+        assertFalse(pausedEarly.screenPlaying)
+        assertEquals(0f, pausedEarly.screenMotionSpeed, 0.001f)
+        assertEquals(GestureDemoCapsuleKind.PAUSED, pausedEarly.capsuleKind)
+        assertEquals("已暂停", pausedEarly.capsuleText)
+        assertEquals(1f, pausedEarly.capsuleAlpha, 0.001f)
+        assertEquals(pausedEarly.screenFlowPhase, pausedLate.screenFlowPhase, 0.0001f)
+        assertTrue(pausedEarly.screenDimFactor > 0.15f)
+
+        // Resume double-tap pulses then resumes playing with "继续播放" capsule
+        val resumeTap = evaluateGestureDemoFrame(GestureDemoMode.DOUBLE_TAP, 0.655f)
+        assertTrue(resumeTap.pinchAmount > 0.6f)
+        val resumed = evaluateGestureDemoFrame(GestureDemoMode.DOUBLE_TAP, 0.80f)
+        assertTrue(resumed.screenPlaying)
+        assertEquals(1f, resumed.screenMotionSpeed, 0.001f)
+        assertEquals(GestureDemoCapsuleKind.PLAYING, resumed.capsuleKind)
+        assertEquals("继续播放", resumed.capsuleText)
+        assertEquals(1f, resumed.capsuleAlpha, 0.001f)
+
+        // Seamless loop wrap: flow phase maps [0 -> 1]
+        val startWrap = evaluateGestureDemoFrame(GestureDemoMode.DOUBLE_TAP, 0f)
+        val endWrap = evaluateGestureDemoFrame(GestureDemoMode.DOUBLE_TAP, 1f)
+        assertEquals(0f, startWrap.screenFlowPhase, 0.0001f)
+        assertEquals(1f, endWrap.screenFlowPhase, 0.0001f)
+
+        // Disabled state gently dims screen and renders "双击已关闭"
+        val disabled = evaluateGestureDemoFrame(GestureDemoMode.DOUBLE_TAP, 0.40f, doubleTapEnabled = false)
+        assertFalse(disabled.enabled)
+        assertFalse(disabled.cursorVisible)
+        assertFalse(disabled.screenPlaying)
+        assertTrue(disabled.screenDimFactor >= 0.5f)
+        assertEquals(GestureDemoCapsuleKind.DISABLED, disabled.capsuleKind)
+        assertEquals("双击已关闭", disabled.capsuleText)
+        assertEquals(1f, disabled.capsuleAlpha, 0.001f)
+    }
+
+    @Test
+    fun gestureDemoFrame_longPress_coversArmingArcBoostSpeedsReboundAndDisabled() {
+        // 0.15..0.35 arming phase fills clockwise charge arc and displays arming capsule
+        val armEarly = evaluateGestureDemoFrame(GestureDemoMode.LONG_PRESS, 0.19f, longPressSpeed = 2.0f)
+        val armMid = evaluateGestureDemoFrame(GestureDemoMode.LONG_PRESS, 0.25f, longPressSpeed = 2.0f)
+        val armLate = evaluateGestureDemoFrame(GestureDemoMode.LONG_PRESS, 0.33f, longPressSpeed = 2.0f)
+        assertEquals(1f, armMid.pinchAmount, 0.001f)
+        assertTrue(armEarly.chargeArcProgress < armMid.chargeArcProgress)
+        assertTrue(armMid.chargeArcProgress < armLate.chargeArcProgress)
+        assertEquals(GestureDemoCapsuleKind.SPEED_ARMING, armMid.capsuleKind)
+        assertTrue(armMid.capsuleArmingProgress in 0.35f..0.65f)
+        assertEquals("2.0×", armMid.capsuleSpeedLabel)
+        assertEquals(1f, armMid.screenMotionSpeed, 0.001f)
+
+        // Locked boost phase responds live to 1.5x / 2.0x / 3.0x speed selection
+        val boost15 = evaluateGestureDemoFrame(GestureDemoMode.LONG_PRESS, 0.55f, longPressSpeed = 1.5f)
+        val boost20 = evaluateGestureDemoFrame(GestureDemoMode.LONG_PRESS, 0.55f, longPressSpeed = 2.0f)
+        val boost30 = evaluateGestureDemoFrame(GestureDemoMode.LONG_PRESS, 0.55f, longPressSpeed = 3.0f)
+        assertEquals(GestureDemoCapsuleKind.SPEED_ACTIVE, boost15.capsuleKind)
+        assertEquals("1.5× 倍速中", boost15.capsuleText)
+        assertEquals(1.5f, boost15.screenMotionSpeed, 0.001f)
+        assertEquals("2.0× 倍速中", boost20.capsuleText)
+        assertEquals(2.0f, boost20.screenMotionSpeed, 0.001f)
+        assertEquals("3.0× 倍速中", boost30.capsuleText)
+        assertEquals(3.0f, boost30.screenMotionSpeed, 0.001f)
+        assertTrue("Active boost should illuminate breathing glow", boost20.activeGlow >= 0.55f)
+        assertTrue("3.0x flow phase should cover more total cycles than 1.5x", boost30.screenFlowPhase > boost15.screenFlowPhase)
+
+        // Smooth release rebound returns pinch & motion speed to normal 1x
+        val releasing = evaluateGestureDemoFrame(GestureDemoMode.LONG_PRESS, 0.84f, longPressSpeed = 2.0f)
+        assertTrue(releasing.pinchAmount in 0.05f..0.95f)
+        assertTrue(releasing.screenMotionSpeed in 1.05f..1.95f)
+        val calm = evaluateGestureDemoFrame(GestureDemoMode.LONG_PRESS, 0.95f, longPressSpeed = 2.0f)
+        assertEquals(0f, calm.pinchAmount, 0.001f)
+        assertEquals(1f, calm.screenMotionSpeed, 0.001f)
+        assertEquals(GestureDemoCapsuleKind.NONE, calm.capsuleKind)
+
+        // Disabled (0f) dims stage and displays "长按已关闭"; non-finite falls back safely to 2.0x
+        val disabled = evaluateGestureDemoFrame(GestureDemoMode.LONG_PRESS, 0.55f, longPressSpeed = 0f)
+        assertFalse(disabled.enabled)
+        assertFalse(disabled.cursorVisible)
+        assertEquals(GestureDemoCapsuleKind.DISABLED, disabled.capsuleKind)
+        assertEquals("长按已关闭", disabled.capsuleText)
+        assertEquals("长按已关闭", formatGestureDemoSpeedStatus(0f))
+        assertEquals("2.0× 倍速中", formatGestureDemoSpeedStatus(Float.NaN))
+    }
+
+    @Test
+    fun gestureDemoFrame_horizontalScrub_coversDragTrailMiniBarConfirmAndDisabled() {
+        val beforeDrag = evaluateGestureDemoFrame(GestureDemoMode.HORIZONTAL_SCRUB, 0.12f)
+        val midDrag = evaluateGestureDemoFrame(GestureDemoMode.HORIZONTAL_SCRUB, 0.38f)
+        val endHold = evaluateGestureDemoFrame(GestureDemoMode.HORIZONTAL_SCRUB, 0.66f)
+        val releaseConfirm = evaluateGestureDemoFrame(GestureDemoMode.HORIZONTAL_SCRUB, 0.76f)
+
+        // Cursor slides smoothly left -> right with luminous drag trail
+        assertTrue(beforeDrag.cursorXNorm < midDrag.cursorXNorm)
+        assertTrue(midDrag.cursorXNorm < endHold.cursorXNorm)
+        assertTrue("Drag trail should glow during scrub", midDrag.dragTrailAlpha > 0.7f)
+
+        // Mini progress bar tracks origin anchor, advancing target fraction, and "+00:25" live delta
+        assertEquals(GestureDemoCapsuleKind.SCRUB_PREVIEW, midDrag.capsuleKind)
+        assertEquals(GestureDemoCapsuleKind.SCRUB_PREVIEW, endHold.capsuleKind)
+        assertTrue(midDrag.scrubTargetFraction > midDrag.scrubOriginFraction)
+        assertTrue(endHold.scrubTargetFraction > midDrag.scrubTargetFraction)
+        assertTrue(midDrag.scrubDeltaMs in 1_000L..24_000L)
+        assertEquals(25_000L, endHold.scrubDeltaMs)
+        assertEquals("+00:25", endHold.scrubDeltaText)
+        assertEquals(endHold.scrubOriginMs + 25_000L, endHold.scrubTargetMs)
+
+        // Release emits subtle confirm ripple
+        assertTrue("Release should emit confirm ripple", releaseConfirm.rippleAlpha > 0.2f)
+        assertTrue(releaseConfirm.pinchAmount < 1f)
+
+        // Disabled horizontal scrub dims stage and shows "滑动已关闭"
+        val disabled =
+            evaluateGestureDemoFrame(
+                GestureDemoMode.HORIZONTAL_SCRUB,
+                0.50f,
+                horizontalScrubEnabled = false,
+            )
+        assertFalse(disabled.enabled)
+        assertFalse(disabled.cursorVisible)
+        assertEquals(GestureDemoCapsuleKind.DISABLED, disabled.capsuleKind)
+        assertEquals("滑动已关闭", disabled.capsuleText)
+
+        // Non-finite progress is safely clamped without crashing
+        val nanFrame = evaluateGestureDemoFrame(GestureDemoMode.HORIZONTAL_SCRUB, Float.NaN)
+        assertEquals(0f, nanFrame.progress, 0.0001f)
+    }
+
+    @Test
+    fun gestureDemoCapsulePlacement_syncsWithHudPositionAndKeepsDisabledCentered() {
+        val above = resolveGestureDemoCapsuleOffsetYDp(GestureHudPosition.ABOVE_SCREEN, GestureDemoCapsuleKind.SPEED_ACTIVE)
+        val center = resolveGestureDemoCapsuleOffsetYDp(GestureHudPosition.CENTER_SCREEN, GestureDemoCapsuleKind.SPEED_ACTIVE)
+        val below = resolveGestureDemoCapsuleOffsetYDp(GestureHudPosition.BELOW_SCREEN, GestureDemoCapsuleKind.SPEED_ACTIVE)
+
+        assertTrue("ABOVE_SCREEN should offset above mini screen", above < -40f)
+        assertEquals(0f, center, 0.001f)
+        assertTrue("BELOW_SCREEN should offset below mini screen", below > 40f)
+        assertEquals(-above, below, 0.001f)
+
+        // Disabled status pill always stays centered over dimmed mini screen
+        GestureHudPosition.entries.forEach { pos ->
+            assertEquals(
+                0f,
+                resolveGestureDemoCapsuleOffsetYDp(pos, GestureDemoCapsuleKind.DISABLED),
+                0.001f,
+            )
+        }
+
+        // All modes expose positive finite cycle durations and non-blank labels
+        GestureDemoMode.entries.forEach { mode ->
+            assertTrue(resolveGestureDemoCycleDurationMs(mode) in 2500..5000)
+            assertTrue(mode.label.isNotBlank())
+            assertTrue(resolveGestureDemoDisabledLabel(mode).endsWith("已关闭"))
+        }
     }
 }
