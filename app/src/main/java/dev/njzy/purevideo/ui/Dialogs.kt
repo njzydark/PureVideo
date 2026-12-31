@@ -1552,12 +1552,24 @@ internal fun embyCollectionTypeLabel(collectionType: String): String =
 
 @Composable
 private fun SpatialScreenGesturesSettingsContent(l: Library) {
+    var demoMode by remember { mutableStateOf(GestureDemoMode.DOUBLE_TAP) }
+
     Column(
         Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(11.dp),
     ) {
+        // 0. Apple / visionOS 风格纯矢量实时「迷你影院手势演示窗」
+        SpatialGestureSettingsDemo(
+            mode = demoMode,
+            onSelectMode = { demoMode = it },
+            hudPosition = l.gestureHudPosition,
+            doubleTapEnabled = l.gestureDoubleTapPlayPause,
+            longPressSpeed = l.gestureLongPressSpeed,
+            horizontalScrubEnabled = l.gestureHorizontalScrub,
+        )
+
         // 1. 反馈胶囊位置
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             ObsidianSectionHeader("反馈胶囊位置")
             val posOptions = GestureHudPosition.entries
             ObsidianSegmentedControl(
@@ -1570,16 +1582,19 @@ private fun SpatialScreenGesturesSettingsContent(l: Library) {
         HairlineHorizontalDivider()
 
         // 2. 双击银幕
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             ObsidianSectionHeader("双击银幕")
             ObsidianSegmentedControl(
                 options = listOf("暂停 / 播放", "关闭"),
                 selectedIndex = if (l.gestureDoubleTapPlayPause) 0 else 1,
-                onSelect = { idx -> l.updateGestureDoubleTapPlayPause(idx == 0) },
+                onSelect = { idx ->
+                    demoMode = GestureDemoMode.DOUBLE_TAP
+                    l.updateGestureDoubleTapPlayPause(idx == 0)
+                },
             )
             PVText(
                 "关闭后单击底栏零延迟弹出",
-                style = PicoTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                style = PicoTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
                 color = PVColors.textTertiary,
                 maxLines = 2,
             )
@@ -1588,7 +1603,7 @@ private fun SpatialScreenGesturesSettingsContent(l: Library) {
         HairlineHorizontalDivider()
 
         // 3. 长按临时倍速
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             ObsidianSectionHeader("长按临时倍速")
             val speedOptions = GESTURE_LONG_PRESS_SPEED_OPTIONS
             val curSpeed = sanitizeGestureLongPressSpeed(l.gestureLongPressSpeed)
@@ -1598,11 +1613,14 @@ private fun SpatialScreenGesturesSettingsContent(l: Library) {
             ObsidianSegmentedControl(
                 options = speedOptions.map { formatGestureSpeedLabel(it) },
                 selectedIndex = selectedSpeedIdx,
-                onSelect = { idx -> l.updateGestureLongPressSpeed(speedOptions[idx]) },
+                onSelect = { idx ->
+                    demoMode = GestureDemoMode.LONG_PRESS
+                    l.updateGestureLongPressSpeed(speedOptions[idx])
+                },
             )
             PVText(
                 "注视银幕捏住不动 0.35 秒加速，松手恢复",
-                style = PicoTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                style = PicoTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
                 color = PVColors.textTertiary,
                 maxLines = 2,
             )
@@ -1616,6 +1634,7 @@ private fun SpatialScreenGesturesSettingsContent(l: Library) {
             subtitle = "注视银幕捏住左右轻滑预览，松手跳转，上抬取消",
             checked = l.gestureHorizontalScrub,
         ) { enabled ->
+            demoMode = GestureDemoMode.HORIZONTAL_SCRUB
             l.updateGestureHorizontalScrub(enabled)
         }
     }
