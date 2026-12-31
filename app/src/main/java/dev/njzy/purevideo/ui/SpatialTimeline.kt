@@ -155,7 +155,7 @@ class ScrubInteraction(
         }
 }
 
-/** Pure specification for compositor-driven gaze-hold auto-fade & hit-bound collapse on controls. */
+/** Legacy compositor fade spec retained for unit-test reference; Controls now uses deterministic unmount auto-hide. */
 data class ControlBarFadeSpec(
     val alpha: Float,
     val delayMillis: Int,
@@ -187,35 +187,6 @@ fun resolveControlBarFadeSpec(idle: Boolean, gazeActive: Boolean): ControlBarFad
                 collapseBounds = true,
             )
     }
-
-/**
- * Keeps the playback capsule visible while the user's gaze rests on it (zero eye-tracking
- * permission required — evaluated inside PICO OS 6's compositor) and collapses its clip bounds to
- * `IntSize.Zero` upon fading out so invisible buttons can never intercept accidental pinches.
- */
-fun Modifier.gazeHoldControlVisibility(
-    idle: Boolean,
-    cornerRadius: Dp = 26.dp,
-): Modifier {
-    val clipShape = RoundedCornerShape(cornerRadius)
-    return this.spatialHoverEffect { ctx ->
-        val spec = resolveControlBarFadeSpec(idle = idle, gazeActive = ctx.isActive)
-        animation(
-            tween(
-                durationMillis = spec.durationMillis,
-                delayMillis = spec.delayMillis,
-                easing = FastOutSlowInEasing,
-            )
-        ) {
-            alpha(spec.alpha)
-            clipShape(
-                clipShape,
-                if (spec.collapseBounds) IntSize.Zero else ctx.size,
-                IntOffset.Zero,
-            )
-        }
-    }
-}
 
 /**
  * Clean floating time preview lane rendered above the bottom capsule ONLY while actively

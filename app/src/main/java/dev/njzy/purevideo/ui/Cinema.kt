@@ -352,6 +352,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
     )
     var volumePopoverOpen by mutableStateOf(false)
     var hasBottomPopoverOpen by mutableStateOf(false)
+    var timelineTapPreviewActive by mutableStateOf(false)
     internal var activePopover by mutableStateOf(BottomPopover.NONE)
     var shortcutHudText by mutableStateOf("")
     var shortcutHudSeq by mutableIntStateOf(0)
@@ -948,6 +949,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         // Temporary screen-clear during lock without altering persisted `biliDualWings` preference
         panel = transition.nextPanel
         leftPanel = transition.nextLeftPanel
+        touch()
     }
 
     fun onScreenTap(nowMs: Long = elapsedRealtime()) {
@@ -2281,10 +2283,14 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         player.addListener(
             object : Player.Listener {
                 override fun onRenderedFirstFrame() {
+                    val wasUnstarted = !started
                     loading = false
                     retryStatus = ""
                     pendingSeek.onFirstFrameRendered()
                     val now = elapsedRealtime()
+                    if (wasUnstarted && visible && !barIdle) {
+                        last = now
+                    }
                     retryController.onFirstFrame(now)
                     if (pendingSeek.isPending) {
                         val pos =
@@ -2642,7 +2648,11 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                     loading = false
                     retryStatus = ""
                     pendingSeek.onFirstFrameRendered()
-                    retryController.onFirstFrame(elapsedRealtime())
+                    val now = elapsedRealtime()
+                    if (!started && visible && !barIdle) {
+                        last = now
+                    }
+                    retryController.onFirstFrame(now)
                     if (!started) {
                         started = true
                         send("")
@@ -3048,6 +3058,14 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                 )
             a.bufferingHudKind = hudKind
             a.bufferingHudVisible = hudVisibleNow
+            val activePlaying =
+                when {
+                    mvcPlayer != null ->
+                        a.playing && !a.ended && !a.loading && !a.pendingSeekActive && !a.retrying && a.error.isEmpty()
+                    exoPlayer != null ->
+                        exoPlayer.isPlaying && !a.loading && !a.pendingSeekActive && !a.retrying && a.error.isEmpty()
+                    else -> false
+                }
             if (exoPlayer != null || mvcPlayer != null) {
                 a.timeline.tick(now)?.let {
                     a.seek(a.time + it)
@@ -3059,10 +3077,6 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                     a.send("/Progress")
                     a.reportBiliHistory(force = false)
                 }
-                val activePlaying =
-                    if (mvcPlayer != null)
-                        a.playing && !a.ended && !a.loading && !a.pendingSeekActive && !a.retrying && a.error.isEmpty()
-                    else exoPlayer?.isPlaying == true && !a.loading && !a.pendingSeekActive && !a.retrying
                 a.retryController.onPlaybackTick(now, activePlaying)
                 if (!a.ended) {
                     val sessionKey = a.autoNextSessionKey
@@ -3082,17 +3096,34 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                         a.autoNextCountdownSec = preEndSec
                     }
                 }
-                if (
-                    now - a.last > 3_500 &&
-                        activePlaying &&
-                        !hasBlockingPlayerDrawer(a.panel, a.leftPanel, a.isPersistentBiliDualWings) &&
-                        a.candidate == null &&
-                        !a.hasBottomPopoverOpen &&
-                        a.autoNextCountdownSec <= 0 &&
-                        a.error.isEmpty()
-                ) {
-                    a.barIdle = true
-                }
+            }
+            val autoHideDecision =
+                resolvePlayerControlsAutoHide(
+                    visible = a.visible,
+                    locked = a.locked,
+                    activePlaying = activePlaying,
+                    elapsedSinceLastTouchMs = now - a.last,
+                    hasBlockingDrawer =
+                        hasBlockingPlayerDrawer(a.panel, a.leftPanel, a.isPersistentBiliDualWings),
+                    hasBottomPopoverOpen = a.hasBottomPopoverOpen,
+                    isTimelineScrubbing = a.candidate != null || a.timelineTapPreviewActive,
+                    autoNextCountdownSec = a.autoNextCountdownSec,
+                    hasError = a.error.isNotEmpty(),
+                )
+            if (autoHideDecision == PlayerControlsAutoHideDecision.AUTO_HIDE) {
+                if (!a.barIdle) a.barIdle = true
+            } else if (a.barIdle) {
+                a.barIdle = false
+            }
+        }
+    }
+    // Deterministic smooth fade-out (~220ms) followed by real `a.visible = false` Augment unmount
+    LaunchedEffect(a.visible, a.barIdle) {
+        if (a.visible && a.barIdle) {
+            delay(PLAYER_CONTROLS_FADE_OUT_MS)
+            if (a.visible && a.barIdle) {
+                a.visible = false
+                a.barIdle = false
             }
         }
     }
