@@ -17,6 +17,8 @@ import dev.njzy.purevideo.ui.GESTURE_HUD_PLAY_PAUSE_AUTO_HIDE_MS
 import dev.njzy.purevideo.ui.GESTURE_POST_ACTION_COOLDOWN_MS
 import dev.njzy.purevideo.ui.GESTURE_SCRUB_CANCEL_ENTER_UPWARD_DP
 import dev.njzy.purevideo.ui.GESTURE_SCRUB_CANCEL_EXIT_UPWARD_DP
+import dev.njzy.purevideo.ui.GESTURE_SPEED_BREAKOUT_DRAG_DP
+import dev.njzy.purevideo.ui.GESTURE_SPEED_BREAKOUT_HORIZONTAL_DOMINANCE
 import dev.njzy.purevideo.ui.GESTURE_VERTICAL_CANCEL_TAP_DP
 import dev.njzy.purevideo.ui.GESTURE_WINDOW_FOCUS_LOSS_DEBOUNCE_MS
 import dev.njzy.purevideo.ui.GestureDemoCapsuleKind
@@ -194,8 +196,8 @@ class SpatialScreenGesturesTest {
             lockActions,
         )
 
-        // Once locked, large horizontal hand wobble MUST NOT switch to scrub!
-        val wobbleActions = arbiter.onMove(10L, 1_500L, dxDp = 120f, upwardDp = 5f, cfg, vodGuards)
+        // Once locked, small hand wobble (< 52dp breakout) MUST NOT switch to scrub!
+        val wobbleActions = arbiter.onMove(10L, 1_500L, dxDp = 35f, upwardDp = 5f, cfg, vodGuards)
         assertTrue(wobbleActions.isEmpty())
         assertEquals(SpatialGesturePhase.LONG_PRESS_SPEED, arbiter.phase)
 
@@ -456,6 +458,301 @@ class SpatialScreenGesturesTest {
         assertTrue(zeroDurCaps.canDoubleTap)
         assertTrue(zeroDurCaps.canLongPressSpeed)
         assertFalse(zeroDurCaps.canHorizontalScrub)
+
+        // Paused playback: disables long-press speed, keeps double-tap resume & horizontal scrub
+        val pausedCaps = resolveSpatialGestureCapabilities(defaultConfig, vodGuards.copy(isPlaying = false))
+        assertTrue(pausedCaps.canDoubleTap)
+        assertFalse(pausedCaps.canLongPressSpeed)
+        assertTrue(pausedCaps.canHorizontalScrub)
+    }
+
+    // -----------------------------------------------------------------------
+    // 4b. Paused Long-Press Suppression & Bidirectional Speed-to-Scrub Breakout
+    // -----------------------------------------------------------------------
+
+    @Test
+    fun pausedStateDisablesLongPressSpeedWhileKeepingDoubleTapAndBidirectionalScrub() {
+        val pausedGuards = vodGuards.copy(isPlaying = false)
+        val arbiter = SpatialScreenGestureArbiter()
+
+        // 1. Long press while paused never arms, never locks speed, and emits zero actions
+        arbiter.onDown(1L, GestureInputChannel.SPATIAL_ECS, 1_000L, defaultConfig, pausedGuards)
+        assertNull(arbiter.nextScheduledTickDelayMs(1_000L))
+        assertTrue(arbiter.onTick(1_160L, defaultConfig, pausedGuards).isEmpty())
+        assertTrue(arbiter.onTick(1_360L, defaultConfig, pausedGuards).isEmpty())
+        assertTrue(arbiter.onTick(1_800L, defaultConfig, pausedGuards).isEmpty())
+        assertEquals(SpatialGesturePhase.POINTER_DOWN, arbiter.phase)
+        assertEquals(SpatialGestureHudState.Hidden, arbiter.hudState)
+        assertFalse(arbiter.isTempSpeedActive)
+        assertTrue(arbiter.onUp(1L, 1_850L).isEmpty())
+        assertEquals(SpatialGesturePhase.IDLE, arbiter.phase)
+
+        // 2. Double-tap while paused resumes playback normally
+        arbiter.onDown(2L, GestureInputChannel.SPATIAL_ECS, 2_000L, defaultConfig, pausedGuards)
+        assertTrue(arbiter.onUp(2L, 2_050L).isEmpty())
+        assertEquals(SpatialGesturePhase.PENDING_SINGLE_TAP, arbiter.phase)
+        arbiter.onDown(3L, GestureInputChannel.SPATIAL_ECS, 2_180L, defaultConfig, pausedGuards)
+        assertEquals(listOf(SpatialGestureAction.DoubleTapTogglePlayPause), arbiter.onUp(3L, 2_230L))
+        assertEquals(SpatialGesturePhase.IDLE, arbiter.phase)
+
+        // 3. Horizontal scrub forward (+) while paused works and commits exact seek on UP
+        arbiter.onDown(4L, GestureInputChannel.SPATIAL_ECS, 3_000L, defaultConfig, pausedGuards)
+        val fwdEnter = arbiter.onMove(4L, 3_090L, dxDp = 50f, upwardDp = 4f, defaultConfig, pausedGuards)
+        assertEquals(SpatialGesturePhase.HORIZONTAL_SCRUB, arbiter.phase)
+        assertTrue(fwdEnter.contains(SpatialGestureAction.PlayMicroSound(GestureMicroSound.SCRUB_ENTER)))
+        val fwdHud = arbiter.hudState as SpatialGestureHudState.HorizontalScrub
+        assertTrue("Expected positive forward delta while paused, got ${fwdHud.deltaMs}", fwdHud.deltaMs > 0L)
+        val fwdCommit = arbiter.onUp(4L, 3_180L)
+        assertEquals(
+            listOf(SpatialGestureAction.CommitSeek(targetMs = fwdHud.targetMs, deltaMs = fwdHud.deltaMs)),
+            fwdCommit,
+        )
+
+        // 4. Horizontal scrub backward (-) while paused works even if user pauses >350ms before dragging
+        arbiter.onDown(5L, GestureInputChannel.SPATIAL_ECS, 4_000L, defaultConfig, pausedGuards)
+        assertTrue(arbiter.onTick(4_500L, defaultConfig, pausedGuards).isEmpty())
+        assertEquals(SpatialGesturePhase.POINTER_DOWN, arbiter.phase)
+        val rewEnter = arbiter.onMove(5L, 4_560L, dxDp = -64f, upwardDp = -5f, defaultConfig, pausedGuards)
+        assertEquals(SpatialGesturePhase.HORIZONTAL_SCRUB, arbiter.phase)
+        assertTrue(rewEnter.contains(SpatialGestureAction.PlayMicroSound(GestureMicroSound.SCRUB_ENTER)))
+        val rewHud = arbiter.hudState as SpatialGestureHudState.HorizontalScrub
+        assertTrue("Expected negative rewind delta while paused, got ${rewHud.deltaMs}", rewHud.deltaMs < 0L)
+        val rewCommit = arbiter.onUp(5L, 4_650L)
+        assertEquals(
+            listOf(SpatialGestureAction.CommitSeek(targetMs = rewHud.targetMs, deltaMs = rewHud.deltaMs)),
+            rewCommit,
+        )
+
+        // 5. Playback pausing mid-LONG_PRESS_SPEED immediately restores speed
+        arbiter.onDown(6L, GestureInputChannel.SPATIAL_ECS, 6_000L, defaultConfig, vodGuards)
+        arbiter.onTick(6_350L, defaultConfig, vodGuards)
+        assertEquals(SpatialGesturePhase.LONG_PRESS_SPEED, arbiter.phase)
+        val pauseCancel = arbiter.onMove(6L, 6_450L, dxDp = 5f, upwardDp = 0f, defaultConfig, pausedGuards)
+        assertTrue(pauseCancel.contains(SpatialGestureAction.StopTempSpeed))
+        assertEquals(SpatialGesturePhase.IDLE, arbiter.phase)
+    }
+
+    @Test
+    fun longPressSpeedIgnoresSmallHorizontalWobbleAndVerticalDrift() {
+        val arbiter = SpatialScreenGestureArbiter()
+        val cfg = defaultConfig.copy(longPressSpeed = 2.0f)
+
+        // Pre-lock micro-drift anchors speed lock at (dx = +8dp, upward = -6dp)
+        arbiter.onDown(10L, GestureInputChannel.SPATIAL_ECS, 1_000L, cfg, vodGuards)
+        arbiter.onMove(10L, 1_120L, dxDp = 8f, upwardDp = -6f, cfg, vodGuards)
+        arbiter.onTick(1_350L, cfg, vodGuards)
+        assertEquals(SpatialGesturePhase.LONG_PRESS_SPEED, arbiter.phase)
+
+        // ±35dp horizontal wobble relative to lock anchor stays firmly in LONG_PRESS_SPEED
+        assertTrue(arbiter.onMove(10L, 1_450L, dxDp = 8f + 35f, upwardDp = -6f, cfg, vodGuards).isEmpty())
+        assertEquals(SpatialGesturePhase.LONG_PRESS_SPEED, arbiter.phase)
+        assertTrue(arbiter.onMove(10L, 1_550L, dxDp = 8f - 35f, upwardDp = -6f, cfg, vodGuards).isEmpty())
+        assertEquals(SpatialGesturePhase.LONG_PRESS_SPEED, arbiter.phase)
+
+        // Just below 52dp threshold (51dp) stays locked
+        assertTrue(arbiter.onMove(10L, 1_650L, dxDp = 8f + 51f, upwardDp = -6f, cfg, vodGuards).isEmpty())
+        assertEquals(SpatialGesturePhase.LONG_PRESS_SPEED, arbiter.phase)
+
+        // ±60dp vertical drift (pure vertical & diagonal) stays firmly in LONG_PRESS_SPEED
+        assertTrue(arbiter.onMove(10L, 1_750L, dxDp = 8f, upwardDp = -6f + 60f, cfg, vodGuards).isEmpty())
+        assertEquals(SpatialGesturePhase.LONG_PRESS_SPEED, arbiter.phase)
+        assertTrue(arbiter.onMove(10L, 1_850L, dxDp = 8f - 30f, upwardDp = -6f - 60f, cfg, vodGuards).isEmpty())
+        assertEquals(SpatialGesturePhase.LONG_PRESS_SPEED, arbiter.phase)
+
+        // Exact 2.0x horizontal dominance boundary (|relDx| == 2.0 * |relDy|) is NOT strictly greater -> stays locked
+        val boundaryDy = GESTURE_SPEED_BREAKOUT_DRAG_DP / GESTURE_SPEED_BREAKOUT_HORIZONTAL_DOMINANCE
+        assertTrue(
+            arbiter.onMove(
+                10L,
+                1_950L,
+                dxDp = 8f + GESTURE_SPEED_BREAKOUT_DRAG_DP,
+                upwardDp = -6f + boundaryDy,
+                cfg,
+                vodGuards,
+            ).isEmpty(),
+        )
+        assertEquals(SpatialGesturePhase.LONG_PRESS_SPEED, arbiter.phase)
+        assertEquals(SpatialGestureHudState.TempSpeed(2.0f), arbiter.hudState)
+
+        // Normal UP still restores speed cleanly
+        val upActions = arbiter.onUp(10L, 2_050L)
+        assertEquals(
+            listOf(
+                SpatialGestureAction.StopTempSpeed,
+                SpatialGestureAction.PlayMicroSound(GestureMicroSound.SPEED_END),
+            ),
+            upActions,
+        )
+    }
+
+    @Test
+    fun longPressSpeedBreakoutRightwardReanchorsLivePositionCommitsForwardAndNeverRevertsToSpeed() {
+        val arbiter = SpatialScreenGestureArbiter()
+        val cfg = defaultConfig.copy(longPressSpeed = 2.0f)
+
+        // Start at 10:00 (600s) with small pre-lock drift (dx = +6dp, upward = -8dp)
+        arbiter.onDown(20L, GestureInputChannel.SPATIAL_ECS, 1_000L, cfg, vodGuards)
+        arbiter.onMove(20L, 1_120L, dxDp = 6f, upwardDp = -8f, cfg, vodGuards)
+        arbiter.onTick(1_350L, cfg, vodGuards)
+        assertEquals(SpatialGesturePhase.LONG_PRESS_SPEED, arbiter.phase)
+
+        // Video plays forward at 2x to 10:12 (612s) before user sweeps right by +52dp
+        val livePosMs = 612_000L
+        val liveGuards = vodGuards.copy(currentPositionMs = livePosMs)
+        val breakoutDx = 6f + GESTURE_SPEED_BREAKOUT_DRAG_DP
+        val breakoutUpward = -8f + 10f // |relDy| = 10 -> 52 > 2.0 * 10
+        val breakoutActions =
+            arbiter.onMove(20L, 4_000L, dxDp = breakoutDx, upwardDp = breakoutUpward, cfg, liveGuards)
+
+        assertEquals(
+            listOf(
+                SpatialGestureAction.StopTempSpeed,
+                SpatialGestureAction.PlayMicroSound(GestureMicroSound.SCRUB_ENTER),
+            ),
+            breakoutActions,
+        )
+        assertEquals(SpatialGesturePhase.HORIZONTAL_SCRUB, arbiter.phase)
+        assertFalse(arbiter.isTempSpeedActive)
+        assertTrue(arbiter.isScrubbing)
+
+        // Re-anchored to live position with 0s delta (zero jump from the 52dp breakout motion!)
+        val entryHud = arbiter.hudState as SpatialGestureHudState.HorizontalScrub
+        assertEquals(livePosMs, entryHud.originMs)
+        assertEquals(livePosMs, entryHud.targetMs)
+        assertEquals(0L, entryHud.deltaMs)
+        assertFalse(entryHud.isCancelZone)
+
+        // Continuing right by +30dp smoothly scrubs from 0s with 0dp active deadzone
+        val expectedForward =
+            mapSpatialScrubDeltaMs(
+                dxDp = 30f,
+                originMs = livePosMs,
+                durationMs = vodGuards.durationMs,
+                deadzoneDp = 0f,
+            )
+        assertTrue(expectedForward.deltaMs > 0L)
+        arbiter.onMove(20L, 4_120L, dxDp = breakoutDx + 30f, upwardDp = breakoutUpward, cfg, liveGuards)
+        val forwardHud = arbiter.hudState as SpatialGestureHudState.HorizontalScrub
+        assertEquals(livePosMs, forwardHud.originMs)
+        assertEquals(expectedForward.targetMs, forwardHud.targetMs)
+        assertEquals(expectedForward.deltaMs, forwardHud.deltaMs)
+
+        // Holding hand completely still in HORIZONTAL_SCRUB must NEVER revert to LONG_PRESS_SPEED
+        assertNull(arbiter.nextScheduledTickDelayMs(4_120L))
+        assertTrue(arbiter.onTick(4_600L, cfg, liveGuards).isEmpty())
+        assertTrue(arbiter.onTick(5_500L, cfg, liveGuards).isEmpty())
+        assertEquals(SpatialGesturePhase.HORIZONTAL_SCRUB, arbiter.phase)
+        assertFalse(arbiter.isTempSpeedActive)
+
+        // Normal UP commits exact forward seek
+        val commitActions = arbiter.onUp(20L, 5_600L)
+        assertEquals(
+            listOf(
+                SpatialGestureAction.CommitSeek(
+                    targetMs = expectedForward.targetMs,
+                    deltaMs = expectedForward.deltaMs,
+                ),
+            ),
+            commitActions,
+        )
+        assertEquals(SpatialGesturePhase.IDLE, arbiter.phase)
+        assertEquals(SpatialGestureHudState.Hidden, arbiter.hudState)
+    }
+
+    @Test
+    fun longPressSpeedBreakoutLeftwardRewindsCleanlyAndSupportsUpwardAndSystemCancel() {
+        val cfg = defaultConfig.copy(longPressSpeed = 2.0f)
+
+        // 1. Leftward (-52dp) breakout re-anchors live position, rewinds continuously from 0s, commits on UP
+        val arbiter1 = SpatialScreenGestureArbiter()
+        arbiter1.onDown(30L, GestureInputChannel.SPATIAL_ECS, 0L, cfg, vodGuards)
+        arbiter1.onMove(30L, 100L, dxDp = -4f, upwardDp = 5f, cfg, vodGuards)
+        arbiter1.onTick(350L, cfg, vodGuards)
+        assertEquals(SpatialGesturePhase.LONG_PRESS_SPEED, arbiter1.phase)
+
+        val livePosMs = 618_000L
+        val liveGuards = vodGuards.copy(currentPositionMs = livePosMs)
+        val breakoutDx = -4f - GESTURE_SPEED_BREAKOUT_DRAG_DP
+        val breakoutUpward = 5f - 8f // |relDy| = 8 -> 52 > 16
+        val breakoutActions =
+            arbiter1.onMove(30L, 3_000L, dxDp = breakoutDx, upwardDp = breakoutUpward, cfg, liveGuards)
+        assertEquals(
+            listOf(
+                SpatialGestureAction.StopTempSpeed,
+                SpatialGestureAction.PlayMicroSound(GestureMicroSound.SCRUB_ENTER),
+            ),
+            breakoutActions,
+        )
+        assertEquals(SpatialGesturePhase.HORIZONTAL_SCRUB, arbiter1.phase)
+        val entryHud = arbiter1.hudState as SpatialGestureHudState.HorizontalScrub
+        assertEquals(livePosMs, entryHud.originMs)
+        assertEquals(livePosMs, entryHud.targetMs)
+        assertEquals(0L, entryHud.deltaMs)
+
+        // Continue sliding left by -40dp -> continuous negative rewind from 0s
+        val expectedRewind =
+            mapSpatialScrubDeltaMs(
+                dxDp = -40f,
+                originMs = livePosMs,
+                durationMs = vodGuards.durationMs,
+                deadzoneDp = 0f,
+            )
+        assertTrue(expectedRewind.deltaMs < 0L)
+        arbiter1.onMove(30L, 3_120L, dxDp = breakoutDx - 40f, upwardDp = breakoutUpward, cfg, liveGuards)
+        val rewindHud = arbiter1.hudState as SpatialGestureHudState.HorizontalScrub
+        assertEquals(expectedRewind.targetMs, rewindHud.targetMs)
+        assertEquals(expectedRewind.deltaMs, rewindHud.deltaMs)
+
+        val commitRewind = arbiter1.onUp(30L, 3_240L)
+        assertEquals(
+            listOf(
+                SpatialGestureAction.CommitSeek(
+                    targetMs = expectedRewind.targetMs,
+                    deltaMs = expectedRewind.deltaMs,
+                ),
+            ),
+            commitRewind,
+        )
+
+        // 2. Breakout followed by upward lift into cancel zone (relative to breakout anchor) commits ZERO seek
+        val arbiter2 = SpatialScreenGestureArbiter()
+        arbiter2.onDown(31L, GestureInputChannel.SPATIAL_ECS, 0L, cfg, vodGuards)
+        arbiter2.onMove(31L, 100L, dxDp = 0f, upwardDp = -20f, cfg, vodGuards)
+        arbiter2.onTick(350L, cfg, vodGuards)
+        arbiter2.onMove(31L, 2_000L, dxDp = -GESTURE_SPEED_BREAKOUT_DRAG_DP, upwardDp = -20f, cfg, liveGuards)
+        assertEquals(SpatialGesturePhase.HORIZONTAL_SCRUB, arbiter2.phase)
+        arbiter2.onMove(31L, 2_100L, dxDp = -GESTURE_SPEED_BREAKOUT_DRAG_DP - 35f, upwardDp = -20f, cfg, liveGuards)
+        assertTrue((arbiter2.hudState as SpatialGestureHudState.HorizontalScrub).deltaMs < 0L)
+
+        // Lift +96dp relative to breakout upward anchor (-20 + 96 = 76dp) -> enters cancel zone
+        val cancelZoneActions =
+            arbiter2.onMove(
+                31L,
+                2_220L,
+                dxDp = -GESTURE_SPEED_BREAKOUT_DRAG_DP - 35f,
+                upwardDp = -20f + GESTURE_SCRUB_CANCEL_ENTER_UPWARD_DP,
+                cfg,
+                liveGuards,
+            )
+        assertTrue(cancelZoneActions.contains(SpatialGestureAction.PlayMicroSound(GestureMicroSound.CANCEL)))
+        assertTrue((arbiter2.hudState as SpatialGestureHudState.HorizontalScrub).isCancelZone)
+        assertTrue("Releasing in cancel zone after breakout must NOT seek", arbiter2.onUp(31L, 2_300L).isEmpty())
+        assertEquals(SpatialGesturePhase.IDLE, arbiter2.phase)
+
+        // 3. Breakout followed by system CANCEL emits ZERO seek and shows Interrupted toast
+        val arbiter3 = SpatialScreenGestureArbiter()
+        arbiter3.onDown(32L, GestureInputChannel.SPATIAL_ECS, 0L, cfg, vodGuards)
+        arbiter3.onTick(350L, cfg, vodGuards)
+        arbiter3.onMove(32L, 2_000L, dxDp = GESTURE_SPEED_BREAKOUT_DRAG_DP, upwardDp = 0f, cfg, liveGuards)
+        arbiter3.onMove(32L, 2_120L, dxDp = GESTURE_SPEED_BREAKOUT_DRAG_DP + 45f, upwardDp = 0f, cfg, liveGuards)
+        assertEquals(SpatialGesturePhase.HORIZONTAL_SCRUB, arbiter3.phase)
+
+        val sysCancel = arbiter3.onCancel(pointerId = 32L, nowMs = 2_250L, showInterruptToast = true)
+        assertFalse(sysCancel.any { it is SpatialGestureAction.CommitSeek })
+        assertTrue(sysCancel.contains(SpatialGestureAction.ShowInterrupted))
+        assertTrue(sysCancel.contains(SpatialGestureAction.PlayMicroSound(GestureMicroSound.CANCEL)))
+        assertTrue(arbiter3.hudState is SpatialGestureHudState.Interrupted)
+        assertEquals(SpatialGesturePhase.IDLE, arbiter3.phase)
     }
 
     // -----------------------------------------------------------------------
