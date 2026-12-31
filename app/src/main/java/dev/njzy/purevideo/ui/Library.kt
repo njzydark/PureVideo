@@ -310,6 +310,27 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         BrowsePlacementPreference.fromId(vault.readGlobalCinemaPrefs()?.browseWindowPlacement)
     )
         private set
+    var gestureHudPosition by mutableStateOf(
+        GestureHudPosition.fromPref(
+            vault.readGlobalCinemaPrefs()?.gestureHudPosition
+                ?: GestureHudPosition.BELOW_SCREEN.prefValue
+        )
+    )
+        private set
+    var gestureDoubleTapPlayPause by mutableStateOf(
+        vault.readGlobalCinemaPrefs()?.gestureDoubleTapPlayPause ?: true
+    )
+        private set
+    var gestureLongPressSpeed by mutableFloatStateOf(
+        sanitizeGestureLongPressSpeed(
+            vault.readGlobalCinemaPrefs()?.gestureLongPressSpeed ?: DEFAULT_GESTURE_LONG_PRESS_SPEED
+        )
+    )
+        private set
+    var gestureHorizontalScrub by mutableStateOf(
+        vault.readGlobalCinemaPrefs()?.gestureHorizontalScrub ?: true
+    )
+        private set
     /**
      * Latched per playback session so toggling `独立影院窗口` in Settings while a video is already
      * playing in `PureVideoCinema` never spawns a second concurrent inline `Cinema()` inside Browse.
@@ -496,6 +517,35 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         CinemaWindowHub.syncBrowsePlacement(normalized)
         val existing = vault.readGlobalCinemaPrefs() ?: GlobalCinemaPrefs()
         vault.writeGlobalCinemaPrefs(existing.copy(browseWindowPlacement = normalized.id))
+    }
+
+    fun updateGestureHudPosition(position: GestureHudPosition) {
+        if (gestureHudPosition == position) return
+        gestureHudPosition = position
+        val existing = vault.readGlobalCinemaPrefs() ?: GlobalCinemaPrefs()
+        vault.writeGlobalCinemaPrefs(existing.copy(gestureHudPosition = position.prefValue))
+    }
+
+    fun updateGestureDoubleTapPlayPause(enabled: Boolean) {
+        if (gestureDoubleTapPlayPause == enabled) return
+        gestureDoubleTapPlayPause = enabled
+        val existing = vault.readGlobalCinemaPrefs() ?: GlobalCinemaPrefs()
+        vault.writeGlobalCinemaPrefs(existing.copy(gestureDoubleTapPlayPause = enabled))
+    }
+
+    fun updateGestureLongPressSpeed(speed: Float) {
+        val normalized = sanitizeGestureLongPressSpeed(speed)
+        if (kotlin.math.abs(gestureLongPressSpeed - normalized) < 0.01f) return
+        gestureLongPressSpeed = normalized
+        val existing = vault.readGlobalCinemaPrefs() ?: GlobalCinemaPrefs()
+        vault.writeGlobalCinemaPrefs(existing.copy(gestureLongPressSpeed = normalized))
+    }
+
+    fun updateGestureHorizontalScrub(enabled: Boolean) {
+        if (gestureHorizontalScrub == enabled) return
+        gestureHorizontalScrub = enabled
+        val existing = vault.readGlobalCinemaPrefs() ?: GlobalCinemaPrefs()
+        vault.writeGlobalCinemaPrefs(existing.copy(gestureHorizontalScrub = enabled))
     }
 
     fun selectFileViewMode(mode: FileViewMode) {

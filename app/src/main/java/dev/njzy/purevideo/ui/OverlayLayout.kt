@@ -7,6 +7,7 @@ import kotlin.math.atan
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.math.tanh
 
 /**
@@ -322,6 +323,139 @@ fun computeAboveScreenDanmakuHeightDp(videoHeightDp: Float, areaRatio: Float): F
     val rows = computeAboveScreenDanmakuRowCount(areaRatio)
     val laneDp = safeH * (36f / 720f)
     return (rows * laneDp + 18f).coerceIn(104f, 256f)
+}
+
+enum class GestureHudAnchor {
+    BELOW_SCREEN,
+    ABOVE_BOTTOM_BAR,
+    ABOVE_SCREEN,
+    CENTER_SCREEN,
+}
+
+enum class GestureHudAvoidance {
+    NONE,
+    SHIFTED_ABOVE_BOTTOM_BAR,
+    REROUTED_BELOW_ABOVE_DANMAKU,
+    LIFTED_OVER_ABOVE_DANMAKU,
+    ELEVATED_OVER_ON_SCREEN_DANMAKU,
+}
+
+/**
+ * Pure JVM placement descriptor for the morphing spatial gesture feedback capsule, resolving
+ * all 3 user-preferred positions (`BELOW_SCREEN`, `ABOVE_SCREEN`, `CENTER_SCREEN`) with full
+ * bottom-bar and Bilibili above-screen / on-screen 3D danmaku collision avoidance.
+ */
+data class GestureHudPlacement(
+    val anchor: GestureHudAnchor,
+    val offsetYDp: Float,
+    val zOffsetDp: Float,
+    val avoidance: GestureHudAvoidance,
+)
+
+const val GESTURE_CENTER_ON_SCREEN_DANMAKU_DIM_ALPHA = 0.35f
+
+fun resolveGestureHudPlacement(
+    preferredPosition: dev.njzy.purevideo.core.model.GestureHudPosition,
+    augmentOffsets: PlayerAugmentOffsets,
+    bottomBarVisible: Boolean,
+    hasBottomPopoverOpen: Boolean = false,
+    showAboveScreenDanmaku: Boolean = false,
+    aboveDanmakuStripHeightDp: Float = 0f,
+    onScreenDanmakuActive: Boolean = false,
+    dmDepthDp: Float = 0f,
+    dmTiltDeg: Float = 0f,
+): GestureHudPlacement {
+    val safeDmDepth = if (dmDepthDp.isFinite()) dmDepthDp.coerceIn(0f, 24f) else 0f
+    val safeTiltDeg = if (dmTiltDeg.isFinite()) dmTiltDeg.coerceIn(0f, 35f) else 0f
+    val safeStripH = if (aboveDanmakuStripHeightDp.isFinite()) aboveDanmakuStripHeightDp.coerceAtLeast(0f) else 0f
+
+    return when (preferredPosition) {
+        dev.njzy.purevideo.core.model.GestureHudPosition.BELOW_SCREEN -> {
+            if (!bottomBarVisible) {
+                GestureHudPlacement(
+                    anchor = GestureHudAnchor.BELOW_SCREEN,
+                    offsetYDp = augmentOffsets.bottomBarOffsetY,
+                    zOffsetDp = 28f,
+                    avoidance = GestureHudAvoidance.NONE,
+                )
+            } else if (!hasBottomPopoverOpen) {
+                GestureHudPlacement(
+                    anchor = GestureHudAnchor.ABOVE_BOTTOM_BAR,
+                    offsetYDp = augmentOffsets.bottomBarOffsetY - 12f,
+                    zOffsetDp = 42f,
+                    avoidance = GestureHudAvoidance.SHIFTED_ABOVE_BOTTOM_BAR,
+                )
+            } else {
+                GestureHudPlacement(
+                    anchor = GestureHudAnchor.ABOVE_BOTTOM_BAR,
+                    offsetYDp = augmentOffsets.bottomPopupOffsetY - 76f,
+                    zOffsetDp = 48f,
+                    avoidance = GestureHudAvoidance.SHIFTED_ABOVE_BOTTOM_BAR,
+                )
+            }
+        }
+
+        dev.njzy.purevideo.core.model.GestureHudPosition.ABOVE_SCREEN -> {
+            if (!showAboveScreenDanmaku) {
+                GestureHudPlacement(
+                    anchor = GestureHudAnchor.ABOVE_SCREEN,
+                    offsetYDp = augmentOffsets.topDanmakuOffsetY,
+                    zOffsetDp = 24f,
+                    avoidance = GestureHudAvoidance.NONE,
+                )
+            } else if (!bottomBarVisible) {
+                // Smart avoidance: drop gracefully below screen so viewer doesn't crane neck over 5 rows of danmaku
+                GestureHudPlacement(
+                    anchor = GestureHudAnchor.BELOW_SCREEN,
+                    offsetYDp = augmentOffsets.bottomBarOffsetY,
+                    zOffsetDp = 28f,
+                    avoidance = GestureHudAvoidance.REROUTED_BELOW_ABOVE_DANMAKU,
+                )
+            } else {
+                // Both above-screen danmaku & bottom bar visible: lift above danmaku strip + forward Z clearance
+                val tiltForwardZ =
+                    (safeStripH * sin(safeTiltDeg.toDouble() * PI / 180.0)).toFloat().coerceAtLeast(0f)
+                val clearedZ = safeDmDepth + tiltForwardZ + 12f
+                GestureHudPlacement(
+                    anchor = GestureHudAnchor.ABOVE_SCREEN,
+                    offsetYDp = augmentOffsets.topDanmakuOffsetY - safeStripH - 12f,
+                    zOffsetDp = clearedZ,
+                    avoidance = GestureHudAvoidance.LIFTED_OVER_ABOVE_DANMAKU,
+                )
+            }
+        }
+
+        dev.njzy.purevideo.core.model.GestureHudPosition.CENTER_SCREEN -> {
+            val zDp = max(16f, safeDmDepth + 12f)
+            GestureHudPlacement(
+                anchor = GestureHudAnchor.CENTER_SCREEN,
+                offsetYDp = 0f,
+                zOffsetDp = zDp,
+                avoidance =
+                    if (onScreenDanmakuActive) GestureHudAvoidance.ELEVATED_OVER_ON_SCREEN_DANMAKU
+                    else GestureHudAvoidance.NONE,
+            )
+        }
+    }
+}
+
+/**
+ * Computes the target opacity multiplier for `ON_SCREEN` Bilibili danmaku so centered active
+ * continuous gestures (`LONG_PRESS_SPEED` / `HORIZONTAL_SCRUB`) dim competing danmaku to `0.35f`
+ * and restore immediately to `1.0f` on release.
+ */
+fun resolveOnScreenDanmakuAlphaMultiplier(
+    preferredPosition: dev.njzy.purevideo.core.model.GestureHudPosition,
+    activePhase: SpatialGesturePhase,
+    onScreenDanmakuActive: Boolean,
+): Float {
+    if (!onScreenDanmakuActive) return 1f
+    if (preferredPosition != dev.njzy.purevideo.core.model.GestureHudPosition.CENTER_SCREEN) return 1f
+    return when (activePhase) {
+        SpatialGesturePhase.LONG_PRESS_SPEED,
+        SpatialGesturePhase.HORIZONTAL_SCRUB -> GESTURE_CENTER_ON_SCREEN_DANMAKU_DIM_ALPHA
+        else -> 1f
+    }
 }
 
 /** Target Spatial WindowContainer size (dp) adapted to video aspect ratio and optional glow margin. */

@@ -721,6 +721,7 @@ fun BiliDanmakuOverlay(
     alignBottomUp: Boolean = false,
     highContrastFloating: Boolean = false,
     edgeFadeFraction: Float = 0f,
+    alphaMultiplier: Float = 1f,
 ) {
     val p = a.p
     val dmMode = DanmakuDisplayMode.fromPref(p.dmMode)
@@ -757,7 +758,11 @@ fun BiliDanmakuOverlay(
         var lastSyncedPos = -1L
         snapshotFlow {
             val activePlay = a.playing && !a.ended && !a.loading && !a.pendingSeekActive && !a.retrying && a.error.isEmpty()
-            Triple(a.time, activePlay, sanitizePlaybackSpeed(a.p.playSpeed))
+            Triple(
+                a.time,
+                activePlay,
+                dev.njzy.purevideo.core.model.resolveEffectivePlaybackSpeed(a.p.playSpeed, a.gestureTempSpeed),
+            )
         }
             .distinctUntilChanged()
             .collect { (posMs, activePlay, spd) ->
@@ -838,7 +843,7 @@ fun BiliDanmakuOverlay(
             alignBottomUp = alignBottomUp,
         )
 
-        drawPaint.alpha = (p.dmAlpha * 255f).roundToInt().coerceIn(0, 255)
+        drawPaint.alpha = (p.dmAlpha * alphaMultiplier.coerceIn(0f, 1f) * 255f).roundToInt().coerceIn(0, 255)
         val native = drawContext.canvas.nativeCanvas
 
         fun drawBatch(batch: List<ActiveDanmakuItem>) {

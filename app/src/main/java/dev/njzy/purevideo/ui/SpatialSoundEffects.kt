@@ -5,7 +5,10 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
+import android.os.SystemClock
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
 import kotlin.math.exp
 import kotlin.math.roundToInt
@@ -24,6 +27,13 @@ enum class SpatialSoundKind {
     PORTAL_FOCUS_TICK,
     BROWSE_WINDOW_OPEN,
     BROWSE_WINDOW_CLOSE,
+    GESTURE_PAUSE,
+    GESTURE_PLAY,
+    GESTURE_SPEED_START,
+    GESTURE_SPEED_END,
+    GESTURE_SCRUB_ENTER,
+    GESTURE_SCRUB_TICK,
+    GESTURE_CANCEL,
 }
 
 private const val SPATIAL_SFX_SAMPLE_RATE = 48_000
@@ -41,6 +51,13 @@ fun generateSpatialSoundPcm(kind: SpatialSoundKind): ShortArray {
             SpatialSoundKind.PORTAL_FOCUS_TICK -> 0.095f
             SpatialSoundKind.BROWSE_WINDOW_OPEN -> 0.175f
             SpatialSoundKind.BROWSE_WINDOW_CLOSE -> 0.115f
+            SpatialSoundKind.GESTURE_PAUSE -> 0.090f
+            SpatialSoundKind.GESTURE_PLAY -> 0.095f
+            SpatialSoundKind.GESTURE_SPEED_START -> 0.105f
+            SpatialSoundKind.GESTURE_SPEED_END -> 0.090f
+            SpatialSoundKind.GESTURE_SCRUB_ENTER -> 0.085f
+            SpatialSoundKind.GESTURE_SCRUB_TICK -> 0.085f
+            SpatialSoundKind.GESTURE_CANCEL -> 0.110f
             SpatialSoundKind.LIKE_THUMB -> 0.24f
             SpatialSoundKind.FAVORITE_HEART -> 0.36f
             SpatialSoundKind.COIN_SINGLE -> 0.34f
@@ -156,6 +173,35 @@ fun generateSpatialSoundPcm(kind: SpatialSoundKind): ShortArray {
             addTone(0.000f, 0.085f, 1174.66f, 0.13f, 22.0f, attackSec = 0.004f, overtoneRatio = 2.0f, overtoneAmp = 0.12f, pitchSlideEndRatio = 0.88f)
             addTone(0.028f, 0.085f, 783.99f, 0.12f, 24.0f, attackSec = 0.004f, overtoneRatio = 2.0f, overtoneAmp = 0.10f)
         }
+        SpatialSoundKind.GESTURE_PAUSE -> {
+            // Light muted settling single tone (subtle tactile drop, ~80 ms)
+            addTone(0.000f, 0.075f, 540f, 0.16f, 34.0f, attackSec = 0.003f, overtoneRatio = 2.0f, overtoneAmp = 0.10f, pitchSlideEndRatio = 0.78f)
+        }
+        SpatialSoundKind.GESTURE_PLAY -> {
+            // Light crisp ascending single tone (~85 ms)
+            addTone(0.000f, 0.080f, 660f, 0.16f, 30.0f, attackSec = 0.003f, overtoneRatio = 2.0f, overtoneAmp = 0.14f, pitchSlideEndRatio = 1.24f)
+        }
+        SpatialSoundKind.GESTURE_SPEED_START -> {
+            // Airy lifted dual-harmonic shimmer signaling temp speed lock (~100 ms)
+            addTone(0.000f, 0.068f, 784f, 0.14f, 32.0f, attackSec = 0.003f, overtoneRatio = 2.0f, overtoneAmp = 0.14f)
+            addTone(0.024f, 0.074f, 1174.66f, 0.15f, 28.0f, attackSec = 0.003f, overtoneRatio = 2.0f, overtoneAmp = 0.14f)
+        }
+        SpatialSoundKind.GESTURE_SPEED_END -> {
+            // Soft settling downward note signaling speed restored (~85 ms)
+            addTone(0.000f, 0.078f, 880f, 0.13f, 34.0f, attackSec = 0.003f, overtoneRatio = 2.0f, overtoneAmp = 0.10f, pitchSlideEndRatio = 0.72f)
+        }
+        SpatialSoundKind.GESTURE_SCRUB_ENTER -> {
+            // Crisp tactile micro-detent entering spatial scrub rail (fast 42 ms impulse + silent tail)
+            addTone(0.000f, 0.042f, 1080f, 0.18f, 68.0f, attackSec = 0.0015f, overtoneRatio = 2.0f, overtoneAmp = 0.12f)
+        }
+        SpatialSoundKind.GESTURE_SCRUB_TICK -> {
+            // Ultra-delicate watch-crown ratchet micro-click (fast 26 ms impulse + silent tail)
+            addTone(0.000f, 0.026f, 1520f, 0.17f, 115.0f, attackSec = 0.001f, overtoneRatio = 1.5f, overtoneAmp = 0.10f)
+        }
+        SpatialSoundKind.GESTURE_CANCEL -> {
+            // Soft damped low thud/drop for cancel zone or tracking interrupt (~105 ms)
+            addTone(0.000f, 0.098f, 440f, 0.15f, 28.0f, attackSec = 0.003f, overtoneRatio = 1.5f, overtoneAmp = 0.08f, pitchSlideEndRatio = 0.68f)
+        }
     }
 
     val out = ShortArray(totalSamples)
@@ -173,61 +219,107 @@ fun generateSpatialSoundPcm(kind: SpatialSoundKind): ShortArray {
  */
 object SpatialSoundEngine {
     private val cache = java.util.concurrent.ConcurrentHashMap<SpatialSoundKind, ShortArray>()
+    private val lastPlayedAtMs = java.util.concurrent.ConcurrentHashMap<SpatialSoundKind, AtomicLong>()
+    private val scrubTickBusy = AtomicBoolean(false)
     private val executor =
         Executors.newFixedThreadPool(2) { r ->
             Thread(r, "PureVideo-SpatialSfx").apply { isDaemon = true }
         }
 
+    fun playThrottled(ctx: Context, kind: SpatialSoundKind, minIntervalMs: Long = GESTURE_SCRUB_TICK_MIN_INTERVAL_MS) {
+        val now = SystemClock.elapsedRealtime()
+        val tracker = lastPlayedAtMs.computeIfAbsent(kind) { AtomicLong(Long.MIN_VALUE) }
+        val prev = tracker.get()
+        if (prev != Long.MIN_VALUE && now >= prev && (now - prev) < minIntervalMs) return
+        if (!tracker.compareAndSet(prev, now)) return
+        if (kind == SpatialSoundKind.GESTURE_SCRUB_TICK && !scrubTickBusy.compareAndSet(false, true)) {
+            return
+        }
+        play(ctx, kind)
+    }
+
+    fun playGestureMicroSound(ctx: Context, sound: GestureMicroSound) {
+        when (sound) {
+            GestureMicroSound.PAUSE -> play(ctx, SpatialSoundKind.GESTURE_PAUSE)
+            GestureMicroSound.PLAY -> play(ctx, SpatialSoundKind.GESTURE_PLAY)
+            GestureMicroSound.SPEED_START -> play(ctx, SpatialSoundKind.GESTURE_SPEED_START)
+            GestureMicroSound.SPEED_END -> play(ctx, SpatialSoundKind.GESTURE_SPEED_END)
+            GestureMicroSound.SCRUB_ENTER -> play(ctx, SpatialSoundKind.GESTURE_SCRUB_ENTER)
+            GestureMicroSound.SCRUB_TICK ->
+                playThrottled(ctx, SpatialSoundKind.GESTURE_SCRUB_TICK, GESTURE_SCRUB_TICK_MIN_INTERVAL_MS)
+            GestureMicroSound.CANCEL -> play(ctx, SpatialSoundKind.GESTURE_CANCEL)
+        }
+    }
+
     fun play(ctx: Context, kind: SpatialSoundKind) {
         val appCtx = ctx.applicationContext
         runCatching {
             executor.execute {
-                runCatching {
-                    val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-                    if (am != null) {
-                        val musicVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
-                        if (musicVol <= 0) return@runCatching
+                try {
+                    runCatching {
+                        val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                        if (am != null) {
+                            val musicVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                            if (musicVol <= 0 || am.isStreamMute(AudioManager.STREAM_MUSIC)) return@runCatching
+                        }
+                        val pcm = cache.getOrPut(kind) { generateSpatialSoundPcm(kind) }
+                        val byteLen = pcm.size * 2
+                        val track =
+                            AudioTrack.Builder()
+                                .setAudioAttributes(
+                                    AudioAttributes.Builder()
+                                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                        .build()
+                                )
+                                .setAudioFormat(
+                                    AudioFormat.Builder()
+                                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                        .setSampleRate(SPATIAL_SFX_SAMPLE_RATE)
+                                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                        .build()
+                                )
+                                .setBufferSizeInBytes(byteLen.coerceAtLeast(4096))
+                                .setTransferMode(AudioTrack.MODE_STATIC)
+                                .build()
+                        try {
+                            track.setVolume(
+                                when (kind) {
+                                    SpatialSoundKind.UPDATE_DISCOVERY -> 0.42f
+                                    SpatialSoundKind.PORTAL_ENTER -> 0.36f
+                                    SpatialSoundKind.PORTAL_FOCUS_TICK -> 0.26f
+                                    SpatialSoundKind.BROWSE_WINDOW_OPEN -> 0.38f
+                                    SpatialSoundKind.BROWSE_WINDOW_CLOSE -> 0.34f
+                                    SpatialSoundKind.GESTURE_PAUSE -> 0.26f
+                                    SpatialSoundKind.GESTURE_PLAY -> 0.26f
+                                    SpatialSoundKind.GESTURE_SPEED_START -> 0.28f
+                                    SpatialSoundKind.GESTURE_SPEED_END -> 0.24f
+                                    SpatialSoundKind.GESTURE_SCRUB_ENTER -> 0.24f
+                                    SpatialSoundKind.GESTURE_SCRUB_TICK -> 0.20f
+                                    SpatialSoundKind.GESTURE_CANCEL -> 0.25f
+                                    else -> 0.72f
+                                }
+                            )
+                            track.write(pcm, 0, pcm.size)
+                            track.play()
+                            val sleepMs =
+                                if (kind == SpatialSoundKind.GESTURE_SCRUB_TICK) 45L
+                                else (pcm.size * 1000L / SPATIAL_SFX_SAMPLE_RATE) + 24L
+                            Thread.sleep(sleepMs)
+                        } finally {
+                            runCatching { track.stop() }
+                            runCatching { track.release() }
+                        }
                     }
-                    val pcm = cache.getOrPut(kind) { generateSpatialSoundPcm(kind) }
-                    val byteLen = pcm.size * 2
-                    val track =
-                        AudioTrack.Builder()
-                            .setAudioAttributes(
-                                AudioAttributes.Builder()
-                                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
-                                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                                    .build()
-                            )
-                            .setAudioFormat(
-                                AudioFormat.Builder()
-                                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                                    .setSampleRate(SPATIAL_SFX_SAMPLE_RATE)
-                                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                                    .build()
-                            )
-                            .setBufferSizeInBytes(byteLen.coerceAtLeast(4096))
-                            .setTransferMode(AudioTrack.MODE_STATIC)
-                            .build()
-                    try {
-                        track.setVolume(
-                            when (kind) {
-                                SpatialSoundKind.UPDATE_DISCOVERY -> 0.42f
-                                SpatialSoundKind.PORTAL_ENTER -> 0.36f
-                                SpatialSoundKind.PORTAL_FOCUS_TICK -> 0.26f
-                                SpatialSoundKind.BROWSE_WINDOW_OPEN -> 0.38f
-                                SpatialSoundKind.BROWSE_WINDOW_CLOSE -> 0.34f
-                                else -> 0.72f
-                            }
-                        )
-                        track.write(pcm, 0, pcm.size)
-                        track.play()
-                        val sleepMs = (pcm.size * 1000L / SPATIAL_SFX_SAMPLE_RATE) + 40L
-                        Thread.sleep(sleepMs)
-                    } finally {
-                        runCatching { track.stop() }
-                        runCatching { track.release() }
+                } finally {
+                    if (kind == SpatialSoundKind.GESTURE_SCRUB_TICK) {
+                        scrubTickBusy.set(false)
                     }
                 }
+            }
+        }.onFailure {
+            if (kind == SpatialSoundKind.GESTURE_SCRUB_TICK) {
+                scrubTickBusy.set(false)
             }
         }
     }
