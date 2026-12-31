@@ -1,7 +1,30 @@
-# PureVideo 完整版本变更归档（`v1.0.0` → `v1.0.54`）
+# PureVideo 完整版本变更归档（`v1.0.0` → `v1.0.55`）
 
-> 本文件完整归档 PureVideo 自 `v1.0.0` 至 `v1.0.54` 的历次正式版功能清单、B3110 真机硬件实证数据、性能基准对比与空间实拍验收矩阵。  
+> 本文件完整归档 PureVideo 自 `v1.0.0` 至 `v1.0.55` 的历次正式版功能清单、B3110 真机硬件实证数据、性能基准对比与空间实拍验收矩阵。  
 > 最新正式版交付概要请见根目录 [REPORT.md](../REPORT.md)。
+
+---
+
+## `v1.0.55` Emby / Jellyfin 局域网自动服务发现、空间引导一键预填与跨版本来源兼容加固（2026-12-31）
+
+<!-- release-notes:start -->
+### Emby / Jellyfin 局域网自动发现（免手敲 IP 与端口）
+- **进入即静默探测**：打开首次引导或「添加来源」弧面铁盒画廊时，后台自动并发发送标准 UDP `7359` 局域网广播（兼容全局广播与各活跃子网定向广播，无需任何新增系统权限），毫秒级发现同局域网内的 Emby 与 Jellyfin 服务；未发现或已全部添加时保持界面纯净零打扰
+- **单台直达 / 多台自由选择**：发现单台新服务时，在标题下方固定位置淡入烟熏玻璃微光胶囊，点击自动滑至对应卡片并预填服务器名称与地址；发现多台服务时点击弹出 `ObsidianSheet` 局域网服务选择器（支持一键重新扫描），选中后自动切卡并预填表单；手动点进 Emby / Jellyfin 表单时也会复用本次发现结果提供一键填入建议
+- **反代域名与容器内网智能兼容**：完整保留服务端通告的 HTTPS 反向代理域名、自定义端口与子路径，仅在回传地址为不可达回环或容器内网 IP 时自动替换为回包来源 IP
+
+### 跨版本数据安全与预览包体验优化
+- **向后兼容未知来源类型**：从预览/实验分支切回正式版时，安全跳过暂不支持的已保存来源类型并完整保留原始加密配置，彻底避免切换来源弹窗异常崩溃
+- **PR 预览包升级**：开源 CI 预览构建改用独立签名并直接产出原生 `.apk` 文件，下载即装无需解压
+<!-- release-notes:end -->
+
+> 正式版 `v1.0.55` (`versionCode = 155`) · 字节数 `55,330,547` B（`52.77 MiB`） · SHA-256 `5dd61900e17fc5ba3ede6d89ccd687c7aba857ee88376ba1775690cddedfa896` · JVM 单测 `302 / 302 PASS`（`CoreTest` 186 + `UpdatePolicyTest` 28 + `BiliHighBitrateStreamingTest` 16 + `CinemaMultiWindowTest` 16 + `BiliKeepAliveAndPlaybackStabilityTest` 14 + `EmbyJellyfinCompatTest` 11 + `LanMediaDiscoveryTest` 9 + `MainlineFixesTest` 6 + `SpatialOnboardingTest` 6 + `SmbServerRootTest` 5 + `LanDiscoverySessionTest` 4 + `VaultSourceTest` 1） · 全部 15 个 `arm64-v8a` `.so` 通过 16 KiB `PT_LOAD` 对齐校验 · 无私钥 Vibe Lab 三变体合规门禁 0 违规、0 新增权限。
+
+1. **Emby / Jellyfin 并发 UDP `7359` 局域网服务发现与空间门户集成（`core/source/LanMediaDiscovery.kt` · `ui/LanDiscoveryUi.kt` · `ui/OnboardingPortal.kt` · `ui/Browse.kt` · `ui/Dialogs.kt` · `ui/Icons.kt` · `LanMediaDiscoveryTest.kt` · `LanDiscoverySessionTest.kt` · PR [#17](https://github.com/njzydark/PureVideo/pull/17)）**
+   - `LanMediaDiscovery` 采用分品牌独立临时 UDP Socket 并发发送 `who is EmbyServer?` 与 `who is JellyfinServer?` 至 `255.255.255.255:7359` 及全部活跃 IPv4 非回环网卡子网广播地址，按流式回调即时吐出首包（实测 ~22 ms），退出门户自动取消协程释放 Socket；严格保留合法 HTTPS/HTTP 域名与反代子路径，兼容 Jellyfin `EndpointAddress` 回退，自动纠偏 `127.0.0.1`/`0.0.0.0` 及跨网段 `172.17–31.x.x`/`10.42.x.x` 容器内网地址并按 `(kind, id/url)` 稳定去重排序。
+   - `SpatialOnboardingPortal` 在 `FIRST_LAUNCH` 与 `ADD_SOURCE` 两种模式下均启动静默异步发现，于 `PortalFloatingHeader` 下方预留固定 `42 dp` 透明槽位（零布局跳动、随 `chromeAlpha` 景深退让淡出），过滤本地已保存源后提供单台胶囊直达、多台 `ObsidianSheet` 列表选择 + 重新扫描，以及手动打开 Emby/Jellyfin 表单时的非侵入式建议胶囊；全套状态已在 PICO 空间模拟器完成真实 UDP `7359` 端到端实拍验收。
+2. **加密 Vault 向前兼容保护与 CI 预览包直传优化（`core/storage/Vault.kt` · `VaultSourceTest.kt` · `.github/workflows/{ci,release}.yml` · `app/build.gradle.kts`）**
+   - `Vault.sources()` 遇到其他分支写入的未知枚举 `Kind` 时安全跳过且不覆盖原始加密载荷，补齐回归测试；CI 隔离独立 `PUREVIDEO_PREVIEW_*` 预览签名并在 `upload-artifact@v7` 启用 `archive: false` 直接输出原生 `.apk`。
 
 ---
 
