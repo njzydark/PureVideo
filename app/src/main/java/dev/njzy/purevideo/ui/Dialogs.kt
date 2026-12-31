@@ -387,7 +387,7 @@ fun Qr(l: Library) {
 }
 
 @Composable
-fun Dialogs(l: Library, local: () -> Unit) {
+internal fun Dialogs(l: Library, local: () -> Unit, discovery: LanDiscoverySession?) {
     val what = l.sheet
     val clip = LocalClipboardManager.current
     val offlineTasks by l.offline.tasks.collectAsState()
@@ -506,6 +506,12 @@ fun Dialogs(l: Library, local: () -> Unit) {
                 var root by remember { mutableStateOf("") }
 
                 when (what) {
+                    LAN_PICKER -> if (discovery != null) {
+                        val scope = rememberCoroutineScope()
+                        DiscoveryPicker(discovery) { server ->
+                            scope.launch { discovery.connect(l, server) }
+                        }
+                    }
                     "切换来源" -> {
                         Column(Modifier.fillMaxWidth()) {
                             l.sources.forEachIndexed { idx, s ->
@@ -992,6 +998,7 @@ fun Dialogs(l: Library, local: () -> Unit) {
                         MediaServerConnectionForm(
                             kind = serverKind,
                             defaultTitle = defaultTitle,
+                            discovery = discovery.takeIf { editing == null },
                             editing = editing,
                             busy = l.busy,
                             onSubmit = { connectBlock ->
@@ -1176,6 +1183,7 @@ fun Dialogs(l: Library, local: () -> Unit) {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MediaServerConnectionForm(
+    discovery: LanDiscoverySession?,
     kind: Kind,
     defaultTitle: String,
     editing: SourceInstance?,
@@ -1183,8 +1191,9 @@ private fun MediaServerConnectionForm(
     onSubmit: (connectBlock: () -> SourceInstance) -> Unit,
 ) {
     val formKey = editing?.id ?: "new-${kind.name}"
-    var name by remember(formKey) { mutableStateOf(editing?.name.orEmpty()) }
-    var input by remember(formKey) { mutableStateOf(editing?.root.orEmpty()) }
+    val prefill = discovery?.prefill?.takeIf { it.kind == kind }
+    var name by remember(formKey) { mutableStateOf(editing?.name ?: prefill?.name.orEmpty()) }
+    var input by remember(formKey) { mutableStateOf(editing?.root ?: prefill?.url.orEmpty()) }
     var user by remember(formKey) { mutableStateOf(editing?.user.orEmpty()) }
     var pw by remember(formKey) { mutableStateOf("") }
     var token by remember(formKey) { mutableStateOf("") }
@@ -1240,6 +1249,12 @@ private fun MediaServerConnectionForm(
 
     Field("显示名称", name) { name = it }
     Field("服务器地址（含 http:// 或 https://）", input) { input = it }
+    if (discovery != null && prefill == null) {
+        DiscoverySuggestions(discovery, kind) { server ->
+            name = server.name
+            input = server.url
+        }
+    }
     Field("用户名", user) { user = it }
     Field(
         if (editing != null) "密码（留空保持原凭据不变）" else "密码",

@@ -4908,6 +4908,10 @@ fun WindowContainerScope.HomePage() {
                 l.noteUserDraggedBrowseWindow(bw.value.roundToInt(), bh.value.roundToInt())
             }
         }
+        val discovery = if (!isPlayer && isPortalVisibleInTree(l.portalPhase)) {
+            // l.sources mirrors the Vault and includes changes made since startup.
+            remember(l, l.onboardingPortalMode) { LanDiscoverySession(l.sources.toList()) }
+        } else null
         val libraryFadingOutToPortal = l.portalPhase == PortalTransitionPhase.ENTERING_FROM_LIB
         val showLibraryContent = !isPlayer && !waitingBrowseWindowSettle && !portalTransparent
         val browseRevealAlpha by
@@ -4936,8 +4940,17 @@ fun WindowContainerScope.HomePage() {
                 }
             }
             val portalMode = l.onboardingPortalMode
-            if (isPortalVisibleInTree(l.portalPhase) && portalMode != null) {
+            if (discovery != null && portalMode != null) {
+                val portalScope = rememberCoroutineScope()
+                LaunchedEffect(l.sheet) {
+                    if (l.sheet.isEmpty()) discovery.prefill = null
+                }
                 SpatialOnboardingPortal(
+                    discovery = discovery,
+                    onDiscover = { server ->
+                        if (server == null) l.modal(LAN_PICKER)
+                        else portalScope.launch { discovery.connect(l, server) }
+                    },
                     mode = portalMode,
                     items = l.portalItems,
                     focusedIndex = l.portalFocusedIndex,
@@ -4978,7 +4991,7 @@ fun WindowContainerScope.HomePage() {
             )
         }
 
-        if (l.sheet != "" || l.error != "") Dialogs(l, local)
+        if (l.sheet != "" || l.error != "") Dialogs(l, local, discovery)
     }
     }
 }

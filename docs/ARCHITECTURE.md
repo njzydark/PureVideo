@@ -69,6 +69,7 @@
 | | `core/offline/OfflineDownloadService.kt` | Android 15 `dataSync` 合规前台服务：`purevideo_offline_downloads` 实时进度/网速/暂停继续取消通知、`purevideo_offline_done` 完成通知与 `PendingIntent` 深链 |
 | **媒体源层** | `core/source/Http.kt` | 共享 `OkHttpClient`（安全跨源 302 鉴权剥离）、96 MiB 并发图床缓存 `artClient`、Emby/Jellyfin `MediaBrowser` 鉴权头 |
 | | `core/source/Emby.kt` | Emby 4.x & Jellyfin REST 客户端：多库筛选、Hero 策展 `selectHomeHeroEntries`、ClearLogo、ThemeMedia（`EnableThemeSongs/Videos` + 伪 `theme.strm` 提取隐藏）、合并动画库封面回退（`resolveEmbySeriesFallbackArtwork`）、多版本结构化解析、演职员与相似推荐、片头片尾章节标记、外挂字幕、302 刷新与进度回写 |
+| | `core/source/LanMediaDiscovery.kt` · `ui/LanDiscoveryUi.kt` | 首次引导和添加来源门户各自启动一次 1.8 秒的 UDP 7359 扫描。两个品牌用独立套接字并发广播，逐条返回并在退出时关闭。结果只保留在本次门户会话中，顶部仅提示未添加的服务。选择结果只预填名称和地址，仍由用户确认后测试并保存。 |
 | | `core/source/Bili.kt` · `core/source/bili/*` | 哔哩哔哩模块化核心门面及 13 个子模块（`BiliModels`/`BiliWbi`/`BiliAuth`/`BiliClient`/`BiliCdnSelector`/`BiliPlayUrl`/`BiliPgc`/`BiliFeed`/`BiliPersonal`/`BiliLive`/`BiliLiveDanmaku`/`BiliActions`/`BiliParsers`）：QR 登录与 RSA-OAEP Cookie 续期、WBI 签名与 `-352` 自愈、6 大频道（推荐/发现 `ranking/v2`+`newlist`/直播/热门/动态/我的）、PGC 番剧与 UGC 多 CDN 打分（SDR 规避 Media3 `HevcConfig` 崩溃）、直播 HLS + WSS 实时弹幕、全套 CSRF 互动闭环 |
 | | `core/source/Smb.kt` | SMB v2/v3 URL 解析与路径拼接、引用计数 20s 保活 `SmbSessionPool`、目录浏览与 NAS 杂项过滤 |
 | | `core/source/Files.kt` | WebDAV（`PROPFIND`、Basic/Digest、302 跳转、同目录外挂字幕配对）与 Android SAF 本机目录浏览 |
