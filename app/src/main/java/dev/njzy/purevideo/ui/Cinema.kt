@@ -3789,18 +3789,39 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                 label = "cinemaActivationToastAlpha",
             )
 
-        // Intro / Credits skip micro-capsule from Emby / MKV chapter markers (derivedStateOf isolates a.time)
+        // Intro / Recap / Credits skip micro-capsule:
+        // Priority: Jellyfin MediaSegments > Emby/Bili MarkerType > valid MKV chapters > async Community DB (IntroDB > TheIntroDB v2)
+        // (derivedStateOf isolates a.time & a.duration ticks so Cinema() only recomposes when visibleSkipSeg changes)
         val activeChapters = a.t.title?.chapters ?: a.t.item.chapters
-        val skipSeg by
-            remember(a, activeChapters) {
+        val activeMediaSegments = a.t.skipSegments
+        val activeExternalIds = a.t.externalIds
+        var communitySkipSegments by remember(a.t.key) { mutableStateOf<List<MediaSkipSegment>>(emptyList()) }
+        LaunchedEffect(a.t.key, activeExternalIds, a.t.isLive) {
+            communitySkipSegments = emptyList()
+            if (!a.t.isLive && activeExternalIds != null) {
+                communitySkipSegments = fetchCommunitySkipSegments(activeExternalIds)
+            }
+        }
+        var dismissedSkipIds by remember(a.t.key) { mutableStateOf<Set<String>>(emptySet()) }
+        val visibleSkipSeg by
+            remember(a, a.t.key, activeChapters, activeMediaSegments) {
                 derivedStateOf {
-                    if (a.error.isEmpty() && !a.loading && a.autoNextCountdownSec <= 0) {
-                        detectActiveSkipSegment(a.time, a.duration, activeChapters)
+                    if (
+                        a.error.isEmpty() &&
+                            !a.loading &&
+                            !a.t.isLive &&
+                            a.autoNextCountdownSec <= 0
+                    ) {
+                        detectActiveSkipSegment(
+                            positionMs = a.time,
+                            durationMs = a.duration,
+                            chapters = activeChapters,
+                            mediaSegments = activeMediaSegments,
+                            communitySegments = communitySkipSegments,
+                        )?.takeIf { it.id !in dismissedSkipIds }
                     } else null
                 }
             }
-        var dismissedSkipId by remember(a.t.key) { mutableStateOf("") }
-        val visibleSkipSeg = skipSeg?.takeIf { it.id != dismissedSkipId }
 
         val showAboveScreenDanmaku =
             a.t.source.kind == Kind.BILI &&
@@ -3856,7 +3877,8 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                             .graphicsLayer { alpha = toastAlpha },
                 )
             }
-            if (visibleSkipSeg != null) {
+            val activeSkipSeg = visibleSkipSeg
+            if (activeSkipSeg != null) {
                 Box(
                     Modifier.align(Alignment.BottomEnd)
                         .padding(end = 16.dp, bottom = 16.dp)
@@ -3864,16 +3886,21 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                         .padding(10.dp)
                 ) {
                     Pill(
-                        name = visibleSkipSeg.label,
+                        name = activeSkipSeg.label,
                         icon = PVIcons.SkipNext,
                         compact = true,
                     ) {
-                        dismissedSkipId = visibleSkipSeg.id
+                        dismissedSkipIds = dismissedSkipIds + activeSkipSeg.id
                         val skipAutoNext = a.autoNextCandidate
-                        if (visibleSkipSeg.label == "跳过片尾" && skipAutoNext != null) {
+                        if (
+                            shouldSkipOutroAdvanceToNextEpisode(
+                                segment = activeSkipSeg,
+                                hasAutoNextCandidate = skipAutoNext != null,
+                            ) && skipAutoNext != null
+                        ) {
                             a.playAutoNext(skipAutoNext)
                         } else {
-                            a.seek(visibleSkipSeg.targetMs)
+                            a.seek(activeSkipSeg.targetMs, summonControls = false)
                         }
                     }
                 }

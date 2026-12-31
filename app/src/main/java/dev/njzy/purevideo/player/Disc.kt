@@ -497,6 +497,8 @@ internal fun resolveDiscInternal(
         externalSubs = t.externalSubs,
         episodeQueue = t.episodeQueue,
         prewarmToken = prewarmToken,
+        skipSegments = t.skipSegments,
+        externalIds = t.externalIds,
     )
 }
 
