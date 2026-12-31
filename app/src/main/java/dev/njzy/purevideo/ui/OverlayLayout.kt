@@ -571,11 +571,59 @@ fun evaluateDraggedPlayerWindow(
     )
 }
 
-// PICO OS 6 CaptionBarType.AutomaticHide 自身已内置约 3 秒隐藏倒计时，将其与我们底栏 2.2 秒眼控淡出缓冲并行运行而非串行叠加，避免系统底栏在播放控条消失后还额外滞留 3 秒。
+// PICO OS 6 CaptionBarType.AutomaticHide 自身已内置约 3 秒隐藏倒计时，将其与底栏真实自动收起并行同步，避免系统底栏在播放控条卸载后额外滞留。
 const val PLAYER_CAPTION_BAR_IDLE_HIDE_DELAY_MS = 0L
+const val PLAYER_CONTROLS_AUTO_HIDE_MS = 4_500L
+const val PLAYER_LOCK_PILL_AUTO_HIDE_MS = 3_000L
+const val PLAYER_CONTROLS_FADE_OUT_MS = 220L
 const val WINDOW_RESIZE_UNLOCK_SETTLE_MS = 35L
 const val WINDOW_RESIZE_CONVERGENCE_TOLERANCE_DP = 16
 const val WINDOW_RESIZE_MATCH_TOLERANCE_DP = 12
+
+enum class PlayerControlsAutoHideDecision {
+    KEEP_VISIBLE,
+    AUTO_HIDE,
+}
+
+/**
+ * Pure JVM deterministic auto-hide policy for the bottom playback control capsule & lock pill:
+ * - Normal playback (`!locked`): auto-hides after [PLAYER_CONTROLS_AUTO_HIDE_MS] (`4.5 s`) when
+ *   actively playing, with no blocking side drawer (persistent Bilibili Dual Wings do NOT block!),
+ *   no bottom popover, no timeline scrub/tap preview, no auto-next countdown, and no error dialog.
+ * - Locked mode (`locked == true`): auto-hides the floating "解锁控制" capsule after
+ *   [PLAYER_LOCK_PILL_AUTO_HIDE_MS] (`3.0 s`) whenever no error dialog is active.
+ */
+fun resolvePlayerControlsAutoHide(
+    visible: Boolean,
+    locked: Boolean,
+    activePlaying: Boolean,
+    elapsedSinceLastTouchMs: Long,
+    hasBlockingDrawer: Boolean,
+    hasBottomPopoverOpen: Boolean,
+    isTimelineScrubbing: Boolean,
+    autoNextCountdownSec: Int,
+    hasError: Boolean,
+    normalTimeoutMs: Long = PLAYER_CONTROLS_AUTO_HIDE_MS,
+    lockedTimeoutMs: Long = PLAYER_LOCK_PILL_AUTO_HIDE_MS,
+): PlayerControlsAutoHideDecision {
+    if (!visible || hasError) return PlayerControlsAutoHideDecision.KEEP_VISIBLE
+    val elapsed = elapsedSinceLastTouchMs.coerceAtLeast(0L)
+    if (locked) {
+        return if (elapsed >= lockedTimeoutMs) PlayerControlsAutoHideDecision.AUTO_HIDE
+        else PlayerControlsAutoHideDecision.KEEP_VISIBLE
+    }
+    if (
+        !activePlaying ||
+            hasBlockingDrawer ||
+            hasBottomPopoverOpen ||
+            isTimelineScrubbing ||
+            autoNextCountdownSec > 0
+    ) {
+        return PlayerControlsAutoHideDecision.KEEP_VISIBLE
+    }
+    return if (elapsed >= normalTimeoutMs) PlayerControlsAutoHideDecision.AUTO_HIDE
+    else PlayerControlsAutoHideDecision.KEEP_VISIBLE
+}
 
 /**
  * Returns true when Bilibili VOD is actively in persistent Dual Wings viewing mode
@@ -636,7 +684,7 @@ fun resolvePlayerScreenTapAction(
         !persistentBiliDualWings && (leftPanel == "选集" || leftPanel == "详情") ->
             PlayerScreenTapAction.CLOSE_LEFT_WING
         locked -> PlayerScreenTapAction.TOUCH_LOCKED
-        visible && barIdle && elapsedSinceLastTouchMs >= 5_800L ->
+        visible && barIdle && elapsedSinceLastTouchMs >= PLAYER_CONTROLS_AUTO_HIDE_MS ->
             PlayerScreenTapAction.WAKE_IDLE_CONTROLS
         visible -> PlayerScreenTapAction.HIDE_CONTROLS
         else -> PlayerScreenTapAction.SHOW_CONTROLS

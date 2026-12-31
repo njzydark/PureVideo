@@ -1,6 +1,8 @@
 package dev.njzy.purevideo.ui
 
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween as composeTween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -13,6 +15,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import kotlinx.coroutines.delay
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
@@ -151,6 +155,7 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
             a.activePopover = BottomPopover.NONE
             a.volumePopoverOpen = false
             a.hasBottomPopoverOpen = false
+            a.timelineTapPreviewActive = false
         }
     }
 
@@ -160,20 +165,43 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
 
     var tapPreviewMs by remember { mutableStateOf<Long?>(null) }
     var tapPreviewCenterXDp by remember { mutableStateOf<Dp?>(null) }
+    LaunchedEffect(tapPreviewMs) {
+        a.timelineTapPreviewActive = (tapPreviewMs != null)
+    }
+    // Safety auto-reset so the library hover tooltip can NEVER stick or block auto-hide if OS drops Exit
+    LaunchedEffect(libraryButtonHovered, a.visible, a.barIdle, a.locked, activePopover) {
+        if (!a.visible || a.barIdle || a.locked || activePopover != BottomPopover.NONE) {
+            libraryButtonHovered = false
+        } else if (libraryButtonHovered) {
+            delay(2_500L)
+            libraryButtonHovered = false
+        }
+    }
     val trackStartDp = 22.dp + 48.dp + 12.dp
     val trackWidthDp = (barWidth - 22.dp * 2 - 48.dp - 52.dp - 12.dp * 2).coerceAtLeast(120.dp)
-    val barShouldIdleFade =
+    val controlsFadingOut =
         a.barIdle &&
-            !a.locked &&
             activePopover == BottomPopover.NONE &&
             !hasBlockingPlayerDrawer(a.panel, a.leftPanel, a.isPersistentBiliDualWings) &&
             a.candidate == null &&
-            tapPreviewMs == null &&
-            !(dualWindow && libraryButtonHovered)
+            tapPreviewMs == null
+    var appeared by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { appeared = true }
+    val controlsAlpha by
+        animateFloatAsState(
+            targetValue = if (appeared && !controlsFadingOut) 1f else 0f,
+            animationSpec =
+                composeTween(
+                    durationMillis =
+                        if (controlsFadingOut) PLAYER_CONTROLS_FADE_OUT_MS.toInt() else 160,
+                    easing = FastOutSlowInEasing,
+                ),
+            label = "controlsBarAlpha",
+        )
 
     // Narrow, sleek, strictly symmetric Dark Obsidian Spatial Glass playback capsule.
-    // Anchored tightly at bottomBarOffsetY with ZERO permanent invisible overhang above it so
-    // floating Volume / Speed / Scene popovers above the bar receive 100% unobstructed eye-gaze rays.
+    // Driven by deterministic fade-out + real Augment unmount (zero reliance on flaky RenderNode
+    // hover-exit transitions or sticky pointer hover flags).
     Augment(
         anchor = NormalizedPoint3D(0.5f, 1f, 0f),
         alignment = AugmentContentAlignment.TopCenter,
@@ -187,11 +215,15 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                 pivot = NormalizedPoint3D(0.5f, 0f, 0f),
             ),
         cornerRadius = if (a.locked) 24.dp else 26.dp,
-        enableMaterialBackground = a.locked,
+        enableMaterialBackground = false,
     ) {
         AttachKeyboardShortcutWindowBridge()
         if (a.locked) {
-            Box(Modifier.obsidianAugment(24.dp).padding(5.dp)) {
+            Box(
+                Modifier.graphicsLayer { alpha = controlsAlpha }
+                    .frostedGlassIsland(RoundedCornerShape(24.dp), PVColors.obsidianGlassGradient)
+                    .padding(5.dp)
+            ) {
                 Pill("解锁控制", icons.LockOpen, compact = true) {
                     a.locked = false
                     a.touch()
@@ -200,7 +232,17 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
         } else {
             Column(
                 Modifier.width(barWidth)
-                    .gazeHoldControlVisibility(idle = barShouldIdleFade, cornerRadius = 26.dp)
+                    .graphicsLayer { alpha = controlsAlpha }
+                    .pointerInput(a) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val ev = awaitPointerEvent(PointerEventPass.Initial)
+                                if (ev.type == PointerEventType.Press) {
+                                    a.touch()
+                                }
+                            }
+                        }
+                    }
                     .frostedGlassIsland(RoundedCornerShape(26.dp), PVColors.obsidianGlassGradient)
                     .padding(horizontal = 22.dp, vertical = 11.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
