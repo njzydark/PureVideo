@@ -780,6 +780,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
             isMvc3d = isMvc3d,
             durationMs = duration,
             currentPositionMs = time,
+            isPlaying = playing,
         )
     }
 
@@ -799,7 +800,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
             "PureVideoGesture",
             "$event phase=${gestureArbiter.phase} elapsedMs=$elapsedMs " +
                 "dxDp=${"%.1f".format(dxDp)} upwardDp=${"%.1f".format(upwardDp)} " +
-                "durationMs=${guards.durationMs} caps=($capsStr)$suffix",
+                "playing=${guards.isPlaying} durationMs=${guards.durationMs} caps=($capsStr)$suffix",
         )
     }
 
@@ -814,11 +815,13 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
     ) {
         if (prevPhase == nextPhase) return
         val event =
-            when (nextPhase) {
-                SpatialGesturePhase.ARMING -> "ENTER_ARMING"
-                SpatialGesturePhase.LONG_PRESS_SPEED -> "LOCK_SPEED"
-                SpatialGesturePhase.HORIZONTAL_SCRUB -> "ENTER_SCRUB"
-                SpatialGesturePhase.SUPPRESSED_VERTICAL -> "SUPPRESSED_VERTICAL"
+            when {
+                prevPhase == SpatialGesturePhase.LONG_PRESS_SPEED &&
+                    nextPhase == SpatialGesturePhase.HORIZONTAL_SCRUB -> "BREAKOUT_SPEED_TO_SCRUB"
+                nextPhase == SpatialGesturePhase.ARMING -> "ENTER_ARMING"
+                nextPhase == SpatialGesturePhase.LONG_PRESS_SPEED -> "LOCK_SPEED"
+                nextPhase == SpatialGesturePhase.HORIZONTAL_SCRUB -> "ENTER_SCRUB"
+                nextPhase == SpatialGesturePhase.SUPPRESSED_VERTICAL -> "SUPPRESSED_VERTICAL"
                 else -> return
             }
         logGestureLifecycle(
@@ -909,6 +912,10 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
             extra = "ch=$channel pid=$pointerId",
         )
         applyGestureActions(actions, nowMs)
+        if (gestureTempSpeed != null && !gestureArbiter.isTempSpeedActive) {
+            gestureTempSpeed = null
+            applyEffectivePlaybackSpeedNow()
+        }
         syncGestureStateFromArbiter(nowMs, allowTimerWake = true)
     }
 
@@ -945,6 +952,10 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
             )
         }
         applyGestureActions(actions, nowMs)
+        if (gestureTempSpeed != null && !gestureArbiter.isTempSpeedActive) {
+            gestureTempSpeed = null
+            applyEffectivePlaybackSpeedNow()
+        }
         syncGestureStateFromArbiter(nowMs, allowTimerWake = true)
     }
 
@@ -2935,6 +2946,15 @@ fun Cinema(l: Library, t: PlaybackTarget) {
     ) {
         val guards = a.currentGestureGuards()
         if (guards.locked || guards.hasBlockingOverlay) {
+            a.handleScreenGestureCancel(pointerId = null, showInterruptToast = false)
+        }
+    }
+    LaunchedEffect(a.playing) {
+        if (
+            !a.playing &&
+                (a.gestureArbiter.phase == SpatialGesturePhase.ARMING ||
+                    a.gestureArbiter.phase == SpatialGesturePhase.LONG_PRESS_SPEED)
+        ) {
             a.handleScreenGestureCancel(pointerId = null, showInterruptToast = false)
         }
     }

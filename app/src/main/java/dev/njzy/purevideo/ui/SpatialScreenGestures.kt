@@ -22,6 +22,8 @@ const val GESTURE_POST_ACTION_COOLDOWN_MS = 200L
 
 const val GESTURE_DRAG_DEADZONE_DP = 18f
 const val GESTURE_DRAG_HORIZONTAL_DOMINANCE = 1.45f
+const val GESTURE_SPEED_BREAKOUT_DRAG_DP = 52f
+const val GESTURE_SPEED_BREAKOUT_HORIZONTAL_DOMINANCE = 2.0f
 const val GESTURE_TAP_SLOP_DP = 30f
 const val GESTURE_VERTICAL_CANCEL_TAP_DP = 110f
 
@@ -84,6 +86,7 @@ data class SpatialGestureGuards(
     val isMvc3d: Boolean = false,
     val durationMs: Long = 0L,
     val currentPositionMs: Long = 0L,
+    val isPlaying: Boolean = true,
 )
 
 data class SpatialGestureCapabilities(
@@ -101,7 +104,7 @@ fun resolveSpatialGestureCapabilities(
     val speedTarget = config.sanitizedLongPressSpeed
     return SpatialGestureCapabilities(
         canDoubleTap = !blocked && config.doubleTapEnabled,
-        canLongPressSpeed = !blocked && !guards.isLive && !guards.isMvc3d && speedTarget > 0.1f,
+        canLongPressSpeed = !blocked && guards.isPlaying && !guards.isLive && !guards.isMvc3d && speedTarget > 0.1f,
         longPressTargetSpeed = speedTarget,
         canHorizontalScrub = !blocked && !guards.isLive && config.horizontalScrubEnabled && guards.durationMs > 0L,
     )
@@ -473,8 +476,8 @@ class ScrubTickThrottle(
  * Unifies:
  * - Single tap (`0 ms` immediate when double-tap is OFF or locked/blocking overlay; `230 ms` window when ON)
  * - Full-screen double-tap Play/Pause (zero hidden spatial zones)
- * - Long-press temporary speed (`0–150ms` silent → `150–350ms` arming → `>=350ms` locked speed; immune to hand wobble; unconditional restore on UP/CANCEL/blur/pause)
- * - Pinch + horizontal spatial scrub (`<350ms`, `|dx| >= 18dp`, `|dx| > 1.45 * |dy|`, nonlinear curve, upward cancel zone with hysteresis, commit ONLY on UP & !cancelZone, zero seek on CANCEL)
+ * - Long-press temporary speed (`0–150ms` silent → `150–350ms` arming → `>=350ms` locked speed; disabled while paused; immune to small hand wobble while allowing deliberate `±52dp` horizontal breakout into scrub; unconditional restore on UP/CANCEL/blur/pause)
+ * - Pinch + horizontal spatial scrub (`<350ms` or breakout from speed, nonlinear curve, upward cancel zone with hysteresis, commit ONLY on UP & !cancelZone, zero seek on CANCEL, works while paused)
  * - `200 ms` post-action cooldown suppressing residual release micro-events
  * - Dual-channel (`SPATIAL_ECS` vs `FALLBACK_2D`) ownership deduplication
  */
@@ -486,6 +489,8 @@ class SpatialScreenGestureArbiter(
     private val dragDeadzoneDp: Float = GESTURE_DRAG_DEADZONE_DP,
     private val horizontalDominance: Float = GESTURE_DRAG_HORIZONTAL_DOMINANCE,
     private val tapSlopDp: Float = GESTURE_TAP_SLOP_DP,
+    private val speedBreakoutDragDp: Float = GESTURE_SPEED_BREAKOUT_DRAG_DP,
+    private val speedBreakoutHorizontalDominance: Float = GESTURE_SPEED_BREAKOUT_HORIZONTAL_DOMINANCE,
 ) {
     var phase: SpatialGesturePhase = SpatialGesturePhase.IDLE
         private set
@@ -510,8 +515,16 @@ class SpatialScreenGestureArbiter(
             longPressTargetSpeed = DEFAULT_GESTURE_LONG_PRESS_SPEED,
             canHorizontalScrub = true,
         )
+    private var lastMoveDxDp: Float = 0f
+    private var lastMoveUpwardDp: Float = 0f
+    private var speedLockAnchorDxDp: Float = 0f
+    private var speedLockAnchorUpwardDp: Float = 0f
+
     private var scrubOriginMs: Long = 0L
     private var scrubDurationMs: Long = 0L
+    private var scrubOriginDxDp: Float = 0f
+    private var scrubOriginUpwardDp: Float = 0f
+    private var scrubActiveDeadzoneDp: Float = dragDeadzoneDp
     private var scrubTargetMs: Long = 0L
     private var scrubDeltaMs: Long = 0L
     private var scrubCancelZone: Boolean = false
@@ -587,8 +600,16 @@ class SpatialScreenGestureArbiter(
         isSecondTapCandidate = continuingDoubleTap
         tapExceededSlop = false
 
+        lastMoveDxDp = 0f
+        lastMoveUpwardDp = 0f
+        speedLockAnchorDxDp = 0f
+        speedLockAnchorUpwardDp = 0f
+
         scrubOriginMs = guards.currentPositionMs.coerceIn(0L, guards.durationMs.coerceAtLeast(0L))
         scrubDurationMs = guards.durationMs.coerceAtLeast(0L)
+        scrubOriginDxDp = 0f
+        scrubOriginUpwardDp = 0f
+        scrubActiveDeadzoneDp = dragDeadzoneDp
         scrubTargetMs = scrubOriginMs
         scrubDeltaMs = 0L
         scrubCancelZone = false
@@ -616,6 +637,9 @@ class SpatialScreenGestureArbiter(
             return onCancel(pointerId, nowMs, showInterruptToast = false)
         }
 
+        lastMoveDxDp = dxDp
+        lastMoveUpwardDp = upwardDp
+
         val actions = ArrayList<SpatialGestureAction>(2)
         val absDx = abs(dxDp)
         val absDy = abs(upwardDp)
@@ -626,7 +650,42 @@ class SpatialScreenGestureArbiter(
 
         when (phase) {
             SpatialGesturePhase.LONG_PRESS_SPEED -> {
-                // Once locked in temporary speed, hand wobble MUST NEVER jump into horizontal scrub!
+                val liveCaps = resolveSpatialGestureCapabilities(config, guards)
+                if (!liveCaps.canLongPressSpeed) {
+                    return onCancel(pointerId, nowMs, showInterruptToast = false)
+                }
+                if (guards.durationMs > 0L) scrubDurationMs = guards.durationMs
+
+                val relDx = dxDp - speedLockAnchorDxDp
+                val relDy = upwardDp - speedLockAnchorUpwardDp
+                val absRelDx = abs(relDx)
+                val absRelDy = abs(relDy)
+
+                if (
+                    activeCaps.canHorizontalScrub &&
+                        scrubDurationMs > 0L &&
+                        absRelDx >= speedBreakoutDragDp &&
+                        absRelDx > speedBreakoutHorizontalDominance * absRelDy
+                ) {
+                    phase = SpatialGesturePhase.HORIZONTAL_SCRUB
+                    isSecondTapCandidate = false
+                    clearTransient()
+                    scrubOriginMs = guards.currentPositionMs.coerceIn(0L, scrubDurationMs)
+                    scrubOriginDxDp = dxDp
+                    scrubOriginUpwardDp = upwardDp
+                    scrubActiveDeadzoneDp = 0f
+                    scrubTargetMs = scrubOriginMs
+                    scrubDeltaMs = 0L
+                    scrubCancelZone = false
+                    lastDetentBucket = 0L
+                    tickThrottle.reset()
+                    actions += SpatialGestureAction.StopTempSpeed
+                    actions += SpatialGestureAction.PlayMicroSound(GestureMicroSound.SCRUB_ENTER)
+                    updateScrubPreview(dxDp, upwardDp, nowMs, actions)
+                    return actions
+                }
+
+                // Small hand wobble stays stably locked in temporary speed
                 return emptyList()
             }
 
@@ -689,14 +748,16 @@ class SpatialScreenGestureArbiter(
         nowMs: Long,
         actions: MutableList<SpatialGestureAction>,
     ) {
+        val relScrubDx = dxDp - scrubOriginDxDp
+        val relScrubUpward = upwardDp - scrubOriginUpwardDp
         val prevCancel = scrubCancelZone
         val nextCancel =
             if (!prevCancel) {
-                upwardDp >= GESTURE_SCRUB_CANCEL_ENTER_UPWARD_DP ||
-                    upwardDp <= GESTURE_SCRUB_CANCEL_ENTER_DOWNWARD_DP
+                relScrubUpward >= GESTURE_SCRUB_CANCEL_ENTER_UPWARD_DP ||
+                    relScrubUpward <= GESTURE_SCRUB_CANCEL_ENTER_DOWNWARD_DP
             } else {
-                !(upwardDp <= GESTURE_SCRUB_CANCEL_EXIT_UPWARD_DP &&
-                    upwardDp >= GESTURE_SCRUB_CANCEL_EXIT_DOWNWARD_DP)
+                !(relScrubUpward <= GESTURE_SCRUB_CANCEL_EXIT_UPWARD_DP &&
+                    relScrubUpward >= GESTURE_SCRUB_CANCEL_EXIT_DOWNWARD_DP)
             }
         scrubCancelZone = nextCancel
 
@@ -706,10 +767,10 @@ class SpatialScreenGestureArbiter(
 
         val mapped =
             mapSpatialScrubDeltaMs(
-                dxDp = dxDp,
+                dxDp = relScrubDx,
                 originMs = scrubOriginMs,
                 durationMs = scrubDurationMs,
-                deadzoneDp = dragDeadzoneDp,
+                deadzoneDp = scrubActiveDeadzoneDp,
             )
         scrubTargetMs = mapped.targetMs
         scrubDeltaMs = mapped.deltaMs
@@ -765,13 +826,22 @@ class SpatialScreenGestureArbiter(
                 if (guards.locked || guards.hasBlockingOverlay) {
                     return actions + onCancel(activePointerId, nowMs, showInterruptToast = false)
                 }
-                if (!activeCaps.canLongPressSpeed) {
+                val liveCaps = resolveSpatialGestureCapabilities(config, guards)
+                if (!activeCaps.canLongPressSpeed || !liveCaps.canLongPressSpeed) {
+                    if (phase == SpatialGesturePhase.ARMING) {
+                        phase = SpatialGesturePhase.POINTER_DOWN
+                        if (hudState is SpatialGestureHudState.Arming) {
+                            hudState = SpatialGestureHudState.Hidden
+                        }
+                    }
                     return actions
                 }
                 val elapsed = (nowMs - downAtMs).coerceAtLeast(0L)
                 if (elapsed >= longPressLockMs) {
                     phase = SpatialGesturePhase.LONG_PRESS_SPEED
                     isSecondTapCandidate = false
+                    speedLockAnchorDxDp = lastMoveDxDp
+                    speedLockAnchorUpwardDp = lastMoveUpwardDp
                     clearTransient()
                     val spd = activeCaps.longPressTargetSpeed
                     hudState = SpatialGestureHudState.TempSpeed(spd)
@@ -1000,6 +1070,13 @@ class SpatialScreenGestureArbiter(
         isSecondTapCandidate = false
         tapExceededSlop = false
         pendingSingleTapDeadlineMs = 0L
+        lastMoveDxDp = 0f
+        lastMoveUpwardDp = 0f
+        speedLockAnchorDxDp = 0f
+        speedLockAnchorUpwardDp = 0f
+        scrubOriginDxDp = 0f
+        scrubOriginUpwardDp = 0f
+        scrubActiveDeadzoneDp = dragDeadzoneDp
     }
 
     private fun clearTransient() {
