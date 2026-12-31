@@ -5,7 +5,11 @@ import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import dev.njzy.purevideo.core.model.*
 import java.net.URLEncoder
+import java.util.Collections
+import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.TimeUnit
+import kotlin.math.round
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
@@ -30,6 +34,234 @@ private const val EMBY_SEASON_ART_FIELDS =
 
 private val TOKEN_3D_REGEX =
     Regex("""(?i)(?:^|[.\s_\-\[\(/])(3D|MVC|HSBS|FSBS|HOU|FOU)(?:[.\s_\-\]\)/]|$)""")
+
+private const val MIN_MEDIA_SKIP_SEGMENT_MS = 3_000L
+private const val MAX_SERIES_PROVIDER_CACHE_ENTRIES = 128
+
+private val embySeriesProviderIdsCache: MutableMap<String, Pair<String, String>> =
+    Collections.synchronizedMap(
+        object : LinkedHashMap<String, Pair<String, String>>(64, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<String, Pair<String, String>>?,
+            ): Boolean = size > MAX_SERIES_PROVIDER_CACHE_ENTRIES
+        }
+    )
+
+internal fun clearEmbySeriesProviderIdsCache() {
+    embySeriesProviderIdsCache.clear()
+}
+
+private fun seriesProviderCacheKey(sourceId: String, seriesId: String): String =
+    "${sourceId.trim()}|${seriesId.trim()}"
+
+/**
+ * Extracts normalized public catalog IDs (`Imdb` / `Tmdb`, case-insensitive keys) from an
+ * Emby/Jellyfin item's `ProviderIds` object.
+ */
+fun parseEmbyProviderImdbAndTmdb(itemObj: JSONObject): Pair<String, String> {
+    val providerKey = optCaseInsensitiveKey(itemObj, "ProviderIds") ?: return "" to ""
+    val providers = itemObj.optJSONObject(providerKey) ?: return "" to ""
+    val imdbKey = optCaseInsensitiveKey(providers, "Imdb")
+    val tmdbKey = optCaseInsensitiveKey(providers, "Tmdb")
+    val imdb = if (imdbKey != null) normalizeImdbId(providers.optString(imdbKey)) else ""
+    val tmdb = if (tmdbKey != null) normalizeTmdbId(providers.optString(tmdbKey)) else ""
+    return imdb to tmdb
+}
+
+private val jellyfinSkipSegmentsClient by lazy {
+    client
+        .newBuilder()
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .readTimeout(4, TimeUnit.SECONDS)
+        .build()
+}
+
+fun defaultSkipSegmentLabel(kind: SkipSegmentKind): String =
+    when (kind) {
+        SkipSegmentKind.INTRO -> "跳过片头"
+        SkipSegmentKind.RECAP -> "跳过前情提要"
+        SkipSegmentKind.OUTRO -> "跳过片尾"
+    }
+
+/**
+ * Pure Emby/Jellyfin chapter parser shared between list/detail parsing and `Emby.play()` full-item
+ * backfill so native `MarkerType` (`IntroStart` / `IntroEnd` / `RecapStart` / `RecapEnd` /
+ * `CreditsStart` / `CreditsEnd`) and MKV chapters are never dropped on episode playback.
+ */
+fun parseEmbyChapters(
+    base: String,
+    itemId: String,
+    itemObj: JSONObject,
+): List<Chapter> {
+    val cleanBase = base.trimEnd('/')
+    val cleanId = itemId.trim().ifBlank { itemObj.optString("Id").trim() }
+    return itemObj.rows("Chapters").mapIndexed { i, c ->
+        val rawName = if (c.isNull("Name")) "" else c.optString("Name").trim()
+        val name = rawName.ifBlank { "第 ${i + 1} 章" }
+        val at = (c.optLong("StartPositionTicks", 0L) / 10_000L).coerceAtLeast(0L)
+        val markerType = if (c.isNull("MarkerType")) "" else c.optString("MarkerType").trim()
+        val imgTag = if (c.isNull("ImageTag")) "" else c.optString("ImageTag").trim()
+        val art =
+            if (cleanBase.isNotBlank() && cleanId.isNotBlank()) {
+                val tagSuffix =
+                    if (imgTag.isNotBlank()) "&tag=${URLEncoder.encode(imgTag, "UTF-8")}" else ""
+                "$cleanBase/Items/$cleanId/Images/Chapter/$i?maxWidth=360$tagSuffix"
+            } else {
+                ""
+            }
+        Chapter(
+            name = name,
+            at = at,
+            art = art,
+            markerType = markerType,
+        )
+    }
+}
+
+private fun optCaseInsensitiveKey(obj: JSONObject, vararg candidates: String): String? {
+    val keys = obj.keys().asSequence().toList()
+    for (wanted in candidates) {
+        val hit = keys.firstOrNull { it.equals(wanted, ignoreCase = true) }
+        if (hit != null && !obj.isNull(hit)) return hit
+    }
+    return null
+}
+
+private fun optStrictLong(obj: JSONObject, vararg keys: String): Long? {
+    val hit = optCaseInsensitiveKey(obj, *keys) ?: return null
+    return when (val raw = obj.opt(hit)) {
+        is Number -> {
+            val d = raw.toDouble()
+            if (d.isFinite()) raw.toLong() else null
+        }
+        is String -> raw.trim().toLongOrNull()
+        else -> null
+    }
+}
+
+private fun optStrictDouble(obj: JSONObject, vararg keys: String): Double? {
+    val hit = optCaseInsensitiveKey(obj, *keys) ?: return null
+    return when (val raw = obj.opt(hit)) {
+        is Number -> raw.toDouble().takeIf { it.isFinite() }
+        is String -> raw.trim().toDoubleOrNull()?.takeIf { it.isFinite() }
+        else -> null
+    }
+}
+
+private fun parseJellyfinMediaSegmentsArray(arr: JSONArray): List<MediaSkipSegment> {
+    val seen = LinkedHashSet<Triple<SkipSegmentKind, Long, Long>>()
+    val out = ArrayList<MediaSkipSegment>(arr.length())
+    for (i in 0 until arr.length()) {
+        val obj = arr.optJSONObject(i) ?: continue
+        val typeKey = optCaseInsensitiveKey(obj, "Type") ?: continue
+        val kind =
+            when (obj.optString(typeKey).trim().lowercase(Locale.ROOT)) {
+                "intro",
+                "introduction" -> SkipSegmentKind.INTRO
+                "recap" -> SkipSegmentKind.RECAP
+                "outro",
+                "credits" -> SkipSegmentKind.OUTRO
+                else -> continue
+            }
+        val startTicks = optStrictLong(obj, "StartTicks") ?: continue
+        val endTicks = optStrictLong(obj, "EndTicks") ?: continue
+        if (startTicks < 0L || endTicks <= startTicks) continue
+        val startMs = startTicks / 10_000L
+        val endMs = endTicks / 10_000L
+        if (endMs <= startMs + MIN_MEDIA_SKIP_SEGMENT_MS) continue
+        if (seen.add(Triple(kind, startMs, endMs))) {
+            out +=
+                MediaSkipSegment(
+                    kind = kind,
+                    startMs = startMs,
+                    endMs = endMs,
+                    label = defaultSkipSegmentLabel(kind),
+                    source = "jellyfin_media_segments",
+                )
+        }
+    }
+    return out.sortedBy { it.startMs }
+}
+
+/**
+ * Pure JVM parser for Jellyfin 10.10+ official `GET /MediaSegments/{itemId}` payloads.
+ * Maps `Intro`/`Recap`/`Outro` (`StartTicks`/`EndTicks` in 100 ns ticks) and ignores
+ * `Commercial`/`Preview`/`Unknown` or invalid intervals (`endMs <= startMs + 3_000L`).
+ */
+fun parseJellyfinMediaSegments(payload: JSONObject): List<MediaSkipSegment> {
+    val itemsKey = optCaseInsensitiveKey(payload, "Items")
+    val arr = if (itemsKey != null) payload.optJSONArray(itemsKey) else null
+    return if (arr != null) parseJellyfinMediaSegmentsArray(arr) else emptyList()
+}
+
+fun parseJellyfinMediaSegments(rawJson: String): List<MediaSkipSegment> {
+    val trimmed = rawJson.trim()
+    if (trimmed.isEmpty()) return emptyList()
+    return runCatching {
+        when {
+            trimmed.startsWith("[") -> parseJellyfinMediaSegmentsArray(JSONArray(trimmed))
+            trimmed.startsWith("{") -> parseJellyfinMediaSegments(JSONObject(trimmed))
+            else -> emptyList()
+        }
+    }.getOrDefault(emptyList())
+}
+
+private fun parseIntroSkipperSlot(
+    kind: SkipSegmentKind,
+    segObj: JSONObject,
+): MediaSkipSegment? {
+    val validKey = optCaseInsensitiveKey(segObj, "Valid")
+    if (validKey != null && !segObj.optBoolean(validKey, true)) return null
+    val startSec = optStrictDouble(segObj, "IntroStart", "Start") ?: return null
+    val endSec = optStrictDouble(segObj, "IntroEnd", "End") ?: return null
+    if (startSec < 0.0 || endSec <= startSec) return null
+    val startMs = round(startSec * 1000.0).toLong()
+    val endMs = round(endSec * 1000.0).toLong()
+    if (endMs <= startMs + MIN_MEDIA_SKIP_SEGMENT_MS) return null
+    return MediaSkipSegment(
+        kind = kind,
+        startMs = startMs,
+        endMs = endMs,
+        label = defaultSkipSegmentLabel(kind),
+        source = "jellyfin_intro_skipper",
+    )
+}
+
+/**
+ * Pure JVM parser for legacy Jellyfin Intro Skipper plugin `GET /Episode/{itemId}/IntroSkipperSegments`.
+ * Supports `Introduction`/`Intro`, `Recap`, and `Credits`/`Outro` objects with `IntroStart`/`IntroEnd`
+ * or `Start`/`End` float-second fields (plus flat legacy single-intro payloads).
+ */
+fun parseJellyfinIntroSkipperSegments(payload: JSONObject): List<MediaSkipSegment> {
+    val slots =
+        listOf(
+            SkipSegmentKind.INTRO to arrayOf("Introduction", "Intro"),
+            SkipSegmentKind.RECAP to arrayOf("Recap"),
+            SkipSegmentKind.OUTRO to arrayOf("Credits", "Outro"),
+        )
+    val seen = LinkedHashSet<Triple<SkipSegmentKind, Long, Long>>()
+    val out = ArrayList<MediaSkipSegment>(3)
+    for ((kind, keys) in slots) {
+        val hitKey = optCaseInsensitiveKey(payload, *keys) ?: continue
+        val segObj = payload.optJSONObject(hitKey) ?: continue
+        val parsed = parseIntroSkipperSlot(kind, segObj) ?: continue
+        if (seen.add(Triple(parsed.kind, parsed.startMs, parsed.endMs))) {
+            out += parsed
+        }
+    }
+    // Backwards-compatible fallback for older flat Intro Skipper objects returning top-level IntroStart/IntroEnd
+    if (out.isEmpty()) {
+        parseIntroSkipperSlot(SkipSegmentKind.INTRO, payload)?.let { out += it }
+    }
+    return out.sortedBy { it.startMs }
+}
+
+fun parseJellyfinIntroSkipperSegments(rawJson: String): List<MediaSkipSegment> {
+    val trimmed = rawJson.trim()
+    if (!trimmed.startsWith("{")) return emptyList()
+    return runCatching { parseJellyfinIntroSkipperSegments(JSONObject(trimmed)) }
+        .getOrDefault(emptyList())
+}
 
 fun connectEmby(
     name: String,
@@ -1480,15 +1712,7 @@ fun parseEmbyEntry(base: String, j: JSONObject, forEpisodeList: Boolean = false)
         duration = j.optLong("RunTimeTicks") / 10000L,
         tags = tags,
         subs = tracks,
-        chapters =
-            j.rows("Chapters").mapIndexed { i, c ->
-                Chapter(
-                    name = c.optString("Name", "第 ${i + 1} 章"),
-                    at = c.optLong("StartPositionTicks") / 10000L,
-                    art = "$base/Items/$id/Images/Chapter/$i?maxWidth=360",
-                    markerType = c.optString("MarkerType"),
-                )
-            },
+        chapters = parseEmbyChapters(base, id, j),
         iso = iso,
         size = v.optLong("Size", 0L),
         fav = info.optBoolean("IsFavorite"),
@@ -2168,6 +2392,12 @@ class Emby(val s: SourceInstance) {
         focusEpisodeId: String = "",
     ): Page {
         val j = seriesObj ?: get("$u/Items/$seriesId")
+        if (seriesId.isNotBlank()) {
+            runCatching {
+                embySeriesProviderIdsCache[seriesProviderCacheKey(s.id, seriesId)] =
+                    parseEmbyProviderImdbAndTmdb(j)
+            }
+        }
         val seasonRows =
             get("$b/Shows/$seriesId/Seasons?UserId=${s.accountScope}&Fields=$EMBY_SEASON_ART_FIELDS")
                 .rows("Items")
@@ -2333,6 +2563,88 @@ class Emby(val s: SourceInstance) {
         return null
     }
 
+    private fun getOptionalSkipSegmentResponse(path: String): Pair<Int, String>? {
+        val req =
+            Request.Builder()
+                .url(safe(path))
+                .apply { s.auth().forEach { (k, v) -> header(k, v) } }
+                .get()
+                .build()
+        return runCatching {
+            jellyfinSkipSegmentsClient.newCall(req).execute().use { r ->
+                val body = if (r.isSuccessful) r.body?.string().orEmpty() else ""
+                r.code to body
+            }
+        }.getOrNull()
+    }
+
+    private fun fetchJellyfinSkipSegments(itemId: String): List<MediaSkipSegment> {
+        val cleanId = itemId.trim()
+        if (cleanId.isBlank()) return emptyList()
+        val encId = URLEncoder.encode(cleanId, "UTF-8")
+        // 1. Prefer Jellyfin 10.10+ official Media Segments API
+        val official = getOptionalSkipSegmentResponse("$b/MediaSegments/$encId")
+        if (official != null && official.first in 200..299 && official.second.isNotBlank()) {
+            val parsed = parseJellyfinMediaSegments(official.second)
+            if (parsed.isNotEmpty()) return parsed
+        }
+        // 2. Fall back to legacy Intro Skipper plugin endpoint on empty response or 404/error
+        if (official?.first == 401) return emptyList()
+        val legacy = getOptionalSkipSegmentResponse("$b/Episode/$encId/IntroSkipperSegments")
+        if (legacy != null && legacy.first in 200..299 && legacy.second.isNotBlank()) {
+            return parseJellyfinIntroSkipperSegments(legacy.second)
+        }
+        return emptyList()
+    }
+
+    private fun resolveExternalMediaIds(
+        full: JSONObject,
+        itemType: String,
+        seriesId: String,
+    ): ExternalMediaIds? =
+        runCatching {
+            when {
+                itemType.equals("Episode", ignoreCase = true) -> {
+                    val season = optStrictLong(full, "ParentIndexNumber")?.toInt()?.takeIf { it >= 0 }
+                    val episode = optStrictLong(full, "IndexNumber")?.toInt()?.takeIf { it > 0 }
+                    val cleanSeriesId = seriesId.trim()
+                    if (season == null || episode == null || cleanSeriesId.isBlank()) {
+                        return@runCatching null
+                    }
+                    val cacheKey = seriesProviderCacheKey(s.id, cleanSeriesId)
+                    val (imdb, tmdb) =
+                        embySeriesProviderIdsCache[cacheKey]
+                            ?: runCatching {
+                                val seriesObj = get("$u/Items/$cleanSeriesId")
+                                parseEmbyProviderImdbAndTmdb(seriesObj).also { parsed ->
+                                    embySeriesProviderIdsCache[cacheKey] = parsed
+                                }
+                            }.getOrNull()
+                            ?: return@runCatching null
+                    if (imdb.isBlank() && tmdb.isBlank()) null
+                    else
+                        ExternalMediaIds(
+                            imdbId = imdb,
+                            tmdbId = tmdb,
+                            isEpisode = true,
+                            season = season,
+                            episode = episode,
+                        )
+                }
+                itemType.equals("Movie", ignoreCase = true) -> {
+                    val (imdb, tmdb) = parseEmbyProviderImdbAndTmdb(full)
+                    if (imdb.isBlank() && tmdb.isBlank()) null
+                    else
+                        ExternalMediaIds(
+                            imdbId = imdb,
+                            tmdbId = tmdb,
+                            isEpisode = false,
+                        )
+                }
+                else -> null
+            }
+        }.getOrNull()
+
     fun play(e: Entry, knownQueue: List<Entry> = emptyList()): PlaybackTarget {
         val full = get("$u/Items/${e.id}")
         val sources = full.rows("MediaSources")
@@ -2383,6 +2695,7 @@ class Emby(val s: SourceInstance) {
                 itemMedia != null -> parseEmbyVersionSpec(full, itemMedia)
                 else -> e.versionSpec
             }
+        val resolvedChapters = parseEmbyChapters(b, e.id, full).ifEmpty { e.chapters }
         val updatedEntry =
             e.copy(
                 version = mediaId,
@@ -2390,6 +2703,7 @@ class Emby(val s: SourceInstance) {
                 size = resolvedSize,
                 itemType = full.optString("Type").ifBlank { e.itemType },
                 seriesId = full.optString("SeriesId").ifBlank { e.seriesId },
+                chapters = resolvedChapters,
                 colorHint = streamMetaSource?.let { parseEmbyVideoColorHint(it) } ?: e.colorHint,
                 versionSpec = resolvedVersionSpec ?: e.versionSpec,
             )
@@ -2426,6 +2740,26 @@ class Emby(val s: SourceInstance) {
                 isIso = isIso,
                 playSessionId = playSessionId,
             )
+        val isLiveItem =
+            updatedEntry.itemType.equals("TvChannel", ignoreCase = true) ||
+                updatedEntry.itemType.equals("LiveTvChannel", ignoreCase = true) ||
+                media?.optBoolean("IsInfiniteStream", false) == true
+        val skipSegments =
+            if (s.kind == Kind.JELLYFIN && !isLiveItem) {
+                fetchJellyfinSkipSegments(e.id)
+            } else {
+                emptyList()
+            }
+        val externalIds =
+            if (s.isMediaServer && !isLiveItem) {
+                resolveExternalMediaIds(
+                    full = full,
+                    itemType = updatedEntry.itemType,
+                    seriesId = updatedEntry.seriesId,
+                )
+            } else {
+                null
+            }
         return PlaybackTarget(
             source = s,
             item = updatedEntry,
@@ -2436,6 +2770,8 @@ class Emby(val s: SourceInstance) {
             episodeQueue = episodeQueue,
             seriesSeasons = seriesSeasons,
             selectedSeasonId = selectedSeasonId,
+            skipSegments = skipSegments,
+            externalIds = externalIds,
         )
     }
 

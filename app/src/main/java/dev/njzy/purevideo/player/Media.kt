@@ -71,6 +71,8 @@ fun refreshPlaybackTarget(
                 episodeQueue = current.episodeQueue.ifEmpty { fresh.episodeQueue },
                 seriesSeasons = current.seriesSeasons.ifEmpty { fresh.seriesSeasons },
                 selectedSeasonId = current.selectedSeasonId.ifBlank { fresh.selectedSeasonId },
+                skipSegments = fresh.skipSegments.ifEmpty { current.skipSegments },
+                externalIds = fresh.externalIds ?: current.externalIds,
             )
         }
         Kind.BILI -> biliFetcher(current.source, current.item)
@@ -100,6 +102,8 @@ fun refreshPlaybackTarget(
                 previewNotice = current.previewNotice,
                 isLive = current.isLive,
                 liveRoomId = current.liveRoomId,
+                skipSegments = current.skipSegments,
+                externalIds = current.externalIds,
             )
     }
 

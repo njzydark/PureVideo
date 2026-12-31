@@ -11536,4 +11536,42 @@ class CoreTest {
             ),
         )
     }
+
+    @Test
+    fun skipSegmentsMergePostCreditsCommunityFallbackAndColdOpen() {
+        val dur = 2_743_000L
+        val mediaSegs =
+            listOf(
+                MediaSkipSegment(SkipSegmentKind.INTRO, 20_000L, 110_000L, "跳过片头", "jellyfin_media_segments"),
+                MediaSkipSegment(SkipSegmentKind.OUTRO, 2_312_000L, 2_650_000L, "跳过片尾", "jellyfin_media_segments"),
+            )
+        val chapters =
+            listOf(
+                Chapter("OP", 10_000L, markerType = "IntroStart"),
+                Chapter("Main", 100_000L, markerType = "IntroEnd"),
+            )
+        val intro = detectActiveSkipSegment(25_000L, dur, chapters, mediaSegs)
+        assertNotNull(intro)
+        assertEquals(SkipSegmentKind.INTRO, intro!!.kind)
+        assertEquals(110_000L, intro.targetMs)
+
+        val outro = detectActiveSkipSegment(2_320_000L, dur, chapters, mediaSegs)
+        assertNotNull(outro)
+        assertEquals(SkipSegmentKind.OUTRO, outro!!.kind)
+        assertTrue(outro.hasPostCredits)
+        assertEquals(2_650_000L, outro.targetMs)
+
+        // Corrupted MKV chapters fall back cleanly to community DB (IntroDB / TheIntroDB v2)
+        val corrupted = listOf(Chapter("Recap", 0L), Chapter("Credits", 2_600L))
+        val community =
+            parseTheIntroDbV2Segments(
+                """{"intro":[{"start_ms":null,"end_ms":30600}],"credits":[{"start_ms":2312000,"end_ms":null}]}""",
+                durationMs = 0L,
+            )
+        val fallbackIntro = detectActiveSkipSegment(5_000L, dur, corrupted, communitySegments = community)
+        assertEquals(30_600L, fallbackIntro?.targetMs)
+        val fallbackOutro = detectActiveSkipSegment(2_330_000L, dur, corrupted, communitySegments = community)
+        assertEquals(2_742_000L, fallbackOutro?.targetMs)
+        assertFalse(fallbackOutro!!.hasPostCredits)
+    }
 }

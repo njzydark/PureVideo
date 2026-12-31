@@ -532,6 +532,8 @@ class OfflineDownloadManager private constructor(private val appCtx: Context) {
             episodeQueue = original.episodeQueue,
             seriesSeasons = original.seriesSeasons,
             selectedSeasonId = original.selectedSeasonId,
+            skipSegments = original.skipSegments,
+            externalIds = original.externalIds,
         )
     }
 

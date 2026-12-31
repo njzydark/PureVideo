@@ -1,5 +1,11 @@
 package dev.njzy.purevideo.ui
 
+import dev.njzy.purevideo.core.model.Chapter
+import dev.njzy.purevideo.core.model.MediaSkipSegment
+import dev.njzy.purevideo.core.model.OPEN_ENDED_SKIP_SEGMENT_END_MS
+import dev.njzy.purevideo.core.model.SkipSegmentKind
+import dev.njzy.purevideo.core.source.COMMUNITY_SOURCE_INTRODB
+import dev.njzy.purevideo.core.source.COMMUNITY_SOURCE_THEINTRODB_V2
 import dev.njzy.purevideo.core.source.Dan
 import java.util.Locale
 import kotlin.math.PI
@@ -1266,85 +1272,387 @@ fun foldDanmakuStream(
     return FoldedDanmakuStream(items = folded, activeIndex = activeIdx)
 }
 
-/** Active intro/credits skip segment detected from Emby/Jellyfin/MKV chapter markers. */
+/** Active intro/recap/credits skip segment detected from media server, chapters, or community DB. */
 data class SkipSegment(
     val id: String,
     val label: String,
     val startMs: Long,
     val targetMs: Long,
+    val kind: SkipSegmentKind = SkipSegmentKind.INTRO,
+    val hasPostCredits: Boolean = false,
 )
 
 private val INTRO_CHAPTER_REGEX =
     Regex("""(?i)(?:^|[\s._\-\[(])(intro|opening|op|片头|片头曲|序幕)(?:$|[\s._\-\])0-9])""")
+private val RECAP_CHAPTER_REGEX =
+    Regex("""(?i)(?:^|[\s._\-\[(])(recap|previously\s+on|前情提要|上集回顾|剧情回顾)(?:$|[\s._\-\])0-9])""")
 private val CREDITS_CHAPTER_REGEX =
     Regex("""(?i)(?:^|[\s._\-\[(])(credits|outro|ending|ed|片尾|片尾曲|演职员表)(?:$|[\s._\-\])0-9])""")
 
-/**
- * Pure JVM detector for Emby/Jellyfin/MKV intro & credits markers:
- * Supports both explicit Emby `MarkerType` (`IntroStart`/`IntroEnd`/`CreditsStart`) and standard
- * chapter titles (`Intro`, `Opening`, `OP`, `片头`, `Credits`, `Outro`, `ED`, `片尾`).
- */
-fun detectActiveSkipSegment(
-    positionMs: Long,
-    durationMs: Long,
-    chapters: List<dev.njzy.purevideo.core.model.Chapter>,
-): SkipSegment? {
-    if (chapters.isEmpty() || positionMs < 0L) return null
-    val ordered = chapters.sortedBy { it.at }
+private const val SKIP_MIN_SEGMENT_MS = 3_000L
+private const val SKIP_ACTIVE_END_MARGIN_MS = 2_000L
+private const val POST_CREDITS_MIN_TAIL_MS = 8_000L
+private const val INTRO_START_CAP_MIN_MS = 360_000L
+private const val INTRO_START_CAP_MAX_MS = 900_000L
 
-    // 1. Explicit Emby IntroStart -> IntroEnd marker pair
-    val introStart = ordered.firstOrNull { it.markerType.equals("IntroStart", ignoreCase = true) }
-    val introEnd = ordered.firstOrNull { it.markerType.equals("IntroEnd", ignoreCase = true) }
-    if (introStart != null && introEnd != null && introEnd.at > introStart.at + 3_000L) {
-        if (positionMs in introStart.at until (introEnd.at - 2_000L)) {
-            return SkipSegment(
-                id = "intro:${introStart.at}:${introEnd.at}",
-                label = "跳过片头",
-                startMs = introStart.at,
-                targetMs = introEnd.at,
+/**
+ * Maximum start offset allowed for chapter-name `INTRO`/`RECAP` matching:
+ * `max(360_000L, min(900_000L, durationMs * 35 / 100))` (supports up to 15 min cold opens on
+ * modern TV dramas while capping at 35% of runtime to prevent mid-episode false positives).
+ */
+fun resolveNamedIntroStartCapMs(durationMs: Long): Long =
+    maxOf(INTRO_START_CAP_MIN_MS, minOf(INTRO_START_CAP_MAX_MS, durationMs.coerceAtLeast(0L) * 35L / 100L))
+
+private fun buildOutroSkipSegment(
+    startMs: Long,
+    explicitEndMs: Long?,
+    durationMs: Long,
+    idPrefix: String,
+    label: String = "跳过片尾",
+    requireLateStart: Boolean = true,
+): SkipSegment? {
+    if (startMs < 0L) return null
+    if (explicitEndMs != null && explicitEndMs != OPEN_ENDED_SKIP_SEGMENT_END_MS) {
+        if (explicitEndMs <= startMs + SKIP_MIN_SEGMENT_MS) return null
+        val hasPostCredits = durationMs > 0L && explicitEndMs < durationMs - POST_CREDITS_MIN_TAIL_MS
+        val targetMs =
+            when {
+                hasPostCredits -> explicitEndMs
+                durationMs > 0L -> explicitEndMs.coerceAtMost((durationMs - 1_000L).coerceAtLeast(startMs))
+                else -> explicitEndMs
+            }
+        if (targetMs <= startMs + SKIP_ACTIVE_END_MARGIN_MS) return null
+        return SkipSegment(
+            id = "$idPrefix:$startMs:$targetMs",
+            label = label.ifBlank { "跳过片尾" },
+            startMs = startMs,
+            targetMs = targetMs,
+            kind = SkipSegmentKind.OUTRO,
+            hasPostCredits = hasPostCredits,
+        )
+    }
+    if (durationMs <= 0L) return null
+    if (requireLateStart) {
+        if (durationMs <= 60_000L || startMs < durationMs * 65L / 100L) return null
+    } else {
+        if (startMs <= 0L || durationMs <= startMs + SKIP_MIN_SEGMENT_MS) return null
+    }
+    val endTarget = (durationMs - 1_000L).coerceAtLeast(startMs)
+    if (endTarget <= startMs + SKIP_ACTIVE_END_MARGIN_MS) return null
+    return SkipSegment(
+        id = "$idPrefix:$startMs:$endTarget",
+        label = label.ifBlank { "跳过片尾" },
+        startMs = startMs,
+        targetMs = endTarget,
+        kind = SkipSegmentKind.OUTRO,
+        hasPostCredits = false,
+    )
+}
+
+private fun resolveMediaSkipSegment(
+    seg: MediaSkipSegment,
+    durationMs: Long,
+    idScope: String,
+): SkipSegment? {
+    if (seg.startMs < 0L) return null
+    return when (seg.kind) {
+        SkipSegmentKind.INTRO -> {
+            if (seg.endMs <= seg.startMs + SKIP_MIN_SEGMENT_MS) return null
+            val endTarget = if (durationMs > 0L) seg.endMs.coerceAtMost(durationMs) else seg.endMs
+            if (endTarget <= seg.startMs + SKIP_MIN_SEGMENT_MS) null
+            else
+                SkipSegment(
+                    id = "$idScope:intro:${seg.startMs}:$endTarget",
+                    label = seg.label.ifBlank { "跳过片头" },
+                    startMs = seg.startMs,
+                    targetMs = endTarget,
+                    kind = SkipSegmentKind.INTRO,
+                    hasPostCredits = false,
+                )
+        }
+        SkipSegmentKind.RECAP -> {
+            if (seg.endMs <= seg.startMs + SKIP_MIN_SEGMENT_MS) return null
+            val endTarget = if (durationMs > 0L) seg.endMs.coerceAtMost(durationMs) else seg.endMs
+            if (endTarget <= seg.startMs + SKIP_MIN_SEGMENT_MS) null
+            else
+                SkipSegment(
+                    id = "$idScope:recap:${seg.startMs}:$endTarget",
+                    label = seg.label.ifBlank { "跳过前情提要" },
+                    startMs = seg.startMs,
+                    targetMs = endTarget,
+                    kind = SkipSegmentKind.RECAP,
+                    hasPostCredits = false,
+                )
+        }
+        SkipSegmentKind.OUTRO -> {
+            val explicitEnd =
+                if (seg.endMs == OPEN_ENDED_SKIP_SEGMENT_END_MS) null else seg.endMs
+            buildOutroSkipSegment(
+                startMs = seg.startMs,
+                explicitEndMs = explicitEnd,
+                durationMs = durationMs,
+                idPrefix = "$idScope:outro",
+                label = seg.label.ifBlank { "跳过片尾" },
+                requireLateStart = false,
             )
         }
     }
+}
 
-    // 2. Named intro/opening chapter with next chapter as skip target (bounded <= 4 min)
-    for (i in 0 until ordered.lastIndex) {
-        val ch = ordered[i]
-        val next = ordered[i + 1]
-        val segDur = next.at - ch.at
-        val isIntro =
-            ch.markerType.equals("IntroStart", ignoreCase = true) ||
-                INTRO_CHAPTER_REGEX.containsMatchIn(ch.name.trim())
-        if (isIntro && ch.at <= 360_000L && segDur in 8_000L..240_000L) {
-            if (positionMs in ch.at until (next.at - 2_000L)) {
-                return SkipSegment(
-                    id = "intro:${ch.at}:${next.at}",
-                    label = "跳过片头",
-                    startMs = ch.at,
-                    targetMs = next.at,
-                )
+private fun communitySourcePriority(source: String): Int =
+    when (source.lowercase(Locale.ROOT)) {
+        COMMUNITY_SOURCE_INTRODB -> 0
+        COMMUNITY_SOURCE_THEINTRODB_V2 -> 1
+        else -> 2
+    }
+
+/**
+ * Pure JVM merger unifying all skip segment sources with strict per-kind priority:
+ * 1. Jellyfin `mediaSegments` (official `/MediaSegments/{id}` or legacy Intro Skipper)
+ * 2. Emby / Bilibili explicit `Chapter.markerType` (`IntroStart`/`IntroEnd`, `RecapStart`/`RecapEnd`,
+ *    `CreditsStart`/`CreditsEnd`)
+ * 3. Valid MKV/server chapter names (`Intro/Opening/OP/片头`, `Recap/前情提要`, `Credits/Outro/ED/片尾`)
+ * 4. Community crowd-sourced DB (`IntroDB` > `TheIntroDB v2`) filling only missing `SkipSegmentKind`s
+ */
+@JvmOverloads
+fun resolveSkipSegments(
+    durationMs: Long,
+    chapters: List<Chapter>,
+    mediaSegments: List<MediaSkipSegment> = emptyList(),
+    communitySegments: List<MediaSkipSegment> = emptyList(),
+): List<SkipSegment> {
+    val byKind = LinkedHashMap<SkipSegmentKind, MutableList<SkipSegment>>()
+    val introStartCapMs = resolveNamedIntroStartCapMs(durationMs)
+
+    // Tier 1: Server-provided MediaSkipSegments (highest priority)
+    for (seg in mediaSegments.sortedBy { it.startMs }) {
+        val resolved = resolveMediaSkipSegment(seg, durationMs, idScope = "media") ?: continue
+        byKind.getOrPut(seg.kind) { mutableListOf() } += resolved
+    }
+
+    val ordered = if (chapters.isNotEmpty()) chapters.sortedBy { it.at } else emptyList()
+
+    // Tier 2: Explicit Emby / Bilibili Chapter MarkerType (fills any SkipSegmentKind absent from Tier 1)
+    if (ordered.isNotEmpty()) {
+        if (SkipSegmentKind.INTRO !in byKind) {
+            val introStartIdx = ordered.indexOfFirst { it.markerType.equals("IntroStart", ignoreCase = true) }
+            if (introStartIdx >= 0) {
+                val introStart = ordered[introStartIdx]
+                val introEnd =
+                    ordered.firstOrNull {
+                        it.markerType.equals("IntroEnd", ignoreCase = true) && it.at > introStart.at + SKIP_MIN_SEGMENT_MS
+                    }
+                val resolvedTarget =
+                    when {
+                        introEnd != null -> introEnd.at
+                        introStartIdx < ordered.lastIndex -> {
+                            val next = ordered[introStartIdx + 1]
+                            val segDur = next.at - introStart.at
+                            if (introStart.at <= introStartCapMs && segDur in 8_000L..240_000L) next.at else -1L
+                        }
+                        else -> -1L
+                    }
+                if (resolvedTarget > introStart.at + SKIP_MIN_SEGMENT_MS) {
+                    byKind.getOrPut(SkipSegmentKind.INTRO) { mutableListOf() } +=
+                        SkipSegment(
+                            id = "intro:${introStart.at}:$resolvedTarget",
+                            label = "跳过片头",
+                            startMs = introStart.at,
+                            targetMs = resolvedTarget,
+                            kind = SkipSegmentKind.INTRO,
+                            hasPostCredits = false,
+                        )
+                }
+            }
+        }
+
+        if (SkipSegmentKind.RECAP !in byKind) {
+            val recapStartIdx = ordered.indexOfFirst { it.markerType.equals("RecapStart", ignoreCase = true) }
+            if (recapStartIdx >= 0) {
+                val recapStart = ordered[recapStartIdx]
+                val recapEnd =
+                    ordered.firstOrNull {
+                        it.markerType.equals("RecapEnd", ignoreCase = true) && it.at > recapStart.at + SKIP_MIN_SEGMENT_MS
+                    }
+                val resolvedTarget =
+                    when {
+                        recapEnd != null -> recapEnd.at
+                        recapStartIdx < ordered.lastIndex -> {
+                            val next = ordered[recapStartIdx + 1]
+                            val segDur = next.at - recapStart.at
+                            if (recapStart.at <= introStartCapMs && segDur in 8_000L..300_000L) next.at else -1L
+                        }
+                        else -> -1L
+                    }
+                if (resolvedTarget > recapStart.at + SKIP_MIN_SEGMENT_MS) {
+                    byKind.getOrPut(SkipSegmentKind.RECAP) { mutableListOf() } +=
+                        SkipSegment(
+                            id = "recap:${recapStart.at}:$resolvedTarget",
+                            label = "跳过前情提要",
+                            startMs = recapStart.at,
+                            targetMs = resolvedTarget,
+                            kind = SkipSegmentKind.RECAP,
+                            hasPostCredits = false,
+                        )
+                }
+            }
+        }
+
+        if (SkipSegmentKind.OUTRO !in byKind) {
+            val creditsStart = ordered.lastOrNull { it.markerType.equals("CreditsStart", ignoreCase = true) }
+            if (creditsStart != null) {
+                val creditsEnd =
+                    ordered.firstOrNull {
+                        it.markerType.equals("CreditsEnd", ignoreCase = true) &&
+                            it.at > creditsStart.at + SKIP_MIN_SEGMENT_MS
+                    }
+                buildOutroSkipSegment(
+                    startMs = creditsStart.at,
+                    explicitEndMs = creditsEnd?.at,
+                    durationMs = durationMs,
+                    idPrefix = "credits",
+                )?.let { seg ->
+                    byKind.getOrPut(SkipSegmentKind.OUTRO) { mutableListOf() } += seg
+                }
+            }
+        }
+
+        // Tier 3: Standard chapter names (fills any SkipSegmentKind absent from Tiers 1 & 2)
+        if (SkipSegmentKind.INTRO !in byKind) {
+            for (i in 0 until ordered.lastIndex) {
+                val ch = ordered[i]
+                val next = ordered[i + 1]
+                val segDur = next.at - ch.at
+                if (
+                    INTRO_CHAPTER_REGEX.containsMatchIn(ch.name.trim()) &&
+                        ch.at <= introStartCapMs &&
+                        segDur in 8_000L..240_000L
+                ) {
+                    byKind.getOrPut(SkipSegmentKind.INTRO) { mutableListOf() } +=
+                        SkipSegment(
+                            id = "intro:${ch.at}:${next.at}",
+                            label = "跳过片头",
+                            startMs = ch.at,
+                            targetMs = next.at,
+                            kind = SkipSegmentKind.INTRO,
+                            hasPostCredits = false,
+                        )
+                }
+            }
+        }
+
+        if (SkipSegmentKind.RECAP !in byKind) {
+            for (i in 0 until ordered.lastIndex) {
+                val ch = ordered[i]
+                val next = ordered[i + 1]
+                val segDur = next.at - ch.at
+                if (
+                    RECAP_CHAPTER_REGEX.containsMatchIn(ch.name.trim()) &&
+                        ch.at <= introStartCapMs &&
+                        segDur in 8_000L..300_000L
+                ) {
+                    byKind.getOrPut(SkipSegmentKind.RECAP) { mutableListOf() } +=
+                        SkipSegment(
+                            id = "recap:${ch.at}:${next.at}",
+                            label = "跳过前情提要",
+                            startMs = ch.at,
+                            targetMs = next.at,
+                            kind = SkipSegmentKind.RECAP,
+                            hasPostCredits = false,
+                        )
+                }
+            }
+        }
+
+        if (SkipSegmentKind.OUTRO !in byKind) {
+            val creditsIdx = ordered.indexOfLast { CREDITS_CHAPTER_REGEX.containsMatchIn(it.name.trim()) }
+            if (creditsIdx >= 0) {
+                val credits = ordered[creditsIdx]
+                if (durationMs > 60_000L && credits.at >= durationMs * 65L / 100L) {
+                    val nextChapter = ordered.getOrNull(creditsIdx + 1)
+                    val explicitEndMs =
+                        nextChapter?.at?.takeIf { endAt ->
+                            val segDur = endAt - credits.at
+                            segDur in 8_000L..600_000L
+                        }
+                    buildOutroSkipSegment(
+                        startMs = credits.at,
+                        explicitEndMs = explicitEndMs,
+                        durationMs = durationMs,
+                        idPrefix = "credits",
+                    )?.let { seg ->
+                        byKind.getOrPut(SkipSegmentKind.OUTRO) { mutableListOf() } += seg
+                    }
+                }
             }
         }
     }
 
-    // 3. Credits / ending marker near end of video
-    val credits =
-        ordered.lastOrNull { ch ->
-            ch.markerType.equals("CreditsStart", ignoreCase = true) ||
-                CREDITS_CHAPTER_REGEX.containsMatchIn(ch.name.trim())
-        }
-    if (credits != null && durationMs > 60_000L && credits.at >= durationMs * 65L / 100L) {
-        val endTarget = (durationMs - 1_000L).coerceAtLeast(credits.at)
-        if (positionMs in credits.at until (endTarget - 2_000L)) {
-            return SkipSegment(
-                id = "credits:${credits.at}:$endTarget",
-                label = "跳过片尾",
-                startMs = credits.at,
-                targetMs = endTarget,
-            )
+    // Tier 4: Community crowd-sourced DB fallback (IntroDB > TheIntroDB v2), strictly filling only
+    // SkipSegmentKinds still absent after Tiers 1–3.
+    if (communitySegments.isNotEmpty()) {
+        val missingKinds = SkipSegmentKind.entries.filterTo(HashSet()) { it !in byKind }
+        if (missingKinds.isNotEmpty()) {
+            val winningSourceByKind = HashMap<SkipSegmentKind, Int>()
+            val ranked =
+                communitySegments
+                    .filter { it.kind in missingKinds }
+                    .sortedWith(
+                        compareBy<MediaSkipSegment> { communitySourcePriority(it.source) }
+                            .thenBy { it.startMs }
+                    )
+            for (seg in ranked) {
+                val prio = communitySourcePriority(seg.source)
+                val existingPrio = winningSourceByKind[seg.kind]
+                if (existingPrio != null && prio > existingPrio) continue
+                val resolved = resolveMediaSkipSegment(seg, durationMs, idScope = "community") ?: continue
+                winningSourceByKind.putIfAbsent(seg.kind, prio)
+                byKind.getOrPut(seg.kind) { mutableListOf() } += resolved
+            }
         }
     }
-    return null
+
+    return byKind.values.flatten().sortedBy { it.startMs }
 }
+
+/**
+ * Pure JVM detector for Jellyfin MediaSegments, Emby/Bilibili `MarkerType`, MKV chapter titles,
+ * and community skip segments (`IntroDB` > `TheIntroDB v2`).
+ * Keeps 3- and 4-argument compatibility for existing callers.
+ */
+@JvmOverloads
+fun detectActiveSkipSegment(
+    positionMs: Long,
+    durationMs: Long,
+    chapters: List<Chapter>,
+    mediaSegments: List<MediaSkipSegment> = emptyList(),
+    communitySegments: List<MediaSkipSegment> = emptyList(),
+): SkipSegment? {
+    if (
+        positionMs < 0L ||
+            (chapters.isEmpty() && mediaSegments.isEmpty() && communitySegments.isEmpty())
+    ) {
+        return null
+    }
+    val resolved = resolveSkipSegments(durationMs, chapters, mediaSegments, communitySegments)
+    return resolved.firstOrNull { seg ->
+        seg.targetMs > seg.startMs + SKIP_ACTIVE_END_MARGIN_MS &&
+            positionMs in seg.startMs until (seg.targetMs - SKIP_ACTIVE_END_MARGIN_MS)
+    }
+}
+
+/**
+ * Decides whether clicking "跳过片尾" should advance directly to the next episode instead of
+ * seeking to `segment.targetMs` (always seeks when `hasPostCredits == true` so viewers never
+ * miss post-credits scenes).
+ */
+fun shouldSkipOutroAdvanceToNextEpisode(
+    segment: SkipSegment,
+    hasAutoNextCandidate: Boolean,
+): Boolean =
+    segment.kind == SkipSegmentKind.OUTRO &&
+        !segment.hasPostCredits &&
+        hasAutoNextCandidate
 
 /** Pure JVM resolver for top-right cinema activation toast (Dolby Vision / Atmos / HDR / 3D MVC). */
 data class PlaybackActivationToast(

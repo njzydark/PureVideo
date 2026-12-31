@@ -274,6 +274,30 @@ data class NavigationNode(val id: String, val name: String, val type: String = "
 
 data class Chapter(val name: String, val at: Long, val art: String = "", val markerType: String = "")
 
+enum class SkipSegmentKind {
+    INTRO,
+    RECAP,
+    OUTRO,
+}
+
+const val OPEN_ENDED_SKIP_SEGMENT_END_MS: Long = -1L
+
+data class MediaSkipSegment(
+    val kind: SkipSegmentKind,
+    val startMs: Long,
+    val endMs: Long,
+    val label: String,
+    val source: String = "",
+)
+
+data class ExternalMediaIds(
+    val imdbId: String = "",
+    val tmdbId: String = "",
+    val isEpisode: Boolean = false,
+    val season: Int? = null,
+    val episode: Int? = null,
+)
+
 data class CastMember(
     val id: String,
     val name: String,
@@ -789,6 +813,8 @@ class PlaybackTarget(
     val previewNotice: String = "",
     val isLive: Boolean = false,
     val liveRoomId: Long = 0L,
+    val skipSegments: List<MediaSkipSegment> = emptyList(),
+    val externalIds: ExternalMediaIds? = null,
 ) {
     val key
         get() =
@@ -849,6 +875,8 @@ class PlaybackTarget(
             previewNotice = previewNotice,
             isLive = isLive,
             liveRoomId = liveRoomId,
+            skipSegments = skipSegments,
+            externalIds = externalIds,
         )
 }
 

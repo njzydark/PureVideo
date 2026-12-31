@@ -1808,6 +1808,8 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
                         previewNotice = t.previewNotice,
                         isLive = t.isLive,
                         liveRoomId = t.liveRoomId,
+                        skipSegments = t.skipSegments,
+                        externalIds = t.externalIds,
                     )
             target = resolvedTarget
             if (useSeparate) {
@@ -1851,6 +1853,8 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
                 prewarmToken = handoffToken,
                 seriesSeasons = t.seriesSeasons,
                 selectedSeasonId = t.selectedSeasonId,
+                skipSegments = t.skipSegments,
+                externalIds = t.externalIds,
             )
         if (activePlaybackUsesSeparateWindow && preservedStart == null && isSamePlaybackTarget(target, selectedTarget)) {
             if (handoffToken.isNotBlank() && handoffToken != target?.prewarmToken) {
