@@ -7,9 +7,8 @@ import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
@@ -57,7 +56,8 @@ import com.pico.spatial.ui.foundation.content.SpatialView
 import com.pico.spatial.ui.foundation.geometry.DpOffset3D
 import com.pico.spatial.ui.foundation.geometry.NormalizedPoint3D
 import com.pico.spatial.ui.foundation.gesture.TargetEntity
-import com.pico.spatial.ui.foundation.gesture.detectSpatialTapGesture
+import com.pico.spatial.ui.foundation.gesture.data.InteractionKind
+import com.pico.spatial.ui.foundation.gesture.detectSpatialPointerEvent
 import com.pico.spatial.ui.foundation.layout.DepthAlignment
 import com.pico.spatial.ui.foundation.layout.alignDepth
 import com.pico.spatial.ui.foundation.layout.depth
@@ -88,6 +88,15 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 class Output(val surface: Surface, val entity: Entity?)
+
+/** Unified pointer gesture bridge connecting Screen.kt (Spatial ECS + 2D fallback) to Session's state machine. */
+interface ScreenGestureHandler {
+    fun onDown(pointerId: Long, channel: GestureInputChannel, nowMs: Long)
+    fun onMove(pointerId: Long, nowMs: Long, dxDp: Float, upwardDp: Float)
+    fun onUp(pointerId: Long, nowMs: Long)
+    fun onCancel(pointerId: Long?, nowMs: Long, showInterruptToast: Boolean = true)
+    fun onAccessibilityTap()
+}
 
 /**
  * Determines whether the 3D `VideoMaterial` uses `BlendingMode.TRANSPARENT` + `depthWrite = false`.
@@ -152,11 +161,13 @@ fun Screen(
     onAiStereoStats: ((AiStereoLiveStats?) -> Unit)? = null,
     onAiStereoFailure: ((String) -> Unit)? = null,
     onScreenTap: () -> Unit = {},
+    gestureHandler: ScreenGestureHandler? = null,
     ready: (Output?) -> Unit,
     failed: () -> Unit,
 ) {
     val ctx = LocalContext.current
     val latestScreenTap by rememberUpdatedState(onScreenTap)
+    val latestGestureHandler by rememberUpdatedState(gestureHandler)
     val conv = LocalPhysicalLengthConverter.current
     val aspect =
         effectiveVideoAspect(
@@ -254,44 +265,100 @@ fun Screen(
         if (p.native) {
             Box(
                 modifier =
-                    Modifier.size(width, height)
-                        .clip(RoundedCornerShape(20.dp))
+                    Modifier.fillMaxSize()
                         .semantics {
                             contentDescription = "银幕 · 显示或隐藏控制条"
                             onClick(label = "显示或隐藏控制条") {
-                                latestScreenTap()
+                                latestGestureHandler?.onAccessibilityTap() ?: latestScreenTap()
                                 true
                             }
                         }
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                        ) {
-                            latestScreenTap()
-                        }
-            ) {
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { viewCtx ->
-                        SurfaceView(viewCtx).apply {
-                            holder.addCallback(
-                                object : SurfaceHolder.Callback {
-                                    override fun surfaceCreated(h: SurfaceHolder) =
-                                        ready(Output(h.surface, null))
-
-                                    override fun surfaceChanged(
-                                        h: SurfaceHolder,
-                                        f: Int,
-                                        w: Int,
-                                        y: Int,
-                                    ) {}
-
-                                    override fun surfaceDestroyed(h: SurfaceHolder) = ready(null)
+                        .pointerInput(ctx) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = true)
+                                val pid = down.id.value
+                                val tracker = SpatialPointerCoordinateTracker()
+                                tracker.begin(
+                                    viewXPx = down.position.x,
+                                    viewYPx = down.position.y,
+                                    density = density,
+                                    preferDevicePose = false,
+                                )
+                                var finished = false
+                                try {
+                                    latestGestureHandler?.onDown(
+                                        pid,
+                                        GestureInputChannel.FALLBACK_2D,
+                                        SystemClock.elapsedRealtime(),
+                                    )
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val change = event.changes.firstOrNull { it.id == down.id }
+                                        val nowMs = SystemClock.elapsedRealtime()
+                                        if (change == null) {
+                                            finished = true
+                                            latestGestureHandler?.onCancel(pid, nowMs, showInterruptToast = true)
+                                            break
+                                        }
+                                        if (change.isConsumed) {
+                                            finished = true
+                                            latestGestureHandler?.onCancel(pid, nowMs, showInterruptToast = false)
+                                            break
+                                        }
+                                        if (!change.pressed) {
+                                            change.consume()
+                                            finished = true
+                                            if (latestGestureHandler != null) {
+                                                latestGestureHandler?.onUp(pid, nowMs)
+                                            } else {
+                                                latestScreenTap()
+                                            }
+                                            break
+                                        }
+                                        val delta = tracker.computeDelta(change.position.x, change.position.y)
+                                        latestGestureHandler?.onMove(pid, nowMs, delta.dxDp, delta.upwardDp)
+                                        if (abs(delta.dxDp) >= 6f || abs(delta.upwardDp) >= 6f) {
+                                            change.consume()
+                                        }
+                                    }
+                                } finally {
+                                    tracker.reset()
+                                    if (!finished) {
+                                        latestGestureHandler?.onCancel(
+                                            pid,
+                                            SystemClock.elapsedRealtime(),
+                                            showInterruptToast = true,
+                                        )
+                                    }
                                 }
-                            )
-                        }
-                    },
-                )
+                            }
+                        },
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(Modifier.size(width, height).clip(RoundedCornerShape(20.dp))) {
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { viewCtx ->
+                            SurfaceView(viewCtx).apply {
+                                holder.addCallback(
+                                    object : SurfaceHolder.Callback {
+                                        override fun surfaceCreated(h: SurfaceHolder) =
+                                            ready(Output(h.surface, null))
+
+                                        override fun surfaceChanged(
+                                            h: SurfaceHolder,
+                                            f: Int,
+                                            w: Int,
+                                            y: Int,
+                                        ) {}
+
+                                        override fun surfaceDestroyed(h: SurfaceHolder) = ready(null)
+                                    }
+                                )
+                            }
+                        },
+                    )
+                }
             }
         } else {
             val widthMeter = conv.dpToLength(width, LengthUnit.Meters).coerceAtLeast(0.05f)
@@ -1031,20 +1098,168 @@ fun Screen(
                             .semantics {
                                 contentDescription = "银幕 · 显示或隐藏控制条"
                                 onClick(label = "显示或隐藏控制条") {
-                                    latestScreenTap()
+                                    latestGestureHandler?.onAccessibilityTap() ?: latestScreenTap()
                                     true
                                 }
                             }
+                            // OUTER (runs SECOND on PointerEventPass.Main): 2D emulator/mouse fallback.
+                            // Strictly ignores events already consumed by the inner PICO Spatial ECS detector.
                             .pointerInput(ctx, videoEntity) {
-                                detectSpatialTapGesture(
-                                    context = ctx,
-                                    targetedToEntity = TargetEntity.hit(videoEntity),
-                                ) {
-                                    latestScreenTap()
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = true)
+                                    val pid = down.id.value
+                                    val tracker = SpatialPointerCoordinateTracker()
+                                    tracker.begin(
+                                        viewXPx = down.position.x,
+                                        viewYPx = down.position.y,
+                                        density = density,
+                                        preferDevicePose = false,
+                                    )
+                                    var finished = false
+                                    try {
+                                        latestGestureHandler?.onDown(
+                                            pid,
+                                            GestureInputChannel.FALLBACK_2D,
+                                            SystemClock.elapsedRealtime(),
+                                        )
+                                        while (true) {
+                                            val event = awaitPointerEvent()
+                                            val change = event.changes.firstOrNull { it.id == down.id }
+                                            val nowMs = SystemClock.elapsedRealtime()
+                                            if (change == null) {
+                                                finished = true
+                                                latestGestureHandler?.onCancel(pid, nowMs, showInterruptToast = true)
+                                                break
+                                            }
+                                            if (change.isConsumed) {
+                                                finished = true
+                                                latestGestureHandler?.onCancel(pid, nowMs, showInterruptToast = false)
+                                                break
+                                            }
+                                            if (!change.pressed) {
+                                                change.consume()
+                                                finished = true
+                                                if (latestGestureHandler != null) {
+                                                    latestGestureHandler?.onUp(pid, nowMs)
+                                                } else {
+                                                    latestScreenTap()
+                                                }
+                                                break
+                                            }
+                                            val delta = tracker.computeDelta(change.position.x, change.position.y)
+                                            latestGestureHandler?.onMove(pid, nowMs, delta.dxDp, delta.upwardDp)
+                                            if (abs(delta.dxDp) >= 6f || abs(delta.upwardDp) >= 6f) {
+                                                change.consume()
+                                            }
+                                        }
+                                    } finally {
+                                        tracker.reset()
+                                        if (!finished) {
+                                            latestGestureHandler?.onCancel(
+                                                pid,
+                                                SystemClock.elapsedRealtime(),
+                                                showInterruptToast = true,
+                                            )
+                                        }
+                                    }
                                 }
                             }
-                            .pointerInput(ctx) {
-                                detectTapGestures(onTap = { latestScreenTap() })
+                            // INNER (runs FIRST on PointerEventPass.Main): PICO Spatial SDK 6.3.4 ECS pointer stream.
+                            // Strictly ONE detectSpatial* call per pointerInput (INT-02), preferring physical hand pose delta.
+                            .pointerInput(ctx, videoEntity) {
+                                val coordTracker = SpatialPointerCoordinateTracker()
+                                var activeSpatialId: Long? = null
+                                val dpPerMeter =
+                                    runCatching { conv.lengthToDp(1f, LengthUnit.Meters).value }
+                                        .getOrDefault(GESTURE_DEFAULT_HAND_DP_PER_METER)
+                                try {
+                                    detectSpatialPointerEvent(
+                                        context = ctx,
+                                        targetedToEntity = TargetEntity.hit(videoEntity),
+                                    ) { infos ->
+                                        val nowMs = SystemClock.elapsedRealtime()
+                                        val currentId = activeSpatialId
+                                        if (currentId == null) {
+                                            val down =
+                                                infos.firstOrNull { it.isDownEvent() }
+                                                    ?: return@detectSpatialPointerEvent false
+                                            val pid = down.pointerId.value
+                                            activeSpatialId = pid
+                                            val preferPose =
+                                                down.kind == InteractionKind.GazePinch ||
+                                                    down.kind == InteractionKind.RayBasedPinch ||
+                                                    down.kind == InteractionKind.DirectPinch
+                                            val pose = down.inputDevicePose.rawPosition
+                                            coordTracker.begin(
+                                                viewXPx = down.x,
+                                                viewYPx = down.y,
+                                                density = density,
+                                                preferDevicePose = preferPose,
+                                                poseX = pose.x,
+                                                poseY = pose.y,
+                                                poseZ = pose.z,
+                                                dpPerMeter = dpPerMeter,
+                                            )
+                                            latestGestureHandler?.onDown(
+                                                pid,
+                                                GestureInputChannel.SPATIAL_ECS,
+                                                nowMs,
+                                            )
+                                            true
+                                        } else {
+                                            val tracked = infos.firstOrNull { it.pointerId.value == currentId }
+                                            if (tracked == null) {
+                                                // Tracked pointer vanished without UP (e.g. hand tracking lost)
+                                                activeSpatialId = null
+                                                coordTracker.reset()
+                                                latestGestureHandler?.onCancel(
+                                                    currentId,
+                                                    nowMs,
+                                                    showInterruptToast = true,
+                                                )
+                                                false
+                                            } else if (tracked.isUpEvent() || !tracked.pressed) {
+                                                activeSpatialId = null
+                                                coordTracker.reset()
+                                                if (latestGestureHandler != null) {
+                                                    latestGestureHandler?.onUp(currentId, nowMs)
+                                                } else {
+                                                    latestScreenTap()
+                                                }
+                                                true
+                                            } else {
+                                                val pose = tracked.inputDevicePose.rawPosition
+                                                val delta =
+                                                    coordTracker.computeDelta(
+                                                        viewXPx = tracked.x,
+                                                        viewYPx = tracked.y,
+                                                        poseX = pose.x,
+                                                        poseY = pose.y,
+                                                        poseZ = pose.z,
+                                                    )
+                                                latestGestureHandler?.onMove(
+                                                    currentId,
+                                                    nowMs,
+                                                    delta.dxDp,
+                                                    delta.upwardDp,
+                                                )
+                                                true
+                                            }
+                                        }
+                                    }
+                                } finally {
+                                    // Android ACTION_CANCEL cancels the pointerInput coroutine -> unconditionally abort without seeking
+                                    val cancelledId = activeSpatialId
+                                    if (cancelledId != null) {
+                                        activeSpatialId = null
+                                        coordTracker.reset()
+                                        latestGestureHandler?.onCancel(
+                                            cancelledId,
+                                            SystemClock.elapsedRealtime(),
+                                            showInterruptToast = true,
+                                        )
+                                    }
+                                }
                             },
                     initial = { content, _ ->
                         content.addEntity(videoEntity)

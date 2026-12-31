@@ -864,6 +864,7 @@ fun ObsidianSegmentedControl(
                 Modifier.weight(1f)
                     .fillMaxHeight()
                     .spatialHoverEffectGroup(group)
+                    .clip(segShape)
                     .silentClick(label) { onSelect(idx) },
                 contentAlignment = Alignment.Center,
             ) {
@@ -1011,6 +1012,7 @@ fun SettingToggleRow(
         Modifier.fillMaxWidth()
             .heightIn(min = 46.dp)
             .spatialHoverEffectGroup(group)
+            .clip(rowShape)
             .silentClick(null) { onCheckedChange(!checked) },
         contentAlignment = Alignment.CenterStart,
     ) {

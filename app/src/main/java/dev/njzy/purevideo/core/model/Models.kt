@@ -1060,7 +1060,52 @@ data class Prefs(
     val browseWindowPlacement: String = DEFAULT_BROWSE_WINDOW_PLACEMENT,
     // Bilibili VOD one-tap dual-wing mode (Left = Detail/Playlist, Right = Comments; Tier 3 persisted across videos)
     val biliDualWings: Boolean = false,
+    // Spatial screen shortcut gestures (Tier 3 global prefs, persisted via GlobalCinemaPrefs)
+    val gestureHudPosition: Int = GestureHudPosition.BELOW_SCREEN.prefValue,
+    val gestureDoubleTapPlayPause: Boolean = true,
+    val gestureLongPressSpeed: Float = DEFAULT_GESTURE_LONG_PRESS_SPEED,
+    val gestureHorizontalScrub: Boolean = true,
 )
+
+enum class GestureHudPosition(val prefValue: Int, val label: String) {
+    BELOW_SCREEN(0, "银幕下方"),
+    ABOVE_SCREEN(1, "银幕上方"),
+    CENTER_SCREEN(2, "银幕中央");
+
+    companion object {
+        fun fromPref(value: Int): GestureHudPosition =
+            entries.firstOrNull { it.prefValue == value } ?: BELOW_SCREEN
+    }
+}
+
+const val DEFAULT_GESTURE_LONG_PRESS_SPEED = 2.0f
+val GESTURE_LONG_PRESS_SPEED_OPTIONS = listOf(0f, 1.5f, 2.0f, 3.0f)
+
+/**
+ * Normalizes persisted long-press temporary speed preference to `{0f (OFF), 1.5f, 2.0f, 3.0f}`.
+ * Non-finite or negative values fall back to [DEFAULT_GESTURE_LONG_PRESS_SPEED] (`2.0f`),
+ * while explicit `0f` cleanly disables long-press temporary speed.
+ */
+fun sanitizeGestureLongPressSpeed(raw: Float): Float {
+    if (!raw.isFinite() || raw < -0.01f) return DEFAULT_GESTURE_LONG_PRESS_SPEED
+    if (raw <= 0.1f) return 0f
+    return when {
+        raw < 1.75f -> 1.5f
+        raw < 2.5f -> 2.0f
+        else -> 3.0f
+    }
+}
+
+/**
+ * Resolves effective playback rate combining session [baseSpeed] (`0.5x..2.5x`) and an optional
+ * active long-press temporary boost (`1.5x / 2.0x / 3.0x`) without mutating persisted/session speed.
+ */
+fun resolveEffectivePlaybackSpeed(baseSpeed: Float, tempBoostSpeed: Float?): Float {
+    if (tempBoostSpeed != null && tempBoostSpeed.isFinite() && tempBoostSpeed > 0.1f) {
+        return tempBoostSpeed.coerceIn(0.5f, 3.0f)
+    }
+    return sanitizePlaybackSpeed(baseSpeed)
+}
 
 const val DEFAULT_COLOR_MAP_PREF = 2 // ColorMappingMode.PASSTHROUGH.prefValue
 const val DEFAULT_AUTO_CROP_PREF = 1 // 1 = OFF (guarantees default 100% zero-copy P010 HDR passthrough)
@@ -1331,6 +1376,10 @@ data class GlobalCinemaPrefs(
     val separateCinemaWindow: Boolean = true,
     val browseWindowPlacement: String = DEFAULT_BROWSE_WINDOW_PLACEMENT,
     val biliDualWings: Boolean = false,
+    val gestureHudPosition: Int = GestureHudPosition.BELOW_SCREEN.prefValue,
+    val gestureDoubleTapPlayPause: Boolean = true,
+    val gestureLongPressSpeed: Float = DEFAULT_GESTURE_LONG_PRESS_SPEED,
+    val gestureHorizontalScrub: Boolean = true,
 )
 
 /**
@@ -1412,6 +1461,22 @@ fun parseGlobalCinemaPrefsJson(
                 if (jsonObj.has("biliDualWings") && !jsonObj.get("biliDualWings").isJsonNull)
                     parsed.biliDualWings
                 else false,
+            gestureHudPosition =
+                if (jsonObj.has("gestureHudPosition") && !jsonObj.get("gestureHudPosition").isJsonNull)
+                    GestureHudPosition.fromPref(parsed.gestureHudPosition).prefValue
+                else GestureHudPosition.BELOW_SCREEN.prefValue,
+            gestureDoubleTapPlayPause =
+                if (jsonObj.has("gestureDoubleTapPlayPause") && !jsonObj.get("gestureDoubleTapPlayPause").isJsonNull)
+                    parsed.gestureDoubleTapPlayPause
+                else true,
+            gestureLongPressSpeed =
+                if (jsonObj.has("gestureLongPressSpeed") && !jsonObj.get("gestureLongPressSpeed").isJsonNull)
+                    sanitizeGestureLongPressSpeed(parsed.gestureLongPressSpeed)
+                else DEFAULT_GESTURE_LONG_PRESS_SPEED,
+            gestureHorizontalScrub =
+                if (jsonObj.has("gestureHorizontalScrub") && !jsonObj.get("gestureHorizontalScrub").isJsonNull)
+                    parsed.gestureHorizontalScrub
+                else true,
         )
     return sanitizeGlobalCinemaPrefs(resolved)
 }
@@ -1458,6 +1523,10 @@ fun sanitizeGlobalCinemaPrefs(g: GlobalCinemaPrefs): GlobalCinemaPrefs =
         separateCinemaWindow = g.separateCinemaWindow,
         browseWindowPlacement = sanitizeBrowseWindowPlacement(g.browseWindowPlacement),
         biliDualWings = g.biliDualWings,
+        gestureHudPosition = GestureHudPosition.fromPref(g.gestureHudPosition).prefValue,
+        gestureDoubleTapPlayPause = g.gestureDoubleTapPlayPause,
+        gestureLongPressSpeed = sanitizeGestureLongPressSpeed(g.gestureLongPressSpeed),
+        gestureHorizontalScrub = g.gestureHorizontalScrub,
     )
 
 fun extractGlobalCinemaPrefs(
@@ -1504,6 +1573,10 @@ fun extractGlobalCinemaPrefs(
             separateCinemaWindow = p.separateCinemaWindow,
             browseWindowPlacement = sanitizeBrowseWindowPlacement(p.browseWindowPlacement),
             biliDualWings = if (isBili) p.biliDualWings else previousBiliDualWings,
+            gestureHudPosition = GestureHudPosition.fromPref(p.gestureHudPosition).prefValue,
+            gestureDoubleTapPlayPause = p.gestureDoubleTapPlayPause,
+            gestureLongPressSpeed = sanitizeGestureLongPressSpeed(p.gestureLongPressSpeed),
+            gestureHorizontalScrub = p.gestureHorizontalScrub,
         )
     )
 
@@ -1574,6 +1647,10 @@ fun applyGlobalCinemaPrefs(
         separateCinemaWindow = g.separateCinemaWindow,
         browseWindowPlacement = g.browseWindowPlacement,
         biliDualWings = if (isBili) g.biliDualWings else false,
+        gestureHudPosition = g.gestureHudPosition,
+        gestureDoubleTapPlayPause = g.gestureDoubleTapPlayPause,
+        gestureLongPressSpeed = g.gestureLongPressSpeed,
+        gestureHorizontalScrub = g.gestureHorizontalScrub,
     )
 }
 

@@ -242,6 +242,7 @@ private fun SheetRowItem(
         Box(
             Modifier.fillMaxWidth()
                 .spatialHoverEffectGroup(group)
+                .clip(rowShape)
                 .silentClick(title, onClick)
         ) {
             if (selected) {
@@ -779,6 +780,19 @@ internal fun Dialogs(l: Library, local: () -> Unit, discovery: LanDiscoverySessi
                                 ) { enabled ->
                                     l.updateAiStereoFeatureEnabled(enabled)
                                 }
+                                SheetRowItem(
+                                    title = "银幕快捷手势",
+                                    subtitle =
+                                        formatGestureSettingsSummary(
+                                            hudPosition = l.gestureHudPosition,
+                                            doubleTapPlayPause = l.gestureDoubleTapPlayPause,
+                                            longPressSpeed = l.gestureLongPressSpeed,
+                                            horizontalScrub = l.gestureHorizontalScrub,
+                                        ),
+                                    showTopDivider = true,
+                                ) {
+                                    l.pushModal("银幕快捷手势")
+                                }
                             }
 
                             HairlineHorizontalDivider()
@@ -911,6 +925,10 @@ internal fun Dialogs(l: Library, local: () -> Unit, discovery: LanDiscoverySessi
 
                     "媒体库管理" -> {
                         EmbyLibraryManagerSheetContent(l)
+                    }
+
+                    "银幕快捷手势" -> {
+                        SpatialScreenGesturesSettingsContent(l)
                     }
 
                     "移除来源" -> {
@@ -1531,6 +1549,71 @@ internal fun embyCollectionTypeLabel(collectionType: String): String =
         "musicvideos" -> "音乐视频"
         else -> "混合"
     }
+
+@Composable
+private fun SpatialScreenGesturesSettingsContent(l: Library) {
+    Column(
+        Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        // 1. 反馈胶囊位置
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            ObsidianSectionHeader("反馈胶囊位置")
+            val posOptions = GestureHudPosition.entries
+            ObsidianSegmentedControl(
+                options = posOptions.map { it.label },
+                selectedIndex = posOptions.indexOf(l.gestureHudPosition).coerceAtLeast(0),
+                onSelect = { idx -> l.updateGestureHudPosition(posOptions[idx]) },
+            )
+        }
+
+        HairlineHorizontalDivider()
+
+        // 2. 双击银幕
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            ObsidianSectionHeader("双击银幕")
+            ObsidianSegmentedControl(
+                options = listOf("暂停 / 播放", "关闭"),
+                selectedIndex = if (l.gestureDoubleTapPlayPause) 0 else 1,
+                onSelect = { idx -> l.updateGestureDoubleTapPlayPause(idx == 0) },
+            )
+            PVText(
+                "关闭后单击底栏零延迟弹出",
+                style = PicoTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                color = PVColors.textTertiary,
+                maxLines = 2,
+            )
+        }
+
+        HairlineHorizontalDivider()
+
+        // 3. 长按临时倍速
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            ObsidianSectionHeader("长按临时倍速")
+            val speedOptions = GESTURE_LONG_PRESS_SPEED_OPTIONS
+            val curSpeed = sanitizeGestureLongPressSpeed(l.gestureLongPressSpeed)
+            val selectedSpeedIdx =
+                speedOptions.indexOfFirst { kotlin.math.abs(it - curSpeed) < 0.05f }
+                    .coerceAtLeast(0)
+            ObsidianSegmentedControl(
+                options = speedOptions.map { formatGestureSpeedLabel(it) },
+                selectedIndex = selectedSpeedIdx,
+                onSelect = { idx -> l.updateGestureLongPressSpeed(speedOptions[idx]) },
+            )
+        }
+
+        HairlineHorizontalDivider()
+
+        // 4. 水平滑动调进度
+        SettingToggleRow(
+            title = "水平滑动调进度",
+            subtitle = "直播自动禁用，拖动上抬可取消",
+            checked = l.gestureHorizontalScrub,
+        ) { enabled ->
+            l.updateGestureHorizontalScrub(enabled)
+        }
+    }
+}
 
 @Composable
 private fun EmbyLibraryManagerSheetContent(l: Library) {

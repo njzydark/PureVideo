@@ -739,6 +739,11 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
     }
 
     var lastScreenTapAtMs = 0L
+    val gestureArbiter = SpatialScreenGestureArbiter()
+    var gesturePhase by mutableStateOf(SpatialGesturePhase.IDLE)
+    var gestureHudState by mutableStateOf<SpatialGestureHudState>(SpatialGestureHudState.Hidden)
+    var gestureTempSpeed by mutableStateOf<Float?>(null)
+    var gestureTickSignal by mutableIntStateOf(0)
 
     val isPersistentBiliDualWings: Boolean
         get() =
@@ -749,6 +754,192 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                 panel = panel,
                 leftPanel = leftPanel,
             )
+
+    fun currentGestureConfig(): SpatialGestureConfig =
+        SpatialGestureConfig(
+            doubleTapEnabled = p.gestureDoubleTapPlayPause,
+            longPressSpeed = p.gestureLongPressSpeed,
+            horizontalScrubEnabled = p.gestureHorizontalScrub,
+        )
+
+    fun currentGestureGuards(): SpatialGestureGuards {
+        val hasBlockingOverlay =
+            hasBlockingPlayerDrawer(panel, leftPanel, isPersistentBiliDualWings) ||
+                hasBottomPopoverOpen ||
+                activePopover != BottomPopover.NONE ||
+                error.isNotEmpty() ||
+                biliCoinPickerOpen ||
+                biliFavSheetOpen
+        return SpatialGestureGuards(
+            locked = locked,
+            hasBlockingOverlay = hasBlockingOverlay,
+            isLive = t.isLive,
+            isMvc3d = isMvc3d,
+            durationMs = duration,
+            currentPositionMs = time,
+        )
+    }
+
+    private fun syncGestureStateFromArbiter() {
+        gesturePhase = gestureArbiter.phase
+        gestureHudState = gestureArbiter.hudState
+        gestureTickSignal++
+    }
+
+    private fun applyEffectivePlaybackSpeedNow() {
+        if (!isMvc3d) {
+            val eff = resolveEffectivePlaybackSpeed(p.playSpeed, gestureTempSpeed)
+            exo?.setPlaybackParameters(PlaybackParameters(eff))
+        }
+    }
+
+    private fun applyGestureActions(actions: List<SpatialGestureAction>, nowMs: Long) {
+        if (actions.isEmpty()) return
+        for (action in actions) {
+            when (action) {
+                SpatialGestureAction.SingleTap -> executeScreenTapAction(nowMs)
+                SpatialGestureAction.DoubleTapTogglePlayPause -> togglePlayPauseFromGesture(nowMs)
+                is SpatialGestureAction.StartTempSpeed -> {
+                    gestureTempSpeed = action.speed
+                    applyEffectivePlaybackSpeedNow()
+                }
+                SpatialGestureAction.StopTempSpeed -> {
+                    gestureTempSpeed = null
+                    applyEffectivePlaybackSpeedNow()
+                }
+                is SpatialGestureAction.CommitSeek -> {
+                    seek(action.targetMs, summonControls = false)
+                }
+                is SpatialGestureAction.PlayMicroSound -> {
+                    SpatialSoundEngine.playGestureMicroSound(l.ctx, action.sound)
+                }
+                SpatialGestureAction.ShowInterrupted -> Unit
+            }
+        }
+    }
+
+    fun handleScreenGestureDown(
+        pointerId: Long,
+        channel: GestureInputChannel,
+        nowMs: Long = elapsedRealtime(),
+    ) {
+        val actions =
+            gestureArbiter.onDown(
+                pointerId = pointerId,
+                channel = channel,
+                nowMs = nowMs,
+                config = currentGestureConfig(),
+                guards = currentGestureGuards(),
+            )
+        applyGestureActions(actions, nowMs)
+        syncGestureStateFromArbiter()
+    }
+
+    fun handleScreenGestureMove(
+        pointerId: Long,
+        dxDp: Float,
+        upwardDp: Float,
+        nowMs: Long = elapsedRealtime(),
+    ) {
+        val actions =
+            gestureArbiter.onMove(
+                pointerId = pointerId,
+                nowMs = nowMs,
+                dxDp = dxDp,
+                upwardDp = upwardDp,
+                config = currentGestureConfig(),
+                guards = currentGestureGuards(),
+            )
+        applyGestureActions(actions, nowMs)
+        syncGestureStateFromArbiter()
+    }
+
+    fun handleScreenGestureUp(
+        pointerId: Long,
+        nowMs: Long = elapsedRealtime(),
+    ) {
+        val actions = gestureArbiter.onUp(pointerId = pointerId, nowMs = nowMs)
+        applyGestureActions(actions, nowMs)
+        syncGestureStateFromArbiter()
+    }
+
+    fun handleScreenGestureCancel(
+        pointerId: Long? = null,
+        showInterruptToast: Boolean = true,
+        nowMs: Long = elapsedRealtime(),
+    ) {
+        val actions =
+            gestureArbiter.onCancel(
+                pointerId = pointerId,
+                nowMs = nowMs,
+                showInterruptToast = showInterruptToast,
+            )
+        applyGestureActions(actions, nowMs)
+        if (gestureTempSpeed != null && !gestureArbiter.isTempSpeedActive) {
+            gestureTempSpeed = null
+            applyEffectivePlaybackSpeedNow()
+        }
+        syncGestureStateFromArbiter()
+    }
+
+    fun tickScreenGesture(nowMs: Long = elapsedRealtime()) {
+        val actions =
+            gestureArbiter.onTick(
+                nowMs = nowMs,
+                config = currentGestureConfig(),
+                guards = currentGestureGuards(),
+            )
+        applyGestureActions(actions, nowMs)
+        if (gestureTempSpeed != null && !gestureArbiter.isTempSpeedActive) {
+            gestureTempSpeed = null
+            applyEffectivePlaybackSpeedNow()
+        }
+        if (gesturePhase != gestureArbiter.phase || gestureHudState != gestureArbiter.hudState) {
+            syncGestureStateFromArbiter()
+        }
+    }
+
+    fun togglePlayPauseFromGesture(nowMs: Long = elapsedRealtime()) {
+        val nextPlay = !playing
+        if (nextPlay && ended) {
+            seek(0L, summonControls = false)
+        }
+        playing = nextPlay
+        exo?.playWhenReady = nextPlay
+        mvc?.setPlaying(nextPlay)
+        // Double-tap Play/Pause MUST NOT summon the bottom bar or system CaptionBar
+        gestureArbiter.notifyPlayPauseToggled(nowPlaying = nextPlay, nowMs = nowMs)
+        SpatialSoundEngine.playGestureMicroSound(
+            l.ctx,
+            if (nextPlay) GestureMicroSound.PLAY else GestureMicroSound.PAUSE,
+        )
+        send("/Progress")
+        if (!nextPlay) reportBiliHistory(force = true)
+    }
+
+    val screenGestureHandler: ScreenGestureHandler =
+        object : ScreenGestureHandler {
+            override fun onDown(pointerId: Long, channel: GestureInputChannel, nowMs: Long) {
+                handleScreenGestureDown(pointerId, channel, nowMs)
+            }
+
+            override fun onMove(pointerId: Long, nowMs: Long, dxDp: Float, upwardDp: Float) {
+                handleScreenGestureMove(pointerId, dxDp, upwardDp, nowMs)
+            }
+
+            override fun onUp(pointerId: Long, nowMs: Long) {
+                handleScreenGestureUp(pointerId, nowMs)
+            }
+
+            override fun onCancel(pointerId: Long?, nowMs: Long, showInterruptToast: Boolean) {
+                handleScreenGestureCancel(pointerId, showInterruptToast, nowMs)
+            }
+
+            override fun onAccessibilityTap() {
+                handleScreenGestureCancel(pointerId = null, showInterruptToast = false)
+                onScreenTap()
+            }
+        }
 
     fun lockControls() {
         val transition = resolvePlayerLockTransition(p.biliDualWings)
@@ -761,6 +952,10 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
 
     fun onScreenTap(nowMs: Long = elapsedRealtime()) {
         if (!shouldAcceptScreenTap(nowMs, lastScreenTapAtMs)) return
+        executeScreenTapAction(nowMs)
+    }
+
+    private fun executeScreenTapAction(nowMs: Long = elapsedRealtime()) {
         lastScreenTapAtMs = nowMs
         when (
             resolvePlayerScreenTapAction(
@@ -794,9 +989,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
     fun setPlaybackSpeed(speed: Float) {
         val clamped = sanitizePlaybackSpeed(speed)
         p = p.copy(playSpeed = clamped)
-        if (!isMvc3d) {
-            exo?.setPlaybackParameters(PlaybackParameters(clamped))
-        }
+        applyEffectivePlaybackSpeedNow()
         touch()
     }
 
@@ -1553,7 +1746,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         touch()
     }
 
-    fun seek(ms: Long) {
+    fun seek(ms: Long, summonControls: Boolean = true) {
         autoNextCountdownSec = 0
         autoNextTriggeredForKey = ""
         val now = elapsedRealtime()
@@ -1581,7 +1774,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         aiStereoSeekEpoch++
         exo?.seekTo(target)
         mvc?.seekToMs(target)
-        touch()
+        if (summonControls) touch()
     }
 
     fun seekChapter(chapterIndex: Int, atMs: Long) {
@@ -2319,7 +2512,9 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         loading = true
         pgsCache.reset()
         player.volume = 1f
-        player.setPlaybackParameters(PlaybackParameters(sanitizePlaybackSpeed(p.playSpeed)))
+        player.setPlaybackParameters(
+            PlaybackParameters(resolveEffectivePlaybackSpeed(p.playSpeed, gestureTempSpeed))
+        )
         player.setVideoSurface(out.surface)
         val mediaSource =
             media(
@@ -2499,23 +2694,90 @@ fun Cinema(l: Library, t: PlaybackTarget) {
     }
 
     // Keep Session's Tier 3 global toggle mirrors aligned with Library's live settings
-    LaunchedEffect(l.autoPauseOnDoff, l.separateCinemaWindow, l.browseWindowPlacement) {
+    LaunchedEffect(
+        l.autoPauseOnDoff,
+        l.separateCinemaWindow,
+        l.browseWindowPlacement,
+        l.gestureHudPosition,
+        l.gestureDoubleTapPlayPause,
+        l.gestureLongPressSpeed,
+        l.gestureHorizontalScrub,
+    ) {
         val placementId = l.browseWindowPlacement.id
+        val hudPosPref = l.gestureHudPosition.prefValue
+        val longPressSpd = sanitizeGestureLongPressSpeed(l.gestureLongPressSpeed)
         if (
             a.p.autoPauseOnDoff != l.autoPauseOnDoff ||
                 a.p.separateCinemaWindow != l.separateCinemaWindow ||
-                a.p.browseWindowPlacement != placementId
+                a.p.browseWindowPlacement != placementId ||
+                a.p.gestureHudPosition != hudPosPref ||
+                a.p.gestureDoubleTapPlayPause != l.gestureDoubleTapPlayPause ||
+                kotlin.math.abs(a.p.gestureLongPressSpeed - longPressSpd) > 0.01f ||
+                a.p.gestureHorizontalScrub != l.gestureHorizontalScrub
         ) {
             a.p =
                 a.p.copy(
                     autoPauseOnDoff = l.autoPauseOnDoff,
                     separateCinemaWindow = l.separateCinemaWindow,
                     browseWindowPlacement = placementId,
+                    gestureHudPosition = hudPosPref,
+                    gestureDoubleTapPlayPause = l.gestureDoubleTapPlayPause,
+                    gestureLongPressSpeed = longPressSpd,
+                    gestureHorizontalScrub = l.gestureHorizontalScrub,
                 )
         }
     }
     LaunchedEffect(a.playing, activePresenceMonitor) {
         activePresenceMonitor?.onUserPlaybackStateChanged(a.playing)
+    }
+
+    // Event-driven gesture state-machine timer (sleeps at 0% CPU when IDLE & Hidden)
+    LaunchedEffect(a, a.gestureTickSignal) {
+        while (true) {
+            val nowMs = elapsedRealtime()
+            val delayMs = a.gestureArbiter.nextScheduledTickDelayMs(nowMs) ?: break
+            delay(delayMs)
+            a.tickScreenGesture(elapsedRealtime())
+        }
+    }
+
+    // Unconditional gesture safety abort on window focus loss, Activity pause/stop, lock, or modal overlays
+    val windowInfo = androidx.compose.ui.platform.LocalWindowInfo.current
+    LaunchedEffect(windowInfo.isWindowFocused) {
+        if (!windowInfo.isWindowFocused) {
+            a.handleScreenGestureCancel(
+                pointerId = null,
+                showInterruptToast = a.gestureArbiter.isScrubbing,
+            )
+        }
+    }
+    DisposableEffect(lifecycle, a) {
+        val observer =
+            LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                    a.handleScreenGestureCancel(pointerId = null, showInterruptToast = false)
+                }
+            }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            a.handleScreenGestureCancel(pointerId = null, showInterruptToast = false)
+        }
+    }
+    LaunchedEffect(
+        a.locked,
+        a.error,
+        a.t.session,
+        a.hasBottomPopoverOpen,
+        a.panel,
+        a.leftPanel,
+        a.biliCoinPickerOpen,
+        a.biliFavSheetOpen,
+    ) {
+        val guards = a.currentGestureGuards()
+        if (guards.locked || guards.hasBlockingOverlay) {
+            a.handleScreenGestureCancel(pointerId = null, showInterruptToast = false)
+        }
     }
 
     // Persist Tier 3 global cinema preferences (atmosphere, screen look, spatial audio, auto-play next,
@@ -2633,9 +2895,11 @@ fun Cinema(l: Library, t: PlaybackTarget) {
             a.flashShortcutHud(a.t.previewNotice)
         }
     }
-    LaunchedEffect(a.exo, p.playSpeed, a.isMvc3d) {
+    LaunchedEffect(a.exo, p.playSpeed, a.gestureTempSpeed, a.isMvc3d) {
         if (!a.isMvc3d) {
-            a.exo?.setPlaybackParameters(PlaybackParameters(sanitizePlaybackSpeed(p.playSpeed)))
+            a.exo?.setPlaybackParameters(
+                PlaybackParameters(resolveEffectivePlaybackSpeed(p.playSpeed, a.gestureTempSpeed))
+            )
         }
     }
     LaunchedEffect(a.mvc, p.swap) { a.mvc?.setSwapEyes(p.swap) }
@@ -3133,12 +3397,6 @@ fun Cinema(l: Library, t: PlaybackTarget) {
     BoxWithConstraints(
         Modifier.fillMaxSize()
             .let { if (p.native) it.background(PVColors.playerBackdrop) else it }
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-            ) {
-                a.onScreenTap()
-            }
     ) {
         val windowW = maxWidth
         val windowH = maxHeight
@@ -3246,6 +3504,7 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                 a.flashShortcutHud("2D 转 3D 开启失败，已恢复 2D 播放")
             },
             onScreenTap = { a.onScreenTap() },
+            gestureHandler = a.screenGestureHandler,
             ready = { newOut ->
                 if (!a.isMvc3d) {
                     // Synchronously detach/attach ExoPlayer BEFORE Screen onDispose releases the old Surface,
@@ -3315,6 +3574,34 @@ fun Cinema(l: Library, t: PlaybackTarget) {
         var dismissedSkipId by remember(a.t.key) { mutableStateOf("") }
         val visibleSkipSeg = skipSeg?.takeIf { it.id != dismissedSkipId }
 
+        val showAboveScreenDanmaku =
+            a.t.source.kind == Kind.BILI &&
+                a.p.dm &&
+                DanmakuDisplayMode.fromPref(a.p.dmMode) != DanmakuDisplayMode.SIDEBAR &&
+                DanmakuPosition.fromPref(a.p.dmPosition) == DanmakuPosition.ABOVE_SCREEN
+        val showOnScreenDanmaku =
+            a.t.source.kind == Kind.BILI &&
+                a.p.dm &&
+                DanmakuDisplayMode.fromPref(a.p.dmMode) != DanmakuDisplayMode.SIDEBAR &&
+                DanmakuPosition.fromPref(a.p.dmPosition) == DanmakuPosition.ON_SCREEN
+        val preferredGestureHudPos = GestureHudPosition.fromPref(a.p.gestureHudPosition)
+        val onScreenDanmakuDimTarget =
+            resolveOnScreenDanmakuAlphaMultiplier(
+                preferredPosition = preferredGestureHudPos,
+                activePhase = a.gesturePhase,
+                onScreenDanmakuActive = showOnScreenDanmaku,
+            )
+        val onScreenDanmakuAlphaMult by
+            animateFloatAsState(
+                targetValue = onScreenDanmakuDimTarget,
+                animationSpec =
+                    composeTween(
+                        durationMillis = 150,
+                        easing = FastOutSlowInEasing,
+                    ),
+                label = "onScreenDanmakuGestureDim",
+            )
+
         Box(
             Modifier.align(Alignment.Center)
                 .size(fittedRect.width.dp, fittedRect.height.dp)
@@ -3326,6 +3613,7 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                 videoH = fittedRect.height.dp,
                 cropTopFrac = effectiveCropTop,
                 cropBottomFrac = effectiveCropBottom,
+                danmakuAlphaMultiplier = onScreenDanmakuAlphaMult,
             )
             val renderToast = activeToastSpec
             if (renderToast != null && toastAlpha > 0.01f) {
@@ -3395,13 +3683,16 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                         .graphicsLayer { alpha = bufferingHudAlpha },
             )
         }
+        val suppressCenterShortcutHud =
+            a.gestureHudState !is SpatialGestureHudState.Hidden &&
+                preferredGestureHudPos == GestureHudPosition.CENTER_SCREEN
         if (a.skip != 0L) {
             ObsidianSkipCapsule(
                 text = (if (a.skip > 0) "+" else "") + "${a.skip / 1000}s",
                 frosted = true,
                 modifier = Modifier.align(Alignment.Center).zOffset { 14.dp.toPx() },
             )
-        } else if (a.shortcutHudText.isNotEmpty()) {
+        } else if (a.shortcutHudText.isNotEmpty() && !suppressCenterShortcutHud) {
             ObsidianSkipCapsule(
                 text = a.shortcutHudText,
                 frosted = true,
@@ -3453,15 +3744,33 @@ fun Cinema(l: Library, t: PlaybackTarget) {
         if (a.visible || hasBlockingPlayerDrawer(a.panel, a.leftPanel, a.isPersistentBiliDualWings)) {
             Controls(a, windowW, augmentOffsets)
         }
-        val showAboveScreenDanmaku =
-            a.t.source.kind == Kind.BILI &&
-                a.p.dm &&
-                DanmakuDisplayMode.fromPref(a.p.dmMode) != DanmakuDisplayMode.SIDEBAR &&
-                DanmakuPosition.fromPref(a.p.dmPosition) == DanmakuPosition.ABOVE_SCREEN
+        val aboveDanmakuStripH =
+            if (showAboveScreenDanmaku) computeAboveScreenDanmakuHeightDp(fittedRect.height, a.p.area)
+            else 0f
+        val dmDepthDp = resolveDanmakuZOffsetDp(a.p.dmDepth)
+        val dmTiltDeg = resolveDanmakuTiltDeg(a.p.dmTilt)
+        val bottomBarVisuallyOpen =
+            (a.visible && !a.barIdle) ||
+                hasBlockingPlayerDrawer(a.panel, a.leftPanel, a.isPersistentBiliDualWings) ||
+                a.hasBottomPopoverOpen
+        val gestureHudPlacement =
+            resolveGestureHudPlacement(
+                preferredPosition = preferredGestureHudPos,
+                augmentOffsets = augmentOffsets,
+                bottomBarVisible = bottomBarVisuallyOpen,
+                hasBottomPopoverOpen = a.hasBottomPopoverOpen,
+                showAboveScreenDanmaku = showAboveScreenDanmaku,
+                aboveDanmakuStripHeightDp = aboveDanmakuStripH,
+                onScreenDanmakuActive = showOnScreenDanmaku,
+                dmDepthDp = dmDepthDp,
+                dmTiltDeg = dmTiltDeg,
+            )
+        SpatialGestureHudOverlay(
+            hudState = a.gestureHudState,
+            placement = gestureHudPlacement,
+        )
         if (showAboveScreenDanmaku) {
-            val stripH = computeAboveScreenDanmakuHeightDp(fittedRect.height, a.p.area)
-            val dmDepthDp = resolveDanmakuZOffsetDp(a.p.dmDepth)
-            val dmTiltDeg = resolveDanmakuTiltDeg(a.p.dmTilt)
+            val stripH = aboveDanmakuStripH
             Augment(
                 anchor = NormalizedPoint3D(0.5f, 0f, 0f),
                 alignment = AugmentContentAlignment.BottomCenter,
@@ -3576,6 +3885,7 @@ fun Captions(
     videoH: Dp,
     cropTopFrac: Float = 0f,
     cropBottomFrac: Float = 0f,
+    danmakuAlphaMultiplier: Float = 1f,
 ) {
     val p = a.p
     val subLayout =
@@ -3694,6 +4004,6 @@ fun Captions(
         }
     }
     if (DanmakuPosition.fromPref(p.dmPosition) == DanmakuPosition.ON_SCREEN) {
-        BiliDanmakuOverlay(a = a)
+        BiliDanmakuOverlay(a = a, alphaMultiplier = danmakuAlphaMultiplier)
     }
 }
