@@ -11,13 +11,19 @@ import dev.njzy.purevideo.core.model.resolveEffectivePlaybackSpeed
 import dev.njzy.purevideo.core.model.sanitizeGestureLongPressSpeed
 import dev.njzy.purevideo.ui.GESTURE_CENTER_ON_SCREEN_DANMAKU_DIM_ALPHA
 import dev.njzy.purevideo.ui.GESTURE_DOUBLE_TAP_WINDOW_MS
+import dev.njzy.purevideo.ui.GESTURE_DRAG_DEADZONE_DP
 import dev.njzy.purevideo.ui.GESTURE_HUD_INTERRUPTED_AUTO_HIDE_MS
 import dev.njzy.purevideo.ui.GESTURE_HUD_PLAY_PAUSE_AUTO_HIDE_MS
 import dev.njzy.purevideo.ui.GESTURE_POST_ACTION_COOLDOWN_MS
+import dev.njzy.purevideo.ui.GESTURE_SCRUB_CANCEL_ENTER_UPWARD_DP
+import dev.njzy.purevideo.ui.GESTURE_SCRUB_CANCEL_EXIT_UPWARD_DP
+import dev.njzy.purevideo.ui.GESTURE_VERTICAL_CANCEL_TAP_DP
+import dev.njzy.purevideo.ui.GESTURE_WINDOW_FOCUS_LOSS_DEBOUNCE_MS
 import dev.njzy.purevideo.ui.GestureHudAnchor
 import dev.njzy.purevideo.ui.GestureHudAvoidance
 import dev.njzy.purevideo.ui.GestureInputChannel
 import dev.njzy.purevideo.ui.GestureMicroSound
+import dev.njzy.purevideo.ui.ScreenPointerFrameAction
 import dev.njzy.purevideo.ui.ScrubTickThrottle
 import dev.njzy.purevideo.ui.SpatialGestureAction
 import dev.njzy.purevideo.ui.SpatialGestureConfig
@@ -27,6 +33,7 @@ import dev.njzy.purevideo.ui.SpatialGesturePhase
 import dev.njzy.purevideo.ui.SpatialPointerCoordinateTracker
 import dev.njzy.purevideo.ui.SpatialScreenGestureArbiter
 import dev.njzy.purevideo.ui.SpatialSoundKind
+import dev.njzy.purevideo.ui.classifyScreenPointerFrame
 import dev.njzy.purevideo.ui.computeFittedVideoRect
 import dev.njzy.purevideo.ui.computePlayerAugmentOffsets
 import dev.njzy.purevideo.ui.formatGestureSettingsSummary
@@ -37,6 +44,7 @@ import dev.njzy.purevideo.ui.mapSpatialScrubDeltaMs
 import dev.njzy.purevideo.ui.resolveGestureHudPlacement
 import dev.njzy.purevideo.ui.resolveOnScreenDanmakuAlphaMultiplier
 import dev.njzy.purevideo.ui.resolveSpatialGestureCapabilities
+import dev.njzy.purevideo.ui.shouldWakeGestureTimer
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.sin
@@ -238,18 +246,18 @@ class SpatialScreenGesturesTest {
         val dur = 3_600_000L // 1 hour
         val origin = 600_000L // 10:00
 
-        // Inside deadzone -> 0s
-        assertEquals(0L, mapSpatialScrubDeltaMs(18f, origin, dur).deltaMs)
-        assertEquals(0L, mapSpatialScrubDeltaMs(-22f, origin, dur).deltaMs)
+        // Inside deadzone (18dp) -> 0s
+        assertEquals(0L, mapSpatialScrubDeltaMs(15f, origin, dur).deltaMs)
+        assertEquals(0L, mapSpatialScrubDeltaMs(-GESTURE_DRAG_DEADZONE_DP, origin, dur).deltaMs)
 
-        // Fine region: small drag (+15dp..+60dp past 22dp deadzone) -> ~5s..30s
-        val fineSmall = mapSpatialScrubDeltaMs(22f + 15f, origin, dur)
+        // Fine region: small drag (+15dp..+60dp past 18dp deadzone) -> ~5s..30s
+        val fineSmall = mapSpatialScrubDeltaMs(GESTURE_DRAG_DEADZONE_DP + 15f, origin, dur)
         assertTrue("Expected +5..+8s, got ${fineSmall.deltaMs}", fineSmall.deltaMs in 5_000L..8_000L)
-        val fineMedium = mapSpatialScrubDeltaMs(22f + 60f, origin, dur)
+        val fineMedium = mapSpatialScrubDeltaMs(GESTURE_DRAG_DEADZONE_DP + 60f, origin, dur)
         assertTrue("Expected +24..+32s, got ${fineMedium.deltaMs}", fineMedium.deltaMs in 24_000L..32_000L)
 
         // Minute-scale acceleration at wide sweep (+260dp past deadzone) -> ~+5 min (300s)
-        val fullSweep = mapSpatialScrubDeltaMs(22f + 260f, origin, dur)
+        val fullSweep = mapSpatialScrubDeltaMs(GESTURE_DRAG_DEADZONE_DP + 260f, origin, dur)
         assertEquals(300_000L, fullSweep.deltaMs)
         assertEquals(origin + 300_000L, fullSweep.targetMs)
 
@@ -277,11 +285,11 @@ class SpatialScreenGesturesTest {
         arbiter.onTick(200L, defaultConfig, vodGuards)
         assertEquals(SpatialGesturePhase.ARMING, arbiter.phase)
 
-        // Diagonal drag fails 1.8x horizontal dominance (dx=24, dy=15 -> 24 <= 27)
-        arbiter.onMove(5L, 210L, dxDp = 24f, upwardDp = 15f, defaultConfig, vodGuards)
+        // Diagonal drag fails 1.45x horizontal dominance (dx=24, dy=18 -> 24 <= 26.1)
+        arbiter.onMove(5L, 210L, dxDp = 24f, upwardDp = 18f, defaultConfig, vodGuards)
         assertEquals(SpatialGesturePhase.ARMING, arbiter.phase)
 
-        // Clean horizontal drag (<350ms, dx=40, dy=6 -> 40 > 10.8) seamlessly morphs ARMING -> HORIZONTAL_SCRUB!
+        // Clean horizontal drag (<350ms, dx=40, dy=6 -> 40 > 8.7) seamlessly morphs ARMING -> HORIZONTAL_SCRUB!
         val enterActions = arbiter.onMove(5L, 230L, dxDp = 40f, upwardDp = 6f, defaultConfig, vodGuards)
         assertEquals(SpatialGesturePhase.HORIZONTAL_SCRUB, arbiter.phase)
         assertTrue(enterActions.contains(SpatialGestureAction.PlayMicroSound(GestureMicroSound.SCRUB_ENTER)))
@@ -291,17 +299,39 @@ class SpatialScreenGesturesTest {
         assertFalse(scrub1.isCancelZone)
         assertTrue(scrub1.deltaMs > 0L)
 
-        // Pull upward into cancel zone (>= 84dp)
-        val cancelZoneActions = arbiter.onMove(5L, 360L, dxDp = 90f, upwardDp = 88f, defaultConfig, vodGuards)
+        // Pull upward into cancel zone (>= 96dp)
+        val cancelZoneActions =
+            arbiter.onMove(
+                5L,
+                360L,
+                dxDp = 90f,
+                upwardDp = GESTURE_SCRUB_CANCEL_ENTER_UPWARD_DP + 4f,
+                defaultConfig,
+                vodGuards,
+            )
         assertTrue(cancelZoneActions.contains(SpatialGestureAction.PlayMicroSound(GestureMicroSound.CANCEL)))
         assertTrue((arbiter.hudState as SpatialGestureHudState.HorizontalScrub).isCancelZone)
 
-        // Hysteresis: still in cancel zone at 74dp (> 68dp exit threshold)
-        arbiter.onMove(5L, 420L, dxDp = 90f, upwardDp = 74f, defaultConfig, vodGuards)
+        // Hysteresis: still in cancel zone at 82dp (> 76dp exit threshold)
+        arbiter.onMove(
+            5L,
+            420L,
+            dxDp = 90f,
+            upwardDp = GESTURE_SCRUB_CANCEL_EXIT_UPWARD_DP + 6f,
+            defaultConfig,
+            vodGuards,
+        )
         assertTrue((arbiter.hudState as SpatialGestureHudState.HorizontalScrub).isCancelZone)
 
-        // Pull back down into horizontal band (<= 68dp) -> resumes preview
-        arbiter.onMove(5L, 480L, dxDp = 90f, upwardDp = 50f, defaultConfig, vodGuards)
+        // Pull back down into horizontal band (<= 76dp) -> resumes preview
+        arbiter.onMove(
+            5L,
+            480L,
+            dxDp = 90f,
+            upwardDp = GESTURE_SCRUB_CANCEL_EXIT_UPWARD_DP - 16f,
+            defaultConfig,
+            vodGuards,
+        )
         val resumed = arbiter.hudState as SpatialGestureHudState.HorizontalScrub
         assertFalse(resumed.isCancelZone)
         val expectedTarget = resumed.targetMs
@@ -477,6 +507,360 @@ class SpatialScreenGesturesTest {
         assertFalse(mouseDelta.usedDevicePose)
         assertEquals(60f, mouseDelta.dxDp, 0.1f)
         assertEquals(80f, mouseDelta.upwardDp, 0.1f)
+    }
+
+    // -----------------------------------------------------------------------
+    // 5b. Real-Hardware B3110 Regression Guards (90Hz Hold, Hover Isolation, 18dp/1.45x Scrub)
+    // -----------------------------------------------------------------------
+
+    @Test
+    fun highFrequency90HzMoveWith40dpVerticalDipArmsAt150msAndLocks2xWithoutRestartingTimer() {
+        val arbiter = SpatialScreenGestureArbiter()
+        val cfg = defaultConfig.copy(longPressSpeed = 2.0f)
+
+        var prevPhase = arbiter.phase
+        var prevHud = arbiter.hudState
+        arbiter.onDown(42L, GestureInputChannel.SPATIAL_ECS, 1_000L, cfg, vodGuards)
+        assertTrue(
+            "Initial DOWN must wake timer for 150ms arming deadline",
+            shouldWakeGestureTimer(
+                prevPhase = prevPhase,
+                nextPhase = arbiter.phase,
+                prevHud = prevHud,
+                nextHud = arbiter.hudState,
+                nextTickDelayMs = arbiter.nextScheduledTickDelayMs(1_000L),
+            ),
+        )
+        prevPhase = arbiter.phase
+        prevHud = arbiter.hudState
+
+        var sawArmingAtOrAfter150 = false
+        var lockAtMs = -1L
+        var steadyStateTimerWakeups = 0
+        var totalTimerWakeupsDuringMoves = 0
+
+        // Simulate 90 Hz (~11ms) pinch jitter with gradual 40dp wrist dip (far below 110dp suppress gate)
+        var t = 1_011L
+        var frame = 1
+        while (t <= 1_400L) {
+            val frac = ((t - 1_000L).toFloat() / 350f).coerceIn(0f, 1f)
+            val dxDp = if (frame % 2 == 0) 4.5f else -3.5f
+            val upwardDp = -40f * frac // natural 40dp downward hand settle while pinching
+            val actions = arbiter.onMove(42L, t, dxDp, upwardDp, cfg, vodGuards)
+
+            val nextPhase = arbiter.phase
+            val nextHud = arbiter.hudState
+            val woke =
+                shouldWakeGestureTimer(
+                    prevPhase = prevPhase,
+                    nextPhase = nextPhase,
+                    prevHud = prevHud,
+                    nextHud = nextHud,
+                    nextTickDelayMs = arbiter.nextScheduledTickDelayMs(t),
+                )
+            if (woke) {
+                totalTimerWakeupsDuringMoves++
+                if (prevPhase == nextPhase) {
+                    steadyStateTimerWakeups++
+                }
+            }
+
+            assertFalse(
+                "40dp natural vertical wrist dip must NEVER suppress long-press at t=$t",
+                nextPhase == SpatialGesturePhase.SUPPRESSED_VERTICAL,
+            )
+            if (t - 1_000L in 150L..349L) {
+                assertEquals(SpatialGesturePhase.ARMING, nextPhase)
+                sawArmingAtOrAfter150 = true
+            }
+            if (actions.contains(SpatialGestureAction.StartTempSpeed(2.0f))) {
+                lockAtMs = t - 1_000L
+            }
+
+            prevPhase = nextPhase
+            prevHud = nextHud
+            t += 11L
+            frame++
+        }
+
+        assertTrue("Expected ARMING between 150ms and 350ms", sawArmingAtOrAfter150)
+        assertTrue("Expected 2.0x lock right at ~350ms, got $lockAtMs", lockAtMs in 350L..365L)
+        assertEquals(SpatialGesturePhase.LONG_PRESS_SPEED, arbiter.phase)
+        assertEquals(SpatialGestureHudState.TempSpeed(2.0f), arbiter.hudState)
+        assertEquals(
+            "90Hz steady-state MOVE / ARMING progress updates must NEVER restart LaunchedEffect timer",
+            0,
+            steadyStateTimerWakeups,
+        )
+        assertTrue(
+            "At most 1 phase-boundary wakeup (POINTER_DOWN->ARMING) during 36 frames, got $totalTimerWakeupsDuringMoves",
+            totalTimerWakeupsDuringMoves <= 1,
+        )
+
+        // Release cleanly restores speed
+        val upActions = arbiter.onUp(42L, 1_900L)
+        assertTrue(upActions.contains(SpatialGestureAction.StopTempSpeed))
+        assertEquals(SpatialGesturePhase.IDLE, arbiter.phase)
+
+        // Unmistakable large vertical swipe (>= 110dp) still suppresses cleanly
+        val verticalArbiter = SpatialScreenGestureArbiter()
+        verticalArbiter.onDown(43L, GestureInputChannel.SPATIAL_ECS, 3_000L, cfg, vodGuards)
+        verticalArbiter.onMove(
+            43L,
+            3_120L,
+            dxDp = 8f,
+            upwardDp = -GESTURE_VERTICAL_CANCEL_TAP_DP,
+            cfg,
+            vodGuards,
+        )
+        assertEquals(SpatialGesturePhase.SUPPRESSED_VERTICAL, verticalArbiter.phase)
+    }
+
+    @Test
+    fun hoverAndAuxiliaryPointerFramesNeverCancelActiveGesture() {
+        // 1. Enter / Exit hover frames from eye gaze or opposite hand are strictly ignored
+        assertEquals(
+            ScreenPointerFrameAction.IGNORE,
+            classifyScreenPointerFrame(
+                isEnterOrExit = true,
+                isReleaseEvent = false,
+                trackedPointerPresent = false,
+                trackedPointerPressed = false,
+                trackedPointerConsumed = false,
+                anyPointerPressed = false,
+            ),
+        )
+        assertEquals(
+            ScreenPointerFrameAction.IGNORE,
+            classifyScreenPointerFrame(
+                isEnterOrExit = true,
+                isReleaseEvent = false,
+                trackedPointerPresent = true,
+                trackedPointerPressed = false,
+                trackedPointerConsumed = false,
+                anyPointerPressed = false,
+            ),
+        )
+
+        // 2. Unrelated hover MOVE (second hand / eye gaze moving with different pointerId) -> IGNORE
+        assertEquals(
+            ScreenPointerFrameAction.IGNORE,
+            classifyScreenPointerFrame(
+                isEnterOrExit = false,
+                isReleaseEvent = false,
+                trackedPointerPresent = false,
+                trackedPointerPressed = false,
+                trackedPointerConsumed = false,
+                anyPointerPressed = false,
+            ),
+        )
+
+        // 3. Unrelated second pointer Press / Move / Release while another pointer is still pressed -> IGNORE
+        assertEquals(
+            ScreenPointerFrameAction.IGNORE,
+            classifyScreenPointerFrame(
+                isEnterOrExit = false,
+                isReleaseEvent = true,
+                trackedPointerPresent = false,
+                trackedPointerPressed = false,
+                trackedPointerConsumed = false,
+                anyPointerPressed = true,
+            ),
+        )
+
+        // 4. Only missing-pointer Release with ZERO pressed pointers terminates safely
+        assertEquals(
+            ScreenPointerFrameAction.END_MISSING_RELEASE,
+            classifyScreenPointerFrame(
+                isEnterOrExit = false,
+                isReleaseEvent = true,
+                trackedPointerPresent = false,
+                trackedPointerPressed = false,
+                trackedPointerConsumed = false,
+                anyPointerPressed = false,
+            ),
+        )
+
+        // 5. Tracked pointer Move / real UP / synthetic Compose ACTION_CANCEL (!pressed && consumed)
+        assertEquals(
+            ScreenPointerFrameAction.MOVE,
+            classifyScreenPointerFrame(
+                isEnterOrExit = false,
+                isReleaseEvent = false,
+                trackedPointerPresent = true,
+                trackedPointerPressed = true,
+                trackedPointerConsumed = false,
+                anyPointerPressed = true,
+            ),
+        )
+        assertEquals(
+            ScreenPointerFrameAction.UP,
+            classifyScreenPointerFrame(
+                isEnterOrExit = false,
+                isReleaseEvent = true,
+                trackedPointerPresent = true,
+                trackedPointerPressed = false,
+                trackedPointerConsumed = false,
+                anyPointerPressed = false,
+            ),
+        )
+        assertEquals(
+            ScreenPointerFrameAction.CANCEL,
+            classifyScreenPointerFrame(
+                isEnterOrExit = false,
+                isReleaseEvent = true,
+                trackedPointerPresent = true,
+                trackedPointerPressed = false,
+                trackedPointerConsumed = true,
+                anyPointerPressed = false,
+            ),
+        )
+
+        // 6. End-to-end simulation: interleaved hover frames during hold never cancel 2.0x lock
+        val arbiter = SpatialScreenGestureArbiter()
+        arbiter.onDown(7L, GestureInputChannel.SPATIAL_ECS, 0L, defaultConfig, vodGuards)
+        val hoverFrames =
+            listOf(
+                Triple(true, false, false), // Enter
+                Triple(false, false, false), // Aux hover Move (no tracked pointer)
+                Triple(true, false, false), // Exit
+                Triple(false, true, true), // Aux Release while primary still pressed
+            )
+        for ((idx, frame) in hoverFrames.withIndex()) {
+            val action =
+                classifyScreenPointerFrame(
+                    isEnterOrExit = frame.first,
+                    isReleaseEvent = frame.second,
+                    trackedPointerPresent = false,
+                    trackedPointerPressed = false,
+                    trackedPointerConsumed = false,
+                    anyPointerPressed = frame.third,
+                )
+            assertEquals("Hover/aux frame #$idx must be ignored", ScreenPointerFrameAction.IGNORE, action)
+        }
+        // Gesture remains uninterrupted and locks cleanly at 350ms
+        val lockActions = arbiter.onTick(350L, defaultConfig, vodGuards)
+        assertTrue(lockActions.contains(SpatialGestureAction.StartTempSpeed(2.0f)))
+        assertEquals(SpatialGesturePhase.LONG_PRESS_SPEED, arbiter.phase)
+    }
+
+    @Test
+    fun relaxed18dpAnd145xHorizontalDominanceSmoothlyEntersMiniScrubBar() {
+        val arbiter = SpatialScreenGestureArbiter()
+        val tracker = SpatialPointerCoordinateTracker()
+        // Default window-local coordinate tracking (preferDevicePose = false)
+        tracker.begin(viewXPx = 800f, viewYPx = 450f, density = 2f)
+
+        arbiter.onDown(9L, GestureInputChannel.SPATIAL_ECS, 1_000L, defaultConfig, vodGuards)
+
+        // 17dp horizontal is still within 18dp deadzone
+        val d17 = tracker.computeDelta(viewXPx = 834f, viewYPx = 450f)
+        assertFalse(d17.usedDevicePose)
+        arbiter.onMove(9L, 1_040L, d17.dxDp, d17.upwardDp, defaultConfig, vodGuards)
+        assertEquals(SpatialGesturePhase.POINTER_DOWN, arbiter.phase)
+
+        // 18dp horizontal with 13dp vertical (18 <= 1.45 * 13 = 18.85) stays out of scrub
+        val dSteep = tracker.computeDelta(viewXPx = 836f, viewYPx = 476f)
+        arbiter.onMove(9L, 1_070L, dSteep.dxDp, dSteep.upwardDp, defaultConfig, vodGuards)
+        assertEquals(SpatialGesturePhase.POINTER_DOWN, arbiter.phase)
+
+        // 18dp horizontal with 12dp vertical (18 > 1.45 * 12 = 17.4) smoothly enters HORIZONTAL_SCRUB!
+        val dEnter = tracker.computeDelta(viewXPx = 836f, viewYPx = 474f)
+        val enterActions = arbiter.onMove(9L, 1_100L, dEnter.dxDp, dEnter.upwardDp, defaultConfig, vodGuards)
+        assertEquals(SpatialGesturePhase.HORIZONTAL_SCRUB, arbiter.phase)
+        assertTrue(enterActions.contains(SpatialGestureAction.PlayMicroSound(GestureMicroSound.SCRUB_ENTER)))
+        assertTrue(arbiter.hudState is SpatialGestureHudState.HorizontalScrub)
+
+        // Continue sliding right to +78dp (60dp past 18dp deadzone) -> previews ~+28s forward
+        val dSweep = tracker.computeDelta(viewXPx = 956f, viewYPx = 460f)
+        arbiter.onMove(9L, 1_220L, dSweep.dxDp, dSweep.upwardDp, defaultConfig, vodGuards)
+        val scrubHud = arbiter.hudState as SpatialGestureHudState.HorizontalScrub
+        assertFalse(scrubHud.isCancelZone)
+        assertTrue("Expected +24..+32s preview, got ${scrubHud.deltaMs}", scrubHud.deltaMs in 24_000L..32_000L)
+
+        // Release commits single seekTo
+        val commit = arbiter.onUp(9L, 1_300L)
+        assertEquals(
+            listOf(SpatialGestureAction.CommitSeek(targetMs = scrubHud.targetMs, deltaMs = scrubHud.deltaMs)),
+            commit,
+        )
+
+        // Double-tap remains tolerant of 28dp micro-drift under 30dp tap slop
+        val tapArbiter = SpatialScreenGestureArbiter()
+        tapArbiter.onDown(1L, GestureInputChannel.SPATIAL_ECS, 5_000L, defaultConfig, vodGuards)
+        tapArbiter.onMove(1L, 5_030L, dxDp = 16f, upwardDp = -22f, defaultConfig, vodGuards) // dist = 27.2dp <= 30dp
+        tapArbiter.onUp(1L, 5_060L)
+        assertEquals(SpatialGesturePhase.PENDING_SINGLE_TAP, tapArbiter.phase)
+        tapArbiter.onDown(2L, GestureInputChannel.SPATIAL_ECS, 5_180L, defaultConfig, vodGuards)
+        tapArbiter.onMove(2L, 5_210L, dxDp = -14f, upwardDp = 24f, defaultConfig, vodGuards) // dist = 27.8dp <= 30dp
+        val dtActions = tapArbiter.onUp(2L, 5_240L)
+        assertEquals(listOf(SpatialGestureAction.DoubleTapTogglePlayPause), dtActions)
+    }
+
+    @Test
+    fun timerWakeupGateWakesOnlyOnPhaseTransitionsAndNewTransientCapsules() {
+        // Quiescent / no scheduled delay -> never wakes
+        assertFalse(
+            shouldWakeGestureTimer(
+                prevPhase = SpatialGesturePhase.ARMING,
+                nextPhase = SpatialGesturePhase.LONG_PRESS_SPEED,
+                prevHud = SpatialGestureHudState.Arming(2.0f, 1f),
+                nextHud = SpatialGestureHudState.TempSpeed(2.0f),
+                nextTickDelayMs = null,
+            ),
+        )
+        // Steady-state POINTER_DOWN or ARMING progress updates -> never wakes
+        assertFalse(
+            shouldWakeGestureTimer(
+                prevPhase = SpatialGesturePhase.POINTER_DOWN,
+                nextPhase = SpatialGesturePhase.POINTER_DOWN,
+                prevHud = SpatialGestureHudState.Hidden,
+                nextHud = SpatialGestureHudState.Hidden,
+                nextTickDelayMs = 120L,
+            ),
+        )
+        assertFalse(
+            shouldWakeGestureTimer(
+                prevPhase = SpatialGesturePhase.ARMING,
+                nextPhase = SpatialGesturePhase.ARMING,
+                prevHud = SpatialGestureHudState.Arming(2.0f, 0.2f),
+                nextHud = SpatialGestureHudState.Arming(2.0f, 0.25f),
+                nextTickDelayMs = 16L,
+            ),
+        )
+        // Phase transitions into timer-driven states -> wakes once
+        assertTrue(
+            shouldWakeGestureTimer(
+                prevPhase = SpatialGesturePhase.POINTER_DOWN,
+                nextPhase = SpatialGesturePhase.PENDING_SINGLE_TAP,
+                prevHud = SpatialGestureHudState.Hidden,
+                nextHud = SpatialGestureHudState.Hidden,
+                nextTickDelayMs = GESTURE_DOUBLE_TAP_WINDOW_MS,
+            ),
+        )
+        // New transient PlayPauseToggle / Interrupted seq -> wakes once even within IDLE phase
+        assertTrue(
+            shouldWakeGestureTimer(
+                prevPhase = SpatialGesturePhase.IDLE,
+                nextPhase = SpatialGesturePhase.IDLE,
+                prevHud = SpatialGestureHudState.PlayPauseToggle(playing = false, seq = 1),
+                nextHud = SpatialGestureHudState.PlayPauseToggle(playing = true, seq = 2),
+                nextTickDelayMs = GESTURE_HUD_PLAY_PAUSE_AUTO_HIDE_MS,
+            ),
+        )
+        assertTrue(
+            shouldWakeGestureTimer(
+                prevPhase = SpatialGesturePhase.HORIZONTAL_SCRUB,
+                nextPhase = SpatialGesturePhase.IDLE,
+                prevHud = SpatialGestureHudState.HorizontalScrub(0L, 10_000L, 60_000L, 10_000L, false),
+                nextHud = SpatialGestureHudState.Interrupted(seq = 3),
+                nextTickDelayMs = GESTURE_HUD_INTERRUPTED_AUTO_HIDE_MS,
+            ),
+        )
+        assertTrue(
+            "Focus-loss debounce must outlast transient Augment creation (~60ms) while aborting promptly",
+            GESTURE_WINDOW_FOCUS_LOSS_DEBOUNCE_MS in 150L..350L,
+        )
     }
 
     // -----------------------------------------------------------------------

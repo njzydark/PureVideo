@@ -1600,6 +1600,12 @@ private fun SpatialScreenGesturesSettingsContent(l: Library) {
                 selectedIndex = selectedSpeedIdx,
                 onSelect = { idx -> l.updateGestureLongPressSpeed(speedOptions[idx]) },
             )
+            PVText(
+                "注视银幕捏住不动 0.35 秒加速，松手恢复",
+                style = PicoTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                color = PVColors.textTertiary,
+                maxLines = 2,
+            )
         }
 
         HairlineHorizontalDivider()
@@ -1607,7 +1613,7 @@ private fun SpatialScreenGesturesSettingsContent(l: Library) {
         // 4. 水平滑动调进度
         SettingToggleRow(
             title = "水平滑动调进度",
-            subtitle = "直播自动禁用，拖动上抬可取消",
+            subtitle = "注视银幕捏住左右轻滑预览，松手跳转，上抬取消",
             checked = l.gestureHorizontalScrub,
         ) { enabled ->
             l.updateGestureHorizontalScrub(enabled)
