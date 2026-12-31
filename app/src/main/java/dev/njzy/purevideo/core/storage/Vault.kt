@@ -9,6 +9,14 @@ import java.util.Base64
 import javax.crypto.*
 import javax.crypto.spec.GCMParameterSpec
 
+// Gson maps enum values from newer builds to null even for non-null Kotlin properties.
+// Ignore unsupported sources in this build without rewriting their encrypted records.
+internal fun Gson.readSupportedSource(json: String): SourceInstance? {
+    val source = fromJson(json, SourceInstance::class.java) ?: return null
+    val kind: Kind? = source.kind
+    return source.takeIf { kind != null }
+}
+
 class Vault(ctx: Context) {
     private val prefs = ctx.getSharedPreferences("library", 0)
     private val gson = Gson()
@@ -65,10 +73,7 @@ class Vault(ctx: Context) {
                             key(k.substringAfter('.')),
                             GCMParameterSpec(128, b, 0, 12),
                         )
-                        gson.fromJson(
-                            String(c.doFinal(b, 12, b.size - 12)),
-                            SourceInstance::class.java,
-                        )
+                        gson.readSupportedSource(String(c.doFinal(b, 12, b.size - 12)))
                     }
                     .getOrNull()
             }
