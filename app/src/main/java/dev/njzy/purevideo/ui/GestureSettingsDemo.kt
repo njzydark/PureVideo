@@ -46,12 +46,18 @@ import com.pico.spatial.ui.foundation.hover.SpatialHoverEffectGroup
 import com.pico.spatial.ui.foundation.hover.spatialHoverEffect
 import com.pico.spatial.ui.foundation.hover.spatialHoverEffectGroup
 import com.pico.spatial.ui.foundation.hover.tween
+import dev.njzy.purevideo.core.model.DEFAULT_GESTURE_LONG_PRESS_DELAY_MS
 import dev.njzy.purevideo.core.model.DEFAULT_GESTURE_LONG_PRESS_SPEED
+import dev.njzy.purevideo.core.model.DEFAULT_GESTURE_SCRUB_SENSITIVITY
 import dev.njzy.purevideo.core.model.GestureHudPosition
+import dev.njzy.purevideo.core.model.GestureScrubMode
+import dev.njzy.purevideo.core.model.sanitizeGestureLongPressDelayMs
 import dev.njzy.purevideo.core.model.sanitizeGestureLongPressSpeed
+import dev.njzy.purevideo.core.model.sanitizeGestureScrubSensitivity
 import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.roundToLong
+import kotlin.math.exp
+import kotlin.math.pow
 import kotlin.math.sin
 
 // ---------------------------------------------------------------------------
@@ -64,9 +70,10 @@ const val GESTURE_DEMO_SCREEN_HEIGHT_DP = 78.75f // exact 16:9
 const val GESTURE_DEMO_CAPSULE_OUTSIDE_OFFSET_DP = 59f
 
 private const val DEMO_SCRUB_ORIGIN_MS = 480_000L // 08:00
-private const val DEMO_SCRUB_MAX_DELTA_MS = 25_000L // +00:25
+private const val DEMO_SCRUB_DURATION_MS = 3_600_000L // 60:00 representative movie
+private const val DEMO_SCRUB_SWEEP_DP = 56.5f // produces exact +00:25 under ADAPTIVE 1.0x
 private const val DEMO_SCRUB_ORIGIN_FRAC = 0.36f
-private const val DEMO_SCRUB_TARGET_MAX_FRAC = 0.68f
+private const val DEMO_SCRUB_DEFAULT_SPAN = 0.32f // 0.36 -> 0.68 at default +00:25
 
 enum class GestureDemoMode(val label: String) {
     DOUBLE_TAP("双击暂停"),
@@ -224,16 +231,26 @@ fun evaluateGestureDemoFrame(
     doubleTapEnabled: Boolean = true,
     longPressSpeed: Float = DEFAULT_GESTURE_LONG_PRESS_SPEED,
     horizontalScrubEnabled: Boolean = true,
+    longPressDelayMs: Int = DEFAULT_GESTURE_LONG_PRESS_DELAY_MS,
+    scrubMode: GestureScrubMode = GestureScrubMode.ADAPTIVE,
+    scrubSensitivity: Float = DEFAULT_GESTURE_SCRUB_SENSITIVITY,
+    persistentPauseHud: Boolean = true,
 ): GestureDemoFrame {
     val p = demoClamp01(progress)
     return when (mode) {
-        GestureDemoMode.DOUBLE_TAP -> evaluateDoubleTapDemoFrame(p, doubleTapEnabled)
-        GestureDemoMode.LONG_PRESS -> evaluateLongPressDemoFrame(p, longPressSpeed)
-        GestureDemoMode.HORIZONTAL_SCRUB -> evaluateHorizontalScrubDemoFrame(p, horizontalScrubEnabled)
+        GestureDemoMode.DOUBLE_TAP -> evaluateDoubleTapDemoFrame(p, doubleTapEnabled, persistentPauseHud)
+        GestureDemoMode.LONG_PRESS ->
+            evaluateLongPressDemoFrame(p, longPressSpeed, longPressDelayMs)
+        GestureDemoMode.HORIZONTAL_SCRUB ->
+            evaluateHorizontalScrubDemoFrame(p, horizontalScrubEnabled, scrubMode, scrubSensitivity)
     }
 }
 
-private fun evaluateDoubleTapDemoFrame(p: Float, enabled: Boolean): GestureDemoFrame {
+private fun evaluateDoubleTapDemoFrame(
+    p: Float,
+    enabled: Boolean,
+    persistentPauseHud: Boolean = true,
+): GestureDemoFrame {
     if (!enabled) return disabledDemoFrame(GestureDemoMode.DOUBLE_TAP, p)
 
     // Sequence:
@@ -295,7 +312,12 @@ private fun evaluateDoubleTapDemoFrame(p: Float, enabled: Boolean): GestureDemoF
             else -> 0.45f
         }
 
-    val pauseCapsuleAlpha = demoWindowAlpha(p, start = 0.23f, fadeInEnd = 0.27f, fadeOutStart = 0.49f, end = 0.54f)
+    val pauseCapsuleAlpha =
+        if (persistentPauseHud) {
+            demoWindowAlpha(p, start = 0.23f, fadeInEnd = 0.27f, fadeOutStart = 0.66f, end = 0.70f)
+        } else {
+            demoWindowAlpha(p, start = 0.23f, fadeInEnd = 0.27f, fadeOutStart = 0.46f, end = 0.51f)
+        }
     val playCapsuleAlpha = demoWindowAlpha(p, start = 0.69f, fadeInEnd = 0.73f, fadeOutStart = 0.90f, end = 0.96f)
 
     val capsuleKind: GestureDemoCapsuleKind
@@ -361,24 +383,33 @@ private fun evaluateDoubleTapDemoFrame(p: Float, enabled: Boolean): GestureDemoF
     )
 }
 
-private fun evaluateLongPressDemoFrame(p: Float, rawSpeed: Float): GestureDemoFrame {
+private fun evaluateLongPressDemoFrame(
+    p: Float,
+    rawSpeed: Float,
+    longPressDelayMs: Int = DEFAULT_GESTURE_LONG_PRESS_DELAY_MS,
+): GestureDemoFrame {
     val speed = sanitizeGestureLongPressSpeed(rawSpeed)
     if (speed <= 0.1f) return disabledDemoFrame(GestureDemoMode.LONG_PRESS, p)
 
+    val sanitizedDelayMs = sanitizeGestureLongPressDelayMs(longPressDelayMs)
     val speedLabel = formatGestureSpeedLabel(speed)
     val speedStatus = formatGestureDemoSpeedStatus(speed)
 
-    // Sequence:
+    // Sequence (arming duration scales live with `longPressDelayMs`, exact 0.15..0.35 at 350ms):
     // 0.00..0.08: Playing 1x, open pinch halo arrives cleanly at center
     // 0.08..0.15: Pinch tightens & locks steady
-    // 0.15..0.35: Clockwise arming charge arc fills 0 -> 1, arming capsule builds glow
-    // 0.35..0.80: Boost locked! Breathing halo, accelerated streaks, "▸▸ {speed} 倍速中"
+    // 0.15..lockAt: Clockwise arming charge arc fills 0 -> 1, arming capsule builds glow
+    // lockAt..0.80: Boost locked! Breathing halo, accelerated streaks, "▸▸ {speed} 倍速中"
     // 0.80..0.90: Smooth release & rebound to 1x
     // 0.90..1.00: Calm 1x beat
+    val armStart = 0.15f
+    val armSpan = (0.20f * (sanitizedDelayMs / 350f)).coerceIn(0.11f, 0.40f)
+    val lockAt = armStart + armSpan
+
     val pinchAmount =
         when {
             p < 0.08f -> 0f
-            p < 0.15f -> demoSmoothStep((p - 0.08f) / 0.07f)
+            p < armStart -> demoSmoothStep((p - 0.08f) / (armStart - 0.08f))
             p < 0.80f -> 1f
             p < 0.88f -> 1f - demoSmoothStep((p - 0.80f) / 0.08f)
             else -> 0f
@@ -386,18 +417,19 @@ private fun evaluateLongPressDemoFrame(p: Float, rawSpeed: Float): GestureDemoFr
 
     val chargeArcProgress =
         when {
-            p < 0.15f -> 0f
-            p < 0.35f -> demoSmoothStep((p - 0.15f) / 0.20f)
+            p < armStart -> 0f
+            p < lockAt -> demoSmoothStep((p - armStart) / armSpan)
             p < 0.80f -> 1f
             p < 0.86f -> 1f - demoSmoothStep((p - 0.80f) / 0.06f)
             else -> 0f
         }
 
+    val boostSpan = (0.80f - lockAt).coerceAtLeast(0.05f)
     val activeGlow =
         when {
-            p < 0.35f -> 0f
+            p < lockAt -> 0f
             p < 0.80f -> {
-                val u = (p - 0.35f) / 0.45f
+                val u = (p - lockAt) / boostSpan
                 val breath = 0.5f + 0.5f * sin(u * PI * 3.0).toFloat()
                 0.55f + 0.45f * breath
             }
@@ -407,23 +439,22 @@ private fun evaluateLongPressDemoFrame(p: Float, rawSpeed: Float): GestureDemoFr
 
     val motionSpeed =
         when {
-            p < 0.35f -> 1f
-            p < 0.40f -> demoLerp(1f, speed, (p - 0.35f) / 0.05f)
+            p < lockAt -> 1f
+            p < lockAt + 0.05f -> demoLerp(1f, speed, (p - lockAt) / 0.05f)
             p < 0.80f -> speed
             p < 0.87f -> demoLerp(speed, 1f, (p - 0.80f) / 0.07f)
             else -> 1f
         }
 
     // Piecewise exact integral of playback speed so wrap-around at p=1 is smooth & proportional to speed
-    val boostSpan = 0.80f - 0.35f // 0.45f
     val rawIntegralAtP =
         when {
-            p <= 0.35f -> p
-            p <= 0.80f -> 0.35f + (p - 0.35f) * speed
-            else -> 0.35f + boostSpan * speed + (p - 0.80f)
+            p <= lockAt -> p
+            p <= 0.80f -> lockAt + (p - lockAt) * speed
+            else -> lockAt + boostSpan * speed + (p - 0.80f)
         }
-    val totalRawIntegral = 0.35f + boostSpan * speed + 0.20f
-    // Scale to exact integer cycles (2 cycles for 1.5x/2.0x, 3 cycles for 3.0x) so screen speed visibly scales
+    val totalRawIntegral = lockAt + boostSpan * speed + 0.20f
+    // Scale to exact integer cycles (2 cycles for 1.5x/2.0x, 3 cycles for 2.5x/3.0x) so screen speed visibly scales
     val targetCycles = if (speed >= 2.5f) 3f else 2f
     val flowPhase = (rawIntegralAtP / totalRawIntegral) * targetCycles
 
@@ -440,13 +471,13 @@ private fun evaluateLongPressDemoFrame(p: Float, rawSpeed: Float): GestureDemoFr
     val capsuleText: String
     val capsuleArmingProgress: Float
     when {
-        p >= 0.15f && p < 0.35f -> {
+        p >= armStart && p < lockAt -> {
             capsuleKind = GestureDemoCapsuleKind.SPEED_ARMING
-            capsuleArmingProgress = demoSmoothStep((p - 0.15f) / 0.20f)
-            capsuleAlpha = demoClamp01((p - 0.15f) / 0.05f) * (0.72f + 0.28f * capsuleArmingProgress)
+            capsuleArmingProgress = demoSmoothStep((p - armStart) / armSpan)
+            capsuleAlpha = demoClamp01((p - armStart) / 0.05f) * (0.72f + 0.28f * capsuleArmingProgress)
             capsuleText = speedLabel
         }
-        p >= 0.35f && p < 0.89f -> {
+        p >= lockAt && p < 0.89f -> {
             capsuleKind = GestureDemoCapsuleKind.SPEED_ACTIVE
             capsuleArmingProgress = 1f
             capsuleAlpha =
@@ -495,14 +526,21 @@ private fun evaluateLongPressDemoFrame(p: Float, rawSpeed: Float): GestureDemoFr
     )
 }
 
-private fun evaluateHorizontalScrubDemoFrame(p: Float, enabled: Boolean): GestureDemoFrame {
+private fun evaluateHorizontalScrubDemoFrame(
+    p: Float,
+    enabled: Boolean,
+    scrubMode: GestureScrubMode = GestureScrubMode.ADAPTIVE,
+    scrubSensitivity: Float = DEFAULT_GESTURE_SCRUB_SENSITIVITY,
+): GestureDemoFrame {
     if (!enabled) return disabledDemoFrame(GestureDemoMode.HORIZONTAL_SCRUB, p)
+
+    val safeSens = sanitizeGestureScrubSensitivity(scrubSensitivity)
 
     // Sequence:
     // 0.00..0.07: Pinch halo fades in at left-of-center (-0.34f)
     // 0.07..0.14: Pinch tightens (0 -> 1)
-    // 0.14..0.62: Smooth rightward glide (-0.34f -> +0.34f) with luminous trail + Mini progress bar (+00:25)
-    // 0.62..0.72: Clean hold at +00:25 so user reads target & anchor tick clearly
+    // 0.14..0.62: Smooth rightward glide (-0.34f -> +0.34f) driven by real `mapSpatialScrubDeltaMs`
+    // 0.62..0.72: Clean hold at target so user reads live delta & anchor tick clearly
     // 0.72..0.82: Pinch releases smoothly with subtle seek-confirm ripple
     // 0.82..0.92: Capsule & cursor softly fade out
     // 0.92..1.00: Brief calm wrap beat
@@ -554,10 +592,41 @@ private fun evaluateHorizontalScrubDemoFrame(p: Float, enabled: Boolean): Gestur
         if (capsuleAlpha > 0.001f) GestureDemoCapsuleKind.SCRUB_PREVIEW
         else GestureDemoCapsuleKind.NONE
 
-    val deltaSec = (dragU * (DEMO_SCRUB_MAX_DELTA_MS / 1000f)).roundToLong()
-    val deltaMs = deltaSec * 1000L
-    val targetMs = DEMO_SCRUB_ORIGIN_MS + deltaMs
-    val targetFrac = demoLerp(DEMO_SCRUB_ORIGIN_FRAC, DEMO_SCRUB_TARGET_MAX_FRAC, dragU)
+    val maxMapped =
+        mapSpatialScrubDeltaMs(
+            dxDp = DEMO_SCRUB_SWEEP_DP,
+            originMs = DEMO_SCRUB_ORIGIN_MS,
+            durationMs = DEMO_SCRUB_DURATION_MS,
+            deadzoneDp = 0f,
+            mode = scrubMode,
+            sensitivity = safeSens,
+        )
+    val curMapped =
+        mapSpatialScrubDeltaMs(
+            dxDp = DEMO_SCRUB_SWEEP_DP * dragU,
+            originMs = DEMO_SCRUB_ORIGIN_MS,
+            durationMs = DEMO_SCRUB_DURATION_MS,
+            deadzoneDp = 0f,
+            mode = scrubMode,
+            sensitivity = safeSens,
+        )
+    val deltaMs = curMapped.deltaMs
+    val targetMs = curMapped.targetMs
+    val ratioToDefault = (maxMapped.deltaMs / 25_000.0).coerceAtLeast(0.0)
+    val visualSpan =
+        if (ratioToDefault <= 1.0) {
+            (DEMO_SCRUB_DEFAULT_SPAN * ratioToDefault.pow(0.75)).toFloat().coerceAtLeast(0.14f)
+        } else {
+            (DEMO_SCRUB_DEFAULT_SPAN + 0.28 * (1.0 - exp(-(ratioToDefault - 1.0) * 0.45)))
+                .toFloat()
+                .coerceAtMost(0.60f)
+        }
+    val targetMaxFrac =
+        (DEMO_SCRUB_ORIGIN_FRAC + visualSpan).coerceIn(DEMO_SCRUB_ORIGIN_FRAC + 0.14f, 0.96f)
+    val progressFrac =
+        if (maxMapped.deltaMs > 0L) (deltaMs.toFloat() / maxMapped.deltaMs.toFloat()).coerceIn(0f, 1f)
+        else 0f
+    val targetFrac = demoLerp(DEMO_SCRUB_ORIGIN_FRAC, targetMaxFrac, progressFrac)
     val deltaText = formatSpatialScrubDelta(deltaMs)
 
     // Mini cinema screen glides smoothly in lockstep with scrub drag, then drifts gently after release
@@ -621,13 +690,20 @@ fun SpatialGestureSettingsDemo(
     doubleTapEnabled: Boolean,
     longPressSpeed: Float,
     horizontalScrubEnabled: Boolean,
+    longPressDelayMs: Int = DEFAULT_GESTURE_LONG_PRESS_DELAY_MS,
+    scrubMode: GestureScrubMode = GestureScrubMode.ADAPTIVE,
+    scrubSensitivity: Float = DEFAULT_GESTURE_SCRUB_SENSITIVITY,
+    persistentPauseHud: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val sanitizedSpeed = sanitizeGestureLongPressSpeed(longPressSpeed)
+    val sanitizedDelayMs = sanitizeGestureLongPressDelayMs(longPressDelayMs)
+    val sanitizedSens = sanitizeGestureScrubSensitivity(scrubSensitivity)
     val cycleDurationMs = resolveGestureDemoCycleDurationMs(mode)
 
     // Keyed by `mode` so tapping a new gesture tab cleanly plays its intro from phase 0,
-    // while tweaking `hudPosition` or `longPressSpeed` updates the live animation seamlessly.
+    // while tweaking `hudPosition`, `longPressSpeed`, `longPressDelayMs`, `scrubMode`, or
+    // `scrubSensitivity` updates the live animation seamlessly.
     val cycleProgress =
         key(mode) {
             val infinite = rememberInfiniteTransition(label = "gestureSettingsDemoLoop")
@@ -652,6 +728,10 @@ fun SpatialGestureSettingsDemo(
             doubleTapEnabled = doubleTapEnabled,
             longPressSpeed = sanitizedSpeed,
             horizontalScrubEnabled = horizontalScrubEnabled,
+            longPressDelayMs = sanitizedDelayMs,
+            scrubMode = scrubMode,
+            scrubSensitivity = sanitizedSens,
+            persistentPauseHud = persistentPauseHud,
         )
 
     val capsuleTargetOffsetY =
@@ -713,6 +793,41 @@ fun SpatialGestureSettingsDemo(
                         ),
                     color = Color.White.copy(alpha = 0.42f),
                 )
+            }
+
+            // Live feel readout pill mirroring current trigger delay / scrub mode & sensitivity
+            val feelBadgeText =
+                when {
+                    !frame.enabled -> null
+                    mode == GestureDemoMode.DOUBLE_TAP ->
+                        if (persistentPauseHud) "暂停常驻" else "暂停自动隐藏"
+                    mode == GestureDemoMode.LONG_PRESS ->
+                        "${formatGestureLongPressDelayLabel(sanitizedDelayMs)} · ${formatGestureSpeedLabel(sanitizedSpeed)}"
+                    mode == GestureDemoMode.HORIZONTAL_SCRUB ->
+                        "${scrubMode.label} · ${formatGestureSensitivityLabel(sanitizedSens)}"
+                    else -> null
+                }
+            if (feelBadgeText != null) {
+                Box(
+                    Modifier.align(Alignment.TopEnd)
+                        .padding(end = 10.dp, top = 8.dp)
+                        .clip(demoBadgeShape)
+                        .background(Color.White.copy(alpha = 0.06f))
+                        .border(0.5.dp, Color.White.copy(alpha = 0.11f), demoBadgeShape)
+                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    PVText(
+                        text = feelBadgeText,
+                        style =
+                            PicoTheme.typography.labelSmall.copy(
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Medium,
+                                fontFeatureSettings = "tnum",
+                            ),
+                        color = Color.White.copy(alpha = 0.56f),
+                    )
+                }
             }
 
             // Layer B: Central 16:9 Mini Cinema Screen (140dp × 78.75dp)

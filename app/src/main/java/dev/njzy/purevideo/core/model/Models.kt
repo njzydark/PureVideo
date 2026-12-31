@@ -1065,6 +1065,12 @@ data class Prefs(
     val gestureDoubleTapPlayPause: Boolean = true,
     val gestureLongPressSpeed: Float = DEFAULT_GESTURE_LONG_PRESS_SPEED,
     val gestureHorizontalScrub: Boolean = true,
+    val gestureLongPressDelayMs: Int = DEFAULT_GESTURE_LONG_PRESS_DELAY_MS,
+    val gestureScrubMode: Int = GestureScrubMode.ADAPTIVE.prefValue,
+    val gestureScrubSensitivity: Float = DEFAULT_GESTURE_SCRUB_SENSITIVITY,
+    val gestureDoubleTapWindowMs: Int = GestureDoubleTapWindow.STANDARD.windowMs,
+    val gestureSpeedBreakoutMode: Int = GestureSpeedBreakoutMode.STANDARD.prefValue,
+    val gesturePersistentPauseHud: Boolean = true,
 )
 
 enum class GestureHudPosition(val prefValue: Int, val label: String) {
@@ -1078,11 +1084,59 @@ enum class GestureHudPosition(val prefValue: Int, val label: String) {
     }
 }
 
+enum class GestureScrubMode(val prefValue: Int, val label: String) {
+    ADAPTIVE(0, "自适应变速"),
+    FULL_DURATION(1, "全片比例");
+
+    companion object {
+        fun fromPref(value: Int): GestureScrubMode =
+            entries.firstOrNull { it.prefValue == value } ?: ADAPTIVE
+    }
+}
+
+enum class GestureDoubleTapWindow(val windowMs: Int, val label: String) {
+    FAST(180, "敏捷 0.18s"),
+    STANDARD(230, "标准 0.23s"),
+    RELAXED(320, "宽松 0.32s");
+
+    companion object {
+        fun fromPref(value: Int): GestureDoubleTapWindow =
+            entries.firstOrNull { it.windowMs == value } ?: STANDARD
+    }
+}
+
+enum class GestureSpeedBreakoutMode(
+    val prefValue: Int,
+    val label: String,
+    val thresholdDp: Float,
+) {
+    OFF(0, "关闭", 0f),
+    STANDARD(1, "标准", 52f),
+    GUARDED(2, "防误触", 80f);
+
+    companion object {
+        fun fromPref(value: Int): GestureSpeedBreakoutMode =
+            entries.firstOrNull { it.prefValue == value } ?: STANDARD
+    }
+}
+
 const val DEFAULT_GESTURE_LONG_PRESS_SPEED = 2.0f
-val GESTURE_LONG_PRESS_SPEED_OPTIONS = listOf(0f, 1.5f, 2.0f, 3.0f)
+val GESTURE_LONG_PRESS_SPEED_OPTIONS = listOf(0f, 1.5f, 2.0f, 2.5f, 3.0f)
+
+const val DEFAULT_GESTURE_LONG_PRESS_DELAY_MS = 350
+const val MIN_GESTURE_LONG_PRESS_DELAY_MS = 200
+const val MAX_GESTURE_LONG_PRESS_DELAY_MS = 700
+const val GESTURE_LONG_PRESS_DELAY_STEP_MS = 50
+
+const val DEFAULT_GESTURE_SCRUB_SENSITIVITY = 1.0f
+const val MIN_GESTURE_SCRUB_SENSITIVITY = 0.5f
+const val MAX_GESTURE_SCRUB_SENSITIVITY = 3.0f
+const val GESTURE_SCRUB_SENSITIVITY_STEP = 0.1f
+
+const val DEFAULT_GESTURE_DOUBLE_TAP_WINDOW_MS = 230
 
 /**
- * Normalizes persisted long-press temporary speed preference to `{0f (OFF), 1.5f, 2.0f, 3.0f}`.
+ * Normalizes persisted long-press temporary speed preference to `{0f (OFF), 1.5f, 2.0f, 2.5f, 3.0f}`.
  * Non-finite or negative values fall back to [DEFAULT_GESTURE_LONG_PRESS_SPEED] (`2.0f`),
  * while explicit `0f` cleanly disables long-press temporary speed.
  */
@@ -1091,14 +1145,63 @@ fun sanitizeGestureLongPressSpeed(raw: Float): Float {
     if (raw <= 0.1f) return 0f
     return when {
         raw < 1.75f -> 1.5f
-        raw < 2.5f -> 2.0f
+        raw < 2.25f -> 2.0f
+        raw < 2.75f -> 2.5f
         else -> 3.0f
     }
 }
 
 /**
+ * Normalizes long-press trigger delay to `[200, 700]` ms in `50` ms steps (`<= 0` falls back to
+ * [DEFAULT_GESTURE_LONG_PRESS_DELAY_MS] `350` ms for legacy Gson compatibility).
+ */
+fun sanitizeGestureLongPressDelayMs(raw: Int): Int {
+    if (raw <= 0) return DEFAULT_GESTURE_LONG_PRESS_DELAY_MS
+    val clamped = raw.coerceIn(MIN_GESTURE_LONG_PRESS_DELAY_MS, MAX_GESTURE_LONG_PRESS_DELAY_MS)
+    val snapped =
+        kotlin.math.round(clamped / GESTURE_LONG_PRESS_DELAY_STEP_MS.toFloat()).toInt() *
+            GESTURE_LONG_PRESS_DELAY_STEP_MS
+    return snapped.coerceIn(MIN_GESTURE_LONG_PRESS_DELAY_MS, MAX_GESTURE_LONG_PRESS_DELAY_MS)
+}
+
+/**
+ * Normalizes horizontal scrub sensitivity to `[0.5f, 3.0f]` in `0.1f` steps (`<= 0f` or non-finite
+ * falls back to [DEFAULT_GESTURE_SCRUB_SENSITIVITY] `1.0f` for legacy Gson compatibility).
+ */
+fun sanitizeGestureScrubSensitivity(raw: Float): Float {
+    if (!raw.isFinite() || raw <= 0f) return DEFAULT_GESTURE_SCRUB_SENSITIVITY
+    val clamped = raw.coerceIn(MIN_GESTURE_SCRUB_SENSITIVITY, MAX_GESTURE_SCRUB_SENSITIVITY)
+    return (kotlin.math.round(clamped * 10f) / 10f).coerceIn(
+        MIN_GESTURE_SCRUB_SENSITIVITY,
+        MAX_GESTURE_SCRUB_SENSITIVITY,
+    )
+}
+
+fun sanitizeGestureDoubleTapWindowMs(raw: Int): Int =
+    GestureDoubleTapWindow.fromPref(raw).windowMs
+
+fun sanitizeGestureSpeedBreakoutMode(raw: Int): Int =
+    GestureSpeedBreakoutMode.fromPref(raw).prefValue
+
+/** Returns `true` when any gesture feel fine-tuning control differs from factory defaults. */
+fun hasCustomGestureFeel(
+    longPressDelayMs: Int,
+    scrubMode: GestureScrubMode,
+    scrubSensitivity: Float,
+    doubleTapWindow: GestureDoubleTapWindow,
+    speedBreakoutMode: GestureSpeedBreakoutMode,
+    persistentPauseHud: Boolean = true,
+): Boolean =
+    sanitizeGestureLongPressDelayMs(longPressDelayMs) != DEFAULT_GESTURE_LONG_PRESS_DELAY_MS ||
+        scrubMode != GestureScrubMode.ADAPTIVE ||
+        kotlin.math.abs(sanitizeGestureScrubSensitivity(scrubSensitivity) - DEFAULT_GESTURE_SCRUB_SENSITIVITY) > 0.01f ||
+        doubleTapWindow != GestureDoubleTapWindow.STANDARD ||
+        speedBreakoutMode != GestureSpeedBreakoutMode.STANDARD ||
+        !persistentPauseHud
+
+/**
  * Resolves effective playback rate combining session [baseSpeed] (`0.5x..2.5x`) and an optional
- * active long-press temporary boost (`1.5x / 2.0x / 3.0x`) without mutating persisted/session speed.
+ * active long-press temporary boost (`1.5x / 2.0x / 2.5x / 3.0x`) without mutating persisted/session speed.
  */
 fun resolveEffectivePlaybackSpeed(baseSpeed: Float, tempBoostSpeed: Float?): Float {
     if (tempBoostSpeed != null && tempBoostSpeed.isFinite() && tempBoostSpeed > 0.1f) {
@@ -1380,6 +1483,12 @@ data class GlobalCinemaPrefs(
     val gestureDoubleTapPlayPause: Boolean = true,
     val gestureLongPressSpeed: Float = DEFAULT_GESTURE_LONG_PRESS_SPEED,
     val gestureHorizontalScrub: Boolean = true,
+    val gestureLongPressDelayMs: Int = DEFAULT_GESTURE_LONG_PRESS_DELAY_MS,
+    val gestureScrubMode: Int = GestureScrubMode.ADAPTIVE.prefValue,
+    val gestureScrubSensitivity: Float = DEFAULT_GESTURE_SCRUB_SENSITIVITY,
+    val gestureDoubleTapWindowMs: Int = GestureDoubleTapWindow.STANDARD.windowMs,
+    val gestureSpeedBreakoutMode: Int = GestureSpeedBreakoutMode.STANDARD.prefValue,
+    val gesturePersistentPauseHud: Boolean = true,
 )
 
 /**
@@ -1477,6 +1586,30 @@ fun parseGlobalCinemaPrefsJson(
                 if (jsonObj.has("gestureHorizontalScrub") && !jsonObj.get("gestureHorizontalScrub").isJsonNull)
                     parsed.gestureHorizontalScrub
                 else true,
+            gestureLongPressDelayMs =
+                if (jsonObj.has("gestureLongPressDelayMs") && !jsonObj.get("gestureLongPressDelayMs").isJsonNull)
+                    sanitizeGestureLongPressDelayMs(parsed.gestureLongPressDelayMs)
+                else DEFAULT_GESTURE_LONG_PRESS_DELAY_MS,
+            gestureScrubMode =
+                if (jsonObj.has("gestureScrubMode") && !jsonObj.get("gestureScrubMode").isJsonNull)
+                    GestureScrubMode.fromPref(parsed.gestureScrubMode).prefValue
+                else GestureScrubMode.ADAPTIVE.prefValue,
+            gestureScrubSensitivity =
+                if (jsonObj.has("gestureScrubSensitivity") && !jsonObj.get("gestureScrubSensitivity").isJsonNull)
+                    sanitizeGestureScrubSensitivity(parsed.gestureScrubSensitivity)
+                else DEFAULT_GESTURE_SCRUB_SENSITIVITY,
+            gestureDoubleTapWindowMs =
+                if (jsonObj.has("gestureDoubleTapWindowMs") && !jsonObj.get("gestureDoubleTapWindowMs").isJsonNull)
+                    sanitizeGestureDoubleTapWindowMs(parsed.gestureDoubleTapWindowMs)
+                else GestureDoubleTapWindow.STANDARD.windowMs,
+            gestureSpeedBreakoutMode =
+                if (jsonObj.has("gestureSpeedBreakoutMode") && !jsonObj.get("gestureSpeedBreakoutMode").isJsonNull)
+                    sanitizeGestureSpeedBreakoutMode(parsed.gestureSpeedBreakoutMode)
+                else GestureSpeedBreakoutMode.STANDARD.prefValue,
+            gesturePersistentPauseHud =
+                if (jsonObj.has("gesturePersistentPauseHud") && !jsonObj.get("gesturePersistentPauseHud").isJsonNull)
+                    parsed.gesturePersistentPauseHud
+                else true,
         )
     return sanitizeGlobalCinemaPrefs(resolved)
 }
@@ -1527,6 +1660,12 @@ fun sanitizeGlobalCinemaPrefs(g: GlobalCinemaPrefs): GlobalCinemaPrefs =
         gestureDoubleTapPlayPause = g.gestureDoubleTapPlayPause,
         gestureLongPressSpeed = sanitizeGestureLongPressSpeed(g.gestureLongPressSpeed),
         gestureHorizontalScrub = g.gestureHorizontalScrub,
+        gestureLongPressDelayMs = sanitizeGestureLongPressDelayMs(g.gestureLongPressDelayMs),
+        gestureScrubMode = GestureScrubMode.fromPref(g.gestureScrubMode).prefValue,
+        gestureScrubSensitivity = sanitizeGestureScrubSensitivity(g.gestureScrubSensitivity),
+        gestureDoubleTapWindowMs = sanitizeGestureDoubleTapWindowMs(g.gestureDoubleTapWindowMs),
+        gestureSpeedBreakoutMode = sanitizeGestureSpeedBreakoutMode(g.gestureSpeedBreakoutMode),
+        gesturePersistentPauseHud = g.gesturePersistentPauseHud,
     )
 
 fun extractGlobalCinemaPrefs(
@@ -1577,6 +1716,12 @@ fun extractGlobalCinemaPrefs(
             gestureDoubleTapPlayPause = p.gestureDoubleTapPlayPause,
             gestureLongPressSpeed = sanitizeGestureLongPressSpeed(p.gestureLongPressSpeed),
             gestureHorizontalScrub = p.gestureHorizontalScrub,
+            gestureLongPressDelayMs = sanitizeGestureLongPressDelayMs(p.gestureLongPressDelayMs),
+            gestureScrubMode = GestureScrubMode.fromPref(p.gestureScrubMode).prefValue,
+            gestureScrubSensitivity = sanitizeGestureScrubSensitivity(p.gestureScrubSensitivity),
+            gestureDoubleTapWindowMs = sanitizeGestureDoubleTapWindowMs(p.gestureDoubleTapWindowMs),
+            gestureSpeedBreakoutMode = sanitizeGestureSpeedBreakoutMode(p.gestureSpeedBreakoutMode),
+            gesturePersistentPauseHud = p.gesturePersistentPauseHud,
         )
     )
 
@@ -1651,6 +1796,12 @@ fun applyGlobalCinemaPrefs(
         gestureDoubleTapPlayPause = g.gestureDoubleTapPlayPause,
         gestureLongPressSpeed = g.gestureLongPressSpeed,
         gestureHorizontalScrub = g.gestureHorizontalScrub,
+        gestureLongPressDelayMs = g.gestureLongPressDelayMs,
+        gestureScrubMode = g.gestureScrubMode,
+        gestureScrubSensitivity = g.gestureScrubSensitivity,
+        gestureDoubleTapWindowMs = g.gestureDoubleTapWindowMs,
+        gestureSpeedBreakoutMode = g.gestureSpeedBreakoutMode,
+        gesturePersistentPauseHud = g.gesturePersistentPauseHud,
     )
 }
 
