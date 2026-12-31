@@ -119,7 +119,8 @@ fun SpatialGestureHudOverlay(
     ) {
         MakeAugmentNonTouchable("SpatialGestureHud")
         Box(
-            Modifier.padding(6.dp)
+            Modifier.widthIn(max = 360.dp)
+                .padding(6.dp)
                 .graphicsLayer {
                     this.alpha = alpha
                     scaleX = popScale
@@ -320,7 +321,7 @@ private fun MorphingGestureCapsuleContent(state: SpatialGestureHudState) {
 private fun ArmingCapsuleBody(targetSpeed: Float, progress: Float) {
     val clamped = progress.coerceIn(0f, 1f)
     Column(
-        Modifier.widthIn(min = 104.dp)
+        Modifier.width(112.dp)
             .height(38.dp)
             .padding(horizontal = 15.dp, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
