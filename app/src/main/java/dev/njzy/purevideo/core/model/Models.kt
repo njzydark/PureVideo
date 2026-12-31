@@ -14,7 +14,7 @@ enum class Kind {
     OFFLINE,
 }
 
-const val DEFAULT_PUREVIDEO_VERSION = "1.0.55"
+const val DEFAULT_PUREVIDEO_VERSION = "1.0.56"
 const val DEFAULT_PUREVIDEO_CLIENT = "PureVideo"
 const val DEFAULT_PUREVIDEO_DEVICE = "PICO Space Pro"
 

@@ -1,6 +1,6 @@
 # 自动化验证、空间模拟器实拍与开源 CI/发布规范（`docs/VERIFICATION_AND_RELEASE.md`）
 
-PureVideo **`v1.0.55`** 的离线构建测试、16 KiB（全部 15 个 `.so`）与 v3 签名门禁、Vibe Lab 无私钥合规权限隔离、GitHub Actions 开源自动化工作流、`pico-cli` 空间实拍规范、B3110 正式包真机验证与环境清理铁律。
+PureVideo **`v1.0.56`** 的离线构建测试、16 KiB（全部 15 个 `.so`）与 v3 签名门禁、Vibe Lab 无私钥合规权限隔离、GitHub Actions 开源自动化工作流、`pico-cli` 空间实拍规范、B3110 正式包真机验证与环境清理铁律。
 
 ---
 
@@ -9,7 +9,7 @@ PureVideo **`v1.0.55`** 的离线构建测试、16 KiB（全部 15 个 `.so`）�
 所有 Gradle 任务支持离线执行（`--offline`）：
 
 ```bash
-# 1. 运行全量 Release JVM 单元测试（302 项：CoreTest 186 + UpdatePolicyTest 28 + BiliHighBitrateStreamingTest 16 + CinemaMultiWindowTest 16 + BiliKeepAliveAndPlaybackStabilityTest 14 + EmbyJellyfinCompatTest 11 + LanMediaDiscoveryTest 9 + MainlineFixesTest 6 + SpatialOnboardingTest 6 + SmbServerRootTest 5 + LanDiscoverySessionTest 4 + VaultSourceTest 1）并编译 R8 Release APK
+# 1. 运行全量 Release JVM 单元测试（344 项：CoreTest 186 + SpatialScreenGesturesTest 38 + UpdatePolicyTest 28 + BiliHighBitrateStreamingTest 16 + CinemaMultiWindowTest 16 + BiliKeepAliveAndPlaybackStabilityTest 14 + EmbyJellyfinCompatTest 11 + LanMediaDiscoveryTest 9 + MainlineFixesTest 6 + SpatialOnboardingTest 6 + SmbServerRootTest 5 + LanDiscoverySessionTest 4 + PlayerControlsAutoHideTest 4 + VaultSourceTest 1）并编译 R8 Release APK
 ./gradlew :app:testReleaseUnitTest :app:assembleRelease --offline
 
 # 1b. 构建与正式版同级性能的 Preview 预览包（R8 优化 + 非 debuggable + 包名 dev.njzy.purevideo.preview；有独立 preview-signing.properties 时使用专用预览密钥，无私钥时自动回退 debug 签名）
@@ -20,7 +20,7 @@ bash scripts/verify_release.sh
 ```
 
 `scripts/verify_release.sh` 依次校验并落盘证据：
-1. **Release JVM 单元测试**：运行 `:app:testReleaseUnitTest`（**302 / 302 PASS**：`CoreTest` 186 + `UpdatePolicyTest` 28 + `BiliHighBitrateStreamingTest` 16 + `CinemaMultiWindowTest` 16 + `BiliKeepAliveAndPlaybackStabilityTest` 14 + `EmbyJellyfinCompatTest` 11 + `LanMediaDiscoveryTest` 9 + `MainlineFixesTest` 6 + `SpatialOnboardingTest` 6 + `SmbServerRootTest` 5 + `LanDiscoverySessionTest` 4 + `VaultSourceTest` 1，`0 failures, 0 errors, 0 skipped`），归档 XML 至 `evidence/TEST-dev.njzy.purevideo.CoreTest.xml`。
+1. **Release JVM 单元测试**：运行 `:app:testReleaseUnitTest`（**344 / 344 PASS**：`CoreTest` 186 + `SpatialScreenGesturesTest` 38 + `UpdatePolicyTest` 28 + `BiliHighBitrateStreamingTest` 16 + `CinemaMultiWindowTest` 16 + `BiliKeepAliveAndPlaybackStabilityTest` 14 + `EmbyJellyfinCompatTest` 11 + `LanMediaDiscoveryTest` 9 + `MainlineFixesTest` 6 + `SpatialOnboardingTest` 6 + `SmbServerRootTest` 5 + `LanDiscoverySessionTest` 4 + `PlayerControlsAutoHideTest` 4 + `VaultSourceTest` 1，`0 failures, 0 errors, 0 skipped`），归档 XML 至 `evidence/TEST-dev.njzy.purevideo.CoreTest.xml`。
 2. **包体元数据（`aapt2 dump badging`）**：校验包名 `dev.njzy.purevideo`、`minSdk = 35`、`targetSdk = 35`、目标 `versionName`/`versionCode`，以及 `mipmap-{mdpi..xxxhdpi}` 全部 5 档多密度启动图标齐备。
 3. **签名验证（`apksigner verify`）**：确认 **APK Signature Scheme v3** 校验通过（`1 signer`）。
 4. **ZIP 16 KiB 对齐（`zipalign -c -P 16 4`）**：确认 APK 内未压缩 `.so` 按 16 KiB 边界对齐。
@@ -105,6 +105,6 @@ bash scripts/cleanup_emulator.sh
 
 1. **原生 3D MVC 联动（仅当 `SpaceMvcEngine` 有改动时）**：先在 `SpaceMvcEngine` 运行宿主机单测与 Android 16 KiB 原生构建，重新打包 `PureMvc.aar` 并同步至 `app/libs/PureMvc.aar`。
 2. **版本对齐**：同步更新 `app/build.gradle.kts` 中的 `versionCode` / `versionName`、`Dialogs.kt` 回退版本文案及 `Http.kt` 客户端版本头。
-3. **本地全门禁通过**：执行 `./gradlew :app:testReleaseUnitTest :app:assembleRelease --offline` 与 `bash scripts/verify_release.sh`，确保 302 项 Release 单测、v3 签名与 15 个 `.so` 16 KiB 校验全部 PASS；若同步更新官网，执行 `cd website && npm run typecheck && npm run build`。
+3. **本地全门禁通过**：执行 `./gradlew :app:testReleaseUnitTest :app:assembleRelease --offline` 与 `bash scripts/verify_release.sh`，确保 344 项 Release 单测、v3 签名与 15 个 `.so` 16 KiB 校验全部 PASS；若同步更新官网，执行 `cd website && npm run typecheck && npm run build`。
 4. **实拍验收与清理**：完成空间实拍复核并执行 `bash scripts/cleanup_emulator.sh`；如在真机联调，测试完毕必须恢复正常休眠设置且绝不对真机执行 `pm clear`。
 5. **发布与归档**：更新 `REPORT.md` 与 `docs/CHANGELOG.md`（每个新版本顶部用 `<!-- release-notes:start --> ... <!-- release-notes:end -->` 编写面向普通用户的简洁更新亮点，供 `.github/workflows/release.yml` 自动提取至 GitHub Release；详细技术变更留在标记外），推送 `v<VER>` 标签由 `.github/workflows/release.yml` 自动构建并发布带 `SHA256SUMS.txt` 的 GitHub Release（若额外分发至私有存储，务必校验字节数与 SHA-256 100% 一致）。

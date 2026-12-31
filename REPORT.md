@@ -1,23 +1,23 @@
-# PureVideo v1.0.55 · 正式版验收报告
+# PureVideo v1.0.56 · 正式版验收报告
 
 2026-12-31 · 目标平台：PICO Space Pro (`B3110` / Android API 35 / `arm64-v8a`)  
 技术栈：Kotlin `2.1.20` · Jetpack Compose Spatial · PICO Spatial SDK `6.3.4` · Media3 `1.6.1` · `PureMvc.aar`（`SpaceMvcEngine` 多线程 3D MVC + Triple-Buffered GLES 3.0）· 原生 `libpureass.so`（`libass 0.17.3 + harfbuzz + fribidi + freetype`）· 原生 Mono2Stereo 实时 2D→3D（QNN HTP V81 + B3110 系统模型自动提取）· `smbj 0.14.0` + `smbj-rpc 0.12.13`（4 路无锁并行 SMB 3.1.1 + 32 MiB LRU + 共享自动枚举）· FFmpeg JNI
-包名：`dev.njzy.purevideo` · 版本：**`1.0.55` (`versionCode = 155`)** · R8 Release + APK Signature Scheme v3 + 全量 16 KiB 对齐
+包名：`dev.njzy.purevideo` · 版本：**`1.0.56` (`versionCode = 156`)** · R8 Release + APK Signature Scheme v3 + 全量 16 KiB 对齐
 
 > 早期版本的完整功能细节、B3110 硬件探针数据与历史截图矩阵已全部归档至 **[docs/CHANGELOG.md](docs/CHANGELOG.md)**。
 
 ---
 
-## 1. `v1.0.55` 正式版交付与完整性校验
+## 1. `v1.0.56` 正式版交付与完整性校验
 
 | 校验项 | 结果 |
 | --- | --- |
-| **Release APK 大小** | `55,330,547` 字节（`52.77 MiB`，含 8 个 Mono2Stereo/QNN 运行库；模型不随包分发） |
-| **SHA-256** | `5dd61900e17fc5ba3ede6d89ccd687c7aba857ee88376ba1775690cddedfa896` |
-| **包体元数据（`aapt2`）** | `dev.njzy.purevideo` · `versionName = 1.0.55` · `versionCode = 155` · `minSdk = 35` · `targetSdk = 35` · 5 档多密度图标（`mdpi..xxxhdpi`） |
+| **Release APK 大小** | `55,445,235` 字节（`52.88 MiB`，含 8 个 Mono2Stereo/QNN 运行库；模型不随包分发） |
+| **SHA-256** | `a415135e5fbff42c5060f49e4f027604cd5f0bf862e538a64c9e65dde1b78d83` |
+| **包体元数据（`aapt2`）** | `dev.njzy.purevideo` · `versionName = 1.0.56` · `versionCode = 156` · `minSdk = 35` · `targetSdk = 35` · 5 档多密度图标（`mdpi..xxxhdpi`） |
 | **签名与 16 KiB 对齐** | `apksigner verify` v3 PASS · `zipalign -c -P 16 4` PASS · 全部 15 个 `arm64-v8a` `.so` 均为 `PT_LOAD 0x4000`（含 `libmono2stereo_{jni,module}.so` 与 QNN HTP V81 运行库） |
 | **权限合规门禁** | 官方开源正式签名包声明 `REQUEST_INSTALL_PACKAGES` 以支持应用内更新；无私钥 Vibe Lab 三变体（Debug / Preview / Release）验证 **0 项** `REQUEST_INSTALL_PACKAGES` 与 `update.fileprovider` |
-| **JVM 单元测试** | **302 / 302 PASS**（Debug & Release：`CoreTest` 186 + `UpdatePolicyTest` 28 + `BiliHighBitrateStreamingTest` 16 + `CinemaMultiWindowTest` 16 + `BiliKeepAliveAndPlaybackStabilityTest` 14 + `EmbyJellyfinCompatTest` 11 + `LanMediaDiscoveryTest` 9 + `MainlineFixesTest` 6 + `SpatialOnboardingTest` 6 + `SmbServerRootTest` 5 + `LanDiscoverySessionTest` 4 + `VaultSourceTest` 1，`0 failures`, `0 errors`, `0 skipped`） |
+| **JVM 单元测试** | **344 / 344 PASS**（Debug / Preview / Release 全三变体：`CoreTest` 186 + `SpatialScreenGesturesTest` 38 + `UpdatePolicyTest` 28 + `BiliHighBitrateStreamingTest` 16 + `CinemaMultiWindowTest` 16 + `BiliKeepAliveAndPlaybackStabilityTest` 14 + `EmbyJellyfinCompatTest` 11 + `LanMediaDiscoveryTest` 9 + `MainlineFixesTest` 6 + `SpatialOnboardingTest` 6 + `SmbServerRootTest` 5 + `LanDiscoverySessionTest` 4 + `PlayerControlsAutoHideTest` 4 + `VaultSourceTest` 1，`0 failures`, `0 errors`, `0 skipped`） |
 
 ---
 
@@ -48,12 +48,13 @@
 
 ---
 
-## 3. 版本演进里程碑总表（`v1.0.0` → `v1.0.55`）
+## 3. 版本演进里程碑总表（`v1.0.0` → `v1.0.56`）
 
 > 每版详尽技术细节、硬件实证与历史实拍链接请查阅 **[docs/CHANGELOG.md](docs/CHANGELOG.md)**。
 
 | 版本 | `versionCode` | 核心里程碑 |
 | --- | :---: | --- |
+| **v1.0.56** | 156 | 原生空间银幕快捷手势、变形 Mini 进度胶囊、手感微调与控制栏确定性自动收起（PR [#18](https://github.com/njzydark/PureVideo/pull/18)，全银幕双击暂停/播放与控制栏隐藏期「暂停常驻提示」开关 / 长按临时倍速 `1.5×–3.0×` 与暂停守卫 + 双向横滑无缝切进 Mini 进度条 / 水平滑动调进度彻底取消 5 分钟硬顶并支持「自适应变速」与「全片比例」双模式 / 反馈胶囊三位置自定义严格尊重设置与 B 站顶部弹幕 Z 轴倾角避让 + 48 kHz 空间微音效 / 设置页置顶实时联动纯矢量迷你影院演示窗与长按时间·滑动灵敏度·双击窗口·切进度门槛「手感微调」+ 一键恢复默认 / 根修底栏 `4.5s` 与锁屏胶囊 `3.0s` 确定性自动淡出卸载并保留 B 站双翼，344 单测 · 15 `.so` 全 16 KiB · 0 新增权限） |
 | **v1.0.55** | 155 | Emby / Jellyfin 局域网 UDP `7359` 自动服务发现与空间引导集成（PR [#17](https://github.com/njzydark/PureVideo/pull/17)，独立分品牌 UDP 并发流式探测 + 全局广播与活跃 IPv4 子网定向广播 / 首包 ~22 ms 即时浮现、退出自动取消释放 Socket / 保留合法 HTTPS 反代域名与可达局域网地址、自动纠偏回环与容器内网 IP / 首次引导与添加来源门户标题下方固定 42 dp 零跳动占位胶囊，过滤已添加源、单台直达切卡预填表单、多台呼出 `ObsidianSheet` 选择器与重新扫描、手动表单同步复用发现建议）· 增强加密 `Vault` 跨版本向前兼容（安全跳过预览版遗留未知来源类型并保留原始加密记录，防止切换来源崩溃）· 隔离 Preview 独立签名私钥与直传原生 `.apk` PR 预览产物（302 单测 · 15 `.so` 全 16 KiB · 0 新增权限） |
 | **v1.0.54** | 154 | B 站 HD 登录态 OAuth2 保活全面对齐社区主流（`GET /x/passport-login/oauth2/info` 主动巡检与老账号到期回填 + `POST /x/passport-login/oauth2/refresh_token` 主路径与 `api/v2` 回退，一次原子轮换 `access_key`、`refresh_token` 与 Web `SESSDATA`/`bili_jct` / 携带固定 `Buvid` 防风控头 / 旧 Web 扫码先校验 `Set-Cookie` 并同步 `Vault.commitSync` 再吊销旧票 / 全局单实例 `biliFor` 与跨实例并发互斥锁消灭游离刷新）· 根治 B 站 VOD 与直播反复重连缓冲（`IDLE_RECOVERY_BUDGET_BYTES` 2 MiB 防止内核 TCP 接收缓存绕过空闲重连、`buildAttemptOrder` 尾兜底防删主节点、`closeUpstream` 即时 `abort()`、`SLOW_REPROBE_INTERVAL_MS` 180s 锁死根除多节点 15s 切线风暴、`CdnHostHealthRegistry` 跨重建保留坏节点黑名单、对齐社区四层 CDN 排序原生官方节点优先于跨云合成兜底、`readTimeout` 放宽至 15s + `ResilientStreamLoadErrorPolicy` 快速交接、直播 `DefaultLivePlaybackSpeedControl` + `ERROR_CODE_BEHIND_LIVE_WINDOW` 原地回正与 `fmp4 → ts → flv` 多格式回退；已在 PICO 模拟器完成双进程连续真续期与 1080P60 实播验收，288 单测 · 15 `.so` 全 16 KiB） |
 | **v1.0.53** | 153 | 第三方 Emby/Jellyfin 协议兼容与 302 链式加固（PR [#14](https://github.com/njzydark/PureVideo/pull/14)，子路径反代 + `/web/index.html` 清洗 / 通配 `POST PlaybackInfo` + `DeviceProfile.Name` 同步标识 + 完整字幕声明 + 非 401 回退 `GET` / `DirectStreamUrl > 公网 Path > /stream` 3 级选链与私网 `.strm` 屏蔽 / `/Users` `403→/Users/Me` / 12 跳 + 中文 `Location` + 内存同源 CookieJar + 独立播放连接池 / Emby 0 请求跳过 UDF 探测 + 远端 MKV 字体延迟 2.5s 禁预读 + `.sup` 保护 + 字幕 CDN 凭据隔离 + 日志与离线索引脱敏 `api_key`）· 视频诊断面板升级（格式/码率/管线/硬解标注/丢帧）、高清封面解码、5 秒连播左取消右立即播放与公共浏览组件收敛（PR [#15](https://github.com/njzydark/PureVideo/pull/15)，致谢 [@Binlogo](https://github.com/Binlogo)）· Release 同级 PR 预览包与极速 Node 24 CI（PR [#16](https://github.com/njzydark/PureVideo/pull/16)，274 单测 · 15 `.so` 全 16 KiB） |

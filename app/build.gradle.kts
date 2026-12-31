@@ -67,8 +67,8 @@ android {
         applicationId = "dev.njzy.purevideo"
         minSdk = 35
         targetSdk = 35
-        versionCode = 155
-        versionName = "1.0.55"
+        versionCode = 156
+        versionName = "1.0.56"
 
         buildConfigField("boolean", "IN_APP_UPDATE_ENABLED", "false")
 

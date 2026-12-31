@@ -1,7 +1,35 @@
-# PureVideo 完整版本变更归档（`v1.0.0` → `v1.0.55`）
+# PureVideo 完整版本变更归档（`v1.0.0` → `v1.0.56`）
 
-> 本文件完整归档 PureVideo 自 `v1.0.0` 至 `v1.0.55` 的历次正式版功能清单、B3110 真机硬件实证数据、性能基准对比与空间实拍验收矩阵。  
+> 本文件完整归档 PureVideo 自 `v1.0.0` 至 `v1.0.56` 的历次正式版功能清单、B3110 真机硬件实证数据、性能基准对比与空间实拍验收矩阵。  
 > 最新正式版交付概要请见根目录 [REPORT.md](../REPORT.md)。
+
+---
+
+## `v1.0.56` 原生空间银幕快捷手势、变形 Mini 进度胶囊、手感微调与控制栏可靠自动收起（2026-12-31）
+
+<!-- release-notes:start -->
+### 银幕快捷手势（零干扰观影操控）
+- **双击暂停 / 播放**：全银幕任意位置双击轻捏即可切换播放/暂停，无需唤出底部控制栏；支持开启 **「暂停常驻提示」**（默认开启），控制栏隐藏且暂停时常驻轻盈「已暂停」胶囊，控制栏一旦弹出自动原地淡出消失
+- **长按临时倍速 + 无缝切进度**：播放中注视银幕捏住不动即可启动临时倍速（支持 `1.5× / 2.0× / 2.5× / 3.0×`），松手立即恢复原倍速；暂停态自动禁防误触发；倍速中如想直接快进/回退，横向滑动即可无缝切换为 Mini 进度条预览
+- **水平滑动无上限调进度**：注视银幕捏住左右轻滑即可呼出带原进度锚点的 Mini 进度条，松手精准跳转、上抬即可取消；彻底取消 5 分钟硬顶，支持 **「自适应变速」**（前段秒级微调、后段按片长无上限平滑加速直达片头/片尾）与 **「全片比例」** 两种映射模式，暂停状态下同样支持拖动进度
+
+### 变形 Mini 胶囊、弹幕智能避让与「手感微调」设置页
+- **位置自定义与弹幕防挡**：反馈胶囊支持「银幕下方 / 银幕上方 / 银幕中央」三位置自定义且严格尊重设置（开 B 站顶部弹幕时选「银幕上方」始终上抬并沿倾角前移 Z 轴避让，不再回退底部；选「银幕中央」时屏内弹幕自动柔和淡出），配套 48 kHz 轻盈空间微音效
+- **可视化操作演示与手感微调**：在 **设置 → 银幕快捷手势** 中新增置顶实时联动迷你影院演示窗，支持精细调节长按触发时间（`0.20s–0.70s`）、滑动映射模式与灵敏度倍率（`0.5×–3.0×`）、双击判定窗口、倍速中横滑切进度门槛及一键恢复默认手感
+
+### 播放器控制栏自动收起根修
+- **彻底修复控制栏不自动收起**：重构底部控制栏（`4.5s`）与锁屏胶囊（`3.0s`）自动隐藏与真实卸载状态机，消除 PICO OS 6.4 下悬停态黏滞导致控制栏常驻不退的问题，同时保留 B 站常驻双翼并联动系统底标自动收起
+<!-- release-notes:end -->
+
+> 正式版 `v1.0.56` (`versionCode = 156`) · 字节数 `55,445,235` B（`52.88 MiB`） · SHA-256 `a415135e5fbff42c5060f49e4f027604cd5f0bf862e538a64c9e65dde1b78d83` · JVM 单测 `344 / 344 PASS`（`CoreTest` 186 + `SpatialScreenGesturesTest` 38 + `UpdatePolicyTest` 28 + `BiliHighBitrateStreamingTest` 16 + `CinemaMultiWindowTest` 16 + `BiliKeepAliveAndPlaybackStabilityTest` 14 + `EmbyJellyfinCompatTest` 11 + `LanMediaDiscoveryTest` 9 + `MainlineFixesTest` 6 + `SpatialOnboardingTest` 6 + `SmbServerRootTest` 5 + `LanDiscoverySessionTest` 4 + `PlayerControlsAutoHideTest` 4 + `VaultSourceTest` 1） · 全部 15 个 `arm64-v8a` `.so` 通过 16 KiB `PT_LOAD` 对齐校验 · 无私钥 Vibe Lab 三变体合规门禁 0 违规、0 新增权限。
+
+1. **统一原生空间银幕快捷手势状态机、B3110 实机加固与无上限双模式进度曲线（`ui/SpatialScreenGestures.kt` · `ui/Screen.kt` · `ui/Cinema.kt` · `ui/SpatialGestureHud.kt` · `ui/OverlayLayout.kt` · `ui/SpatialSoundEffects.kt` · `core/model/Models.kt` · `SpatialScreenGesturesTest.kt` · PR [#18](https://github.com/njzydark/PureVideo/pull/18)）**
+   - `SpatialScreenGestureArbiter` 以单一窗口局部 `awaitEachGesture`（过滤 `Enter`/`Exit` 与非跟踪指针 ID，匹配 `SpatialTimelineRail` 坐标系，规避 `detectSpatialPointerEvent` 空帧与世界坐标朝向偏移）统一仲裁单击、全银幕双击暂停/播放、长按临时倍速（`0–arming` 静默 → 蓄力 → 锁定倍速，暂停态自动禁用，支持 `±52dp / ±80dp` 双向横滑无缝切进进度条）与水平滑动调进度（`ADAPTIVE` 无上限 `C¹` 片长自适应尾段加速 + `FULL_DURATION` 线性全片映射，首次触达首尾单次轻触感、上抬取消与 `CANCEL` 绝不误跳、`200 ms` 释放冷却）。
+   - `SpatialGestureHudOverlay` 采用非可聚焦不可触摸单层烟熏玻璃 `Augment`（`focusable = false` + `MakeAugmentNonTouchable` + `widthIn(max = 360.dp)` 防 GPU 4096px 溢出 + `key(renderPlacement.anchor)` 重锚定 + `retainedPlacement` 防淡出瞬移）；`resolveGestureHudPlacement` 严格尊重用户位置选择并按 `dmDepth + stripH * sin(dmTilt) + 12dp` 前移避让 B 站顶部弹幕；`resolveEffectiveGestureHudState` 实现控制栏隐藏时的「暂停常驻提示」及手势变形无缝衔接；`SpatialSoundEffects` 新增 7 种 48 kHz 轻盈程序化微音效。
+2. **设置页置顶实时矢量迷你影院演示窗与「手感微调」持久化（`ui/GestureSettingsDemo.kt` · `ui/Dialogs.kt` · `ui/Library.kt` · `core/model/Models.kt`）**
+   - `SpatialGestureSettingsDemo` 在 `ObsidianSheet` 中置顶固定、下方配置独立平滑滚动，实时联动胶囊位置、暂停常驻提示、5 档倍速（`关闭 / 1.5× / 2.0× / 2.5× / 3.0×`）、长按触发时间（`0.20s–0.70s`）、滑动映射方式与灵敏度倍率（`0.5×–3.0×`）、双击判定窗口（`0.18s / 0.23s / 0.32s`）、倍速横滑切进度门槛（`关闭 / 标准 / 防误触`）及一键「恢复默认手感」；全部新增 Tier-3 字段支持旧版 `GlobalCinemaPrefs` JSON 缺省平滑回退。
+3. **播放器底栏与锁屏胶囊确定性自动收起根修（`ui/OverlayLayout.kt` · `ui/Controls.kt` · `ui/Cinema.kt` · `PlayerControlsAutoHideTest.kt`）**
+   - 以确定性 `resolvePlayerControlsAutoHide` 状态机（普通底栏 `4.5s`、锁屏胶囊 `3.0s`，平滑淡出后真实 `a.visible = false` 卸载 `Augment` 并恢复释放悬浮窗输入区域）替换易受 OS 6.4 悬停黏滞影响的 `spatialHoverEffect` 假淡隐与粘滞 `libraryButtonHovered`，完整保留 B 站常驻双翼并同步联动系统 CaptionBar。
 
 ---
 
