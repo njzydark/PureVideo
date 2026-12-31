@@ -82,6 +82,7 @@ import com.pico.spatial.ui.foundation.hover.spatialHoverEffectGroup
 import com.pico.spatial.ui.foundation.hover.tween
 import com.pico.spatial.ui.foundation.layout.zOffset
 import dev.njzy.purevideo.core.model.Kind
+import dev.njzy.purevideo.core.source.LanMediaServer
 import dev.njzy.purevideo.core.model.SourceInstance
 import kotlin.math.PI
 import kotlin.math.abs
@@ -525,7 +526,7 @@ fun resolvePortalSnapIndex(
 // Spatial Cinema Sleeves Onboarding & Source Portal UI
 // ---------------------------------------------------------------------------
 
-private fun portalBrandIcon(kind: Kind): ImageVector =
+internal fun portalBrandIcon(kind: Kind): ImageVector =
     when (kind) {
         Kind.EMBY -> PVIcons.BrandEmby
         Kind.JELLYFIN -> PVIcons.BrandJellyfin
@@ -538,7 +539,9 @@ private fun portalBrandIcon(kind: Kind): ImageVector =
     }
 
 @Composable
-fun SpatialOnboardingPortal(
+internal fun SpatialOnboardingPortal(
+    discovery: LanDiscoverySession,
+    onDiscover: (LanMediaServer?) -> Unit,
     mode: OnboardingPortalMode,
     items: List<SourcePortalItem>,
     focusedIndex: Int,
@@ -555,6 +558,9 @@ fun SpatialOnboardingPortal(
     val safeItems = items.ifEmpty { BUILT_IN_SOURCE_PORTAL_ITEMS }
     val clampedFocus = focusedIndex.coerceIn(0, safeItems.lastIndex)
     val initialFocus = remember(mode) { clampedFocus }
+    LaunchedEffect(discovery, discovery.scan, exiting) {
+        if (!exiting) discovery.refresh()
+    }
 
     // Continuous virtual carousel position (spring-damped on tap/key, direct scrub on drag)
     val virtualIndexAnim = remember { Animatable(clampedFocus.toFloat()) }
@@ -669,7 +675,15 @@ fun SpatialOnboardingPortal(
                     },
             )
 
-            Spacer(Modifier.height((10f * scaleFactor).dp))
+            // The slot is always measured, even while the first UDP reply is in flight.
+            Box(
+                Modifier.height(42.dp).graphicsLayer {
+                    alpha = headerEnter.value * (1f - recedeProgressState.value) * (1f - exitProgressState.value)
+                },
+                contentAlignment = Alignment.Center,
+            ) {
+                DiscoveryHint(discovery.available, !receded && !exiting, onDiscover)
+            }
 
             // 2. Isolated Upright 3D Depth-Layered Spatial Sleeve Stage (carousel animations only recompose this scope)
             val stageHeight = cardHeight + (34f * scaleFactor).dp

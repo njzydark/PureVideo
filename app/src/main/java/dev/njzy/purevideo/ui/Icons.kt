@@ -11,6 +11,28 @@ import androidx.compose.ui.unit.dp
 
 /** Precision SF-Symbols-inspired custom spatial iconography supplementing local rounded icons. */
 object PVIcons {
+    val LocalNetwork: ImageVector by lazy {
+        ImageVector.Builder("LocalNetwork", 24.dp, 24.dp, 24f, 24f)
+            .apply {
+                path(stroke = SolidColor(Color.White), strokeLineWidth = 1.8f,
+                    strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                    moveTo(12f, 8f)
+                    verticalLineTo(12f)
+                    moveTo(5f, 16f)
+                    verticalLineTo(12f)
+                    horizontalLineTo(19f)
+                    verticalLineTo(16f)
+                    for ((x, y) in listOf(12f to 5f, 5f to 19f, 19f to 19f)) {
+                        moveTo(x - 3f, y)
+                        arcTo(3f, 3f, 0f, true, true, x + 3f, y)
+                        arcTo(3f, 3f, 0f, true, true, x - 3f, y)
+                        close()
+                    }
+                }
+            }
+            .build()
+    }
+
     val MoreHoriz: ImageVector by lazy {
         ImageVector.Builder("MoreHoriz", 24.dp, 24.dp, 24f, 24f)
             .apply {
