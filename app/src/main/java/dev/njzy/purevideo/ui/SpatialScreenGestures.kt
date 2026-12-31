@@ -1,11 +1,25 @@
 package dev.njzy.purevideo.ui
 
+import dev.njzy.purevideo.core.model.DEFAULT_GESTURE_LONG_PRESS_DELAY_MS
 import dev.njzy.purevideo.core.model.DEFAULT_GESTURE_LONG_PRESS_SPEED
+import dev.njzy.purevideo.core.model.DEFAULT_GESTURE_SCRUB_SENSITIVITY
+import dev.njzy.purevideo.core.model.GestureDoubleTapWindow
 import dev.njzy.purevideo.core.model.GestureHudPosition
+import dev.njzy.purevideo.core.model.GestureScrubMode
+import dev.njzy.purevideo.core.model.GestureSpeedBreakoutMode
+import dev.njzy.purevideo.core.model.MAX_GESTURE_LONG_PRESS_DELAY_MS
+import dev.njzy.purevideo.core.model.MAX_GESTURE_SCRUB_SENSITIVITY
+import dev.njzy.purevideo.core.model.MIN_GESTURE_LONG_PRESS_DELAY_MS
+import dev.njzy.purevideo.core.model.MIN_GESTURE_SCRUB_SENSITIVITY
+import dev.njzy.purevideo.core.model.sanitizeGestureDoubleTapWindowMs
+import dev.njzy.purevideo.core.model.sanitizeGestureLongPressDelayMs
 import dev.njzy.purevideo.core.model.sanitizeGestureLongPressSpeed
+import dev.njzy.purevideo.core.model.sanitizeGestureScrubSensitivity
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.hypot
+import kotlin.math.max
 import kotlin.math.pow
 import kotlin.math.roundToLong
 import kotlin.math.sign
@@ -32,8 +46,8 @@ const val GESTURE_SCRUB_CANCEL_EXIT_UPWARD_DP = 76f
 const val GESTURE_SCRUB_CANCEL_ENTER_DOWNWARD_DP = -125f
 const val GESTURE_SCRUB_CANCEL_EXIT_DOWNWARD_DP = -105f
 
-const val GESTURE_SCRUB_FULL_SWEEP_DP = 260f
-const val GESTURE_SCRUB_MAX_DELTA_MS = 300_000L // ±5 minutes
+const val GESTURE_SCRUB_ADAPTIVE_REF_DP = 260.0
+const val GESTURE_SCRUB_FULL_DURATION_SWEEP_DP = 280.0
 const val GESTURE_SCRUB_STEP_DETENT_MS = 10_000L
 const val GESTURE_SCRUB_TICK_MIN_INTERVAL_MS = 55L
 
@@ -74,9 +88,54 @@ data class SpatialGestureConfig(
     val doubleTapEnabled: Boolean = true,
     val longPressSpeed: Float = DEFAULT_GESTURE_LONG_PRESS_SPEED,
     val horizontalScrubEnabled: Boolean = true,
+    val longPressDelayMs: Long = DEFAULT_GESTURE_LONG_PRESS_DELAY_MS.toLong(),
+    val scrubMode: GestureScrubMode = GestureScrubMode.ADAPTIVE,
+    val scrubSensitivity: Float = DEFAULT_GESTURE_SCRUB_SENSITIVITY,
+    val doubleTapWindowMs: Long = GestureDoubleTapWindow.STANDARD.windowMs.toLong(),
+    val speedBreakoutMode: GestureSpeedBreakoutMode = GestureSpeedBreakoutMode.STANDARD,
 ) {
     val sanitizedLongPressSpeed: Float
         get() = sanitizeGestureLongPressSpeed(longPressSpeed)
+
+    val sanitizedLongPressDelayMs: Long
+        get() =
+            if (longPressDelayMs <= 0L) DEFAULT_GESTURE_LONG_PRESS_DELAY_MS.toLong()
+            else longPressDelayMs.coerceIn(
+                MIN_GESTURE_LONG_PRESS_DELAY_MS.toLong(),
+                MAX_GESTURE_LONG_PRESS_DELAY_MS.toLong(),
+            )
+
+    val sanitizedScrubSensitivity: Float
+        get() =
+            if (scrubSensitivity.isFinite() && scrubSensitivity > 0f) {
+                scrubSensitivity.coerceIn(MIN_GESTURE_SCRUB_SENSITIVITY, MAX_GESTURE_SCRUB_SENSITIVITY)
+            } else {
+                DEFAULT_GESTURE_SCRUB_SENSITIVITY
+            }
+
+    val sanitizedDoubleTapWindowMs: Long
+        get() =
+            if (doubleTapWindowMs <= 0L) GESTURE_DOUBLE_TAP_WINDOW_MS
+            else doubleTapWindowMs.coerceIn(120L, 600L)
+}
+
+fun computeGestureArmingStartMs(longPressDelayMs: Long): Long {
+    val delayMs =
+        longPressDelayMs.coerceIn(
+            MIN_GESTURE_LONG_PRESS_DELAY_MS.toLong(),
+            MAX_GESTURE_LONG_PRESS_DELAY_MS.toLong(),
+        )
+    if (delayMs == GESTURE_LONG_PRESS_LOCK_MS) return GESTURE_ARMING_START_MS
+    return (delayMs * 0.43f).roundToLong().coerceIn(90L, (delayMs - 100L).coerceAtLeast(90L))
+}
+
+fun computeGestureMaxTapHoldMs(longPressDelayMs: Long): Long {
+    val delayMs =
+        longPressDelayMs.coerceIn(
+            MIN_GESTURE_LONG_PRESS_DELAY_MS.toLong(),
+            MAX_GESTURE_LONG_PRESS_DELAY_MS.toLong(),
+        )
+    return (delayMs - 10L).coerceAtLeast(180L)
 }
 
 data class SpatialGestureGuards(
@@ -237,18 +296,21 @@ data class SpatialScrubMapping(
 )
 
 /**
- * Nonlinear C¹-continuous spatial scrubbing curve:
- * - Starts smoothly at `0s` right at [deadzoneDp] (no entry jump).
- * - Fine micro-zone (`0..70 dp` past deadzone ≈ `0..6 cm` hand slide): `±5s .. ±35s` precision.
- * - Extended sweep (`70..260 dp` past deadzone ≈ `6..22 cm`): smoothly accelerates up to `±5 min`
- *   (`±300_000 ms`), always clamped into `[0, durationMs]`.
+ * Full-duration C¹-continuous spatial scrubbing mapper with zero ±5 min / 364 dp cap:
+ * - Always bounded strictly by `[0, durationMs]`, allowing any video (3 min, 45 min, 2 h+) to
+ *   scrub smoothly all the way to `00:00` or the end in a single comfortable sweep.
+ * - [GestureScrubMode.ADAPTIVE] (default): fine second-level precision in `0..60 dp` (`±1s..±25s`)
+ *   combined with a duration-adaptive C¹ tail boost past `90 dp` (`tTail^2.6`).
+ * - [GestureScrubMode.FULL_DURATION]: direct linear `0% -> 100%` proportional sweep across
+ *   `280 / sensitivity` dp.
  */
 fun mapSpatialScrubDeltaMs(
     dxDp: Float,
     originMs: Long,
     durationMs: Long,
     deadzoneDp: Float = GESTURE_DRAG_DEADZONE_DP,
-    maxDeltaMs: Long = GESTURE_SCRUB_MAX_DELTA_MS,
+    mode: GestureScrubMode = GestureScrubMode.ADAPTIVE,
+    sensitivity: Float = DEFAULT_GESTURE_SCRUB_SENSITIVITY,
 ): SpatialScrubMapping {
     val safeDur = durationMs.coerceAtLeast(0L)
     val safeOrigin = originMs.coerceIn(0L, safeDur)
@@ -260,13 +322,38 @@ fun mapSpatialScrubDeltaMs(
     if (mag <= safeDeadzone) {
         return SpatialScrubMapping(targetMs = safeOrigin, deltaMs = 0L, rawDeltaMs = 0L)
     }
-    val effDp = (mag - safeDeadzone).coerceAtMost(GESTURE_SCRUB_FULL_SWEEP_DP * 1.4f)
-    val u = (effDp / GESTURE_SCRUB_FULL_SWEEP_DP).coerceIn(0f, 1.35f)
+    val safeSensitivity =
+        if (sensitivity.isFinite() && sensitivity > 0f) {
+            sensitivity.coerceIn(MIN_GESTURE_SCRUB_SENSITIVITY, MAX_GESTURE_SCRUB_SENSITIVITY)
+        } else {
+            DEFAULT_GESTURE_SCRUB_SENSITIVITY
+        }
+    val effDp = (mag - safeDeadzone).coerceAtLeast(0f).toDouble()
+    val durSec = safeDur / 1000.0
     val rawSeconds =
-        (0.36 * effDp.toDouble() + 206.4 * u.toDouble().pow(2.35))
-            .coerceIn(0.0, (maxDeltaMs / 1000.0))
+        when (mode) {
+            GestureScrubMode.ADAPTIVE -> {
+                val scaledDp = effDp * safeSensitivity.toDouble()
+                val u = scaledDp / GESTURE_SCRUB_ADAPTIVE_REF_DP
+                val baseSec = 0.35 * scaledDp + 150.0 * u.pow(2.2)
+                val tTail = ((scaledDp - 90.0) / 310.0).coerceAtLeast(0.0)
+                val tailBoostSec = max(0.0, durSec - 300.0) * tTail.pow(2.6)
+                (baseSec + tailBoostSec).coerceIn(0.0, durSec)
+            }
+
+            GestureScrubMode.FULL_DURATION -> {
+                val fullSweepDp = GESTURE_SCRUB_FULL_DURATION_SWEEP_DP / safeSensitivity.toDouble()
+                (durSec * (effDp / fullSweepDp)).coerceIn(0.0, durSec)
+            }
+        }
     val quantizedSec = if (rawSeconds < 0.5) 0L else rawSeconds.roundToLong()
-    val signedMs = (sign(dxDp).toLong()) * quantizedSec * 1000L
+    val dir = sign(dxDp).toLong()
+    val signedMs =
+        if (rawSeconds >= durSec && durSec > 0.0) {
+            dir * safeDur
+        } else {
+            dir * quantizedSec * 1000L
+        }
     val targetMs = (safeOrigin + signedMs).coerceIn(0L, safeDur)
     val effectiveDelta = targetMs - safeOrigin
     return SpatialScrubMapping(
@@ -289,17 +376,32 @@ fun formatSpatialScrubDelta(deltaMs: Long): String {
     val mins = (totalSec % 3600L) / 60L
     val secs = totalSec % 60L
     return if (hours > 0L) {
-        "$prefix${"%d:%02d:%02d".format(hours, mins, secs)}"
+        "$prefix${"%d:%02d:%02d".format(Locale.US, hours, mins, secs)}"
     } else {
-        "$prefix${"%02d:%02d".format(mins, secs)}"
+        "$prefix${"%02d:%02d".format(Locale.US, mins, secs)}"
     }
 }
 
 fun formatGestureSpeedLabel(speed: Float): String {
     val s = sanitizeGestureLongPressSpeed(speed)
     if (s <= 0.1f) return "关闭"
-    return if (abs(s - s.toInt()) < 0.01f) "${s.toInt()}.0×" else "${"%.1f".format(s)}×"
+    return if (abs(s - s.toInt()) < 0.01f) "${s.toInt()}.0×" else "${"%.1f".format(Locale.US, s)}×"
 }
+
+fun formatGestureDelaySeconds(delayMs: Int): String =
+    "%.2f".format(Locale.US, sanitizeGestureLongPressDelayMs(delayMs) / 1000f)
+
+fun formatGestureLongPressDelayLabel(delayMs: Int): String =
+    "${formatGestureDelaySeconds(delayMs)}s"
+
+fun formatGestureSensitivityLabel(sensitivity: Float): String =
+    "${"%.1f".format(Locale.US, sanitizeGestureScrubSensitivity(sensitivity))}×"
+
+fun formatGestureScrubModeDescription(mode: GestureScrubMode): String =
+    when (mode) {
+        GestureScrubMode.ADAPTIVE -> "小幅精准微调秒数，大幅滑行自动平滑加速至片头片尾"
+        GestureScrubMode.FULL_DURATION -> "单次横滑按比例精确映射 0%–100% 完整片长，线性直达"
+    }
 
 fun formatGestureSettingsSummary(
     hudPosition: GestureHudPosition,
@@ -345,6 +447,52 @@ sealed class SpatialGestureHudState {
     data class Interrupted(
         val seq: Int,
     ) : SpatialGestureHudState()
+}
+
+/**
+ * Pure JVM resolver computing the effective HUD capsule state rendered by `SpatialGestureHudOverlay`:
+ * - Active continuous or transient gesture states (`HorizontalScrub`, `TempSpeed`, `Arming`,
+ *   `Interrupted`, `PlayPauseToggle(playing = true)`) always pass through with top priority so
+ *   scrubbing or resuming while paused morphs cleanly in place.
+ * - Any paused toggle capsule (`PlayPauseToggle(playing = false)`) immediately hides when
+ *   [bottomBarVisuallyOpen] is `true`, avoiding duplication with the bottom control bar.
+ * - When [rawHudState] is [SpatialGestureHudState.Hidden] and [persistentPauseHudEnabled] is ON,
+ *   keeps `PlayPauseToggle(playing = false, seq = 0)` persistently visible while paused with the
+ *   bottom bar hidden and no blocking overlay, error, buffering, or screen lock.
+ */
+fun resolveEffectiveGestureHudState(
+    rawHudState: SpatialGestureHudState,
+    persistentPauseHudEnabled: Boolean,
+    isPlaying: Boolean,
+    bottomBarVisuallyOpen: Boolean,
+    hasBlockingOverlay: Boolean,
+    hasError: Boolean,
+    isBuffering: Boolean,
+    isLocked: Boolean,
+): SpatialGestureHudState {
+    if (rawHudState !is SpatialGestureHudState.Hidden) {
+        if (
+            rawHudState is SpatialGestureHudState.PlayPauseToggle &&
+                !rawHudState.playing &&
+                bottomBarVisuallyOpen
+        ) {
+            return SpatialGestureHudState.Hidden
+        }
+        return rawHudState
+    }
+    return if (
+        persistentPauseHudEnabled &&
+            !isPlaying &&
+            !bottomBarVisuallyOpen &&
+            !hasBlockingOverlay &&
+            !hasError &&
+            !isBuffering &&
+            !isLocked
+    ) {
+        SpatialGestureHudState.PlayPauseToggle(playing = false, seq = 0)
+    } else {
+        SpatialGestureHudState.Hidden
+    }
 }
 
 /** Pure JVM side-effect actions emitted by [SpatialScreenGestureArbiter]. */
@@ -465,6 +613,10 @@ class ScrubTickThrottle(
         return true
     }
 
+    fun markAcquired(nowMs: Long) {
+        lastTickAtMs = nowMs
+    }
+
     fun reset() {
         lastTickAtMs = Long.MIN_VALUE
     }
@@ -529,10 +681,55 @@ class SpatialScreenGestureArbiter(
     private var scrubDeltaMs: Long = 0L
     private var scrubCancelZone: Boolean = false
     private var lastDetentBucket: Long = 0L
+    private var scrubAtBoundaryEdge: Int = 0 // -1 = at 0L, +1 = at durationMs, 0 = interior
     private val tickThrottle = ScrubTickThrottle()
+
+    // Active per-gesture feel parameters dynamically synced from SpatialGestureConfig
+    private var activeDoubleTapWindowMs: Long = doubleTapWindowMs
+    private var activeArmingStartMs: Long = armingStartMs
+    private var activeLongPressLockMs: Long = longPressLockMs
+    private var activeMaxTapHoldMs: Long = computeGestureMaxTapHoldMs(longPressLockMs)
+    private var activeScrubMode: GestureScrubMode = GestureScrubMode.ADAPTIVE
+    private var activeScrubSensitivity: Float = DEFAULT_GESTURE_SCRUB_SENSITIVITY
+    private var activeSpeedBreakoutMode: GestureSpeedBreakoutMode = GestureSpeedBreakoutMode.STANDARD
+    private var activeSpeedBreakoutDragDp: Float = speedBreakoutDragDp
 
     private var transientSeq: Int = 0
     private var transientExpireAtMs: Long = Long.MIN_VALUE
+
+    private fun syncActiveConfig(config: SpatialGestureConfig) {
+        val cfgDoubleTapMs = config.sanitizedDoubleTapWindowMs
+        activeDoubleTapWindowMs =
+            if (cfgDoubleTapMs != GESTURE_DOUBLE_TAP_WINDOW_MS) cfgDoubleTapMs
+            else doubleTapWindowMs
+
+        val cfgLockMs = config.sanitizedLongPressDelayMs
+        activeLongPressLockMs =
+            if (cfgLockMs != GESTURE_LONG_PRESS_LOCK_MS) cfgLockMs
+            else longPressLockMs
+        activeArmingStartMs =
+            if (activeLongPressLockMs == longPressLockMs) armingStartMs
+            else computeGestureArmingStartMs(activeLongPressLockMs)
+        activeMaxTapHoldMs = computeGestureMaxTapHoldMs(activeLongPressLockMs)
+
+        activeScrubMode = config.scrubMode
+        activeScrubSensitivity = config.sanitizedScrubSensitivity
+        activeSpeedBreakoutMode = config.speedBreakoutMode
+        activeSpeedBreakoutDragDp =
+            when (config.speedBreakoutMode) {
+                GestureSpeedBreakoutMode.OFF -> Float.POSITIVE_INFINITY
+                GestureSpeedBreakoutMode.STANDARD -> speedBreakoutDragDp
+                GestureSpeedBreakoutMode.GUARDED -> config.speedBreakoutMode.thresholdDp
+            }
+    }
+
+    private fun resolveBoundaryEdge(positionMs: Long, durationMs: Long): Int =
+        when {
+            durationMs <= 0L -> 0
+            positionMs <= 0L -> -1
+            positionMs >= durationMs -> 1
+            else -> 0
+        }
 
     val isPointerActive: Boolean
         get() = activePointerId != Long.MIN_VALUE
@@ -579,9 +776,10 @@ class SpatialScreenGestureArbiter(
         }
 
         val caps = resolveSpatialGestureCapabilities(config, guards)
+        syncActiveConfig(config)
         val actions = ArrayList<SpatialGestureAction>(2)
 
-        // Check if this DOWN completes a double-tap candidate within the 230ms window
+        // Check if this DOWN completes a double-tap candidate within the configured window
         val continuingDoubleTap =
             phase == SpatialGesturePhase.PENDING_SINGLE_TAP &&
                 caps.canDoubleTap &&
@@ -614,6 +812,7 @@ class SpatialScreenGestureArbiter(
         scrubDeltaMs = 0L
         scrubCancelZone = false
         lastDetentBucket = 0L
+        scrubAtBoundaryEdge = resolveBoundaryEdge(scrubOriginMs, scrubDurationMs)
         tickThrottle.reset()
 
         phase = SpatialGesturePhase.POINTER_DOWN
@@ -636,6 +835,7 @@ class SpatialScreenGestureArbiter(
         if (guards.locked || guards.hasBlockingOverlay) {
             return onCancel(pointerId, nowMs, showInterruptToast = false)
         }
+        syncActiveConfig(config)
 
         lastMoveDxDp = dxDp
         lastMoveUpwardDp = upwardDp
@@ -662,9 +862,10 @@ class SpatialScreenGestureArbiter(
                 val absRelDy = abs(relDy)
 
                 if (
-                    activeCaps.canHorizontalScrub &&
+                    activeSpeedBreakoutMode != GestureSpeedBreakoutMode.OFF &&
+                        activeCaps.canHorizontalScrub &&
                         scrubDurationMs > 0L &&
-                        absRelDx >= speedBreakoutDragDp &&
+                        absRelDx >= activeSpeedBreakoutDragDp &&
                         absRelDx > speedBreakoutHorizontalDominance * absRelDy
                 ) {
                     phase = SpatialGesturePhase.HORIZONTAL_SCRUB
@@ -678,6 +879,7 @@ class SpatialScreenGestureArbiter(
                     scrubDeltaMs = 0L
                     scrubCancelZone = false
                     lastDetentBucket = 0L
+                    scrubAtBoundaryEdge = resolveBoundaryEdge(scrubOriginMs, scrubDurationMs)
                     tickThrottle.reset()
                     actions += SpatialGestureAction.StopTempSpeed
                     actions += SpatialGestureAction.PlayMicroSound(GestureMicroSound.SCRUB_ENTER)
@@ -703,7 +905,7 @@ class SpatialScreenGestureArbiter(
                 val canPromoteToScrub =
                     activeCaps.canHorizontalScrub &&
                         scrubDurationMs > 0L &&
-                        (!activeCaps.canLongPressSpeed || elapsed < longPressLockMs)
+                        (!activeCaps.canLongPressSpeed || elapsed < activeLongPressLockMs)
 
                 if (
                     canPromoteToScrub &&
@@ -713,6 +915,7 @@ class SpatialScreenGestureArbiter(
                     phase = SpatialGesturePhase.HORIZONTAL_SCRUB
                     isSecondTapCandidate = false
                     clearTransient()
+                    scrubAtBoundaryEdge = resolveBoundaryEdge(scrubOriginMs, scrubDurationMs)
                     actions += SpatialGestureAction.PlayMicroSound(GestureMicroSound.SCRUB_ENTER)
                     updateScrubPreview(dxDp, upwardDp, nowMs, actions)
                     return actions
@@ -771,14 +974,28 @@ class SpatialScreenGestureArbiter(
                 originMs = scrubOriginMs,
                 durationMs = scrubDurationMs,
                 deadzoneDp = scrubActiveDeadzoneDp,
+                mode = activeScrubMode,
+                sensitivity = activeScrubSensitivity,
             )
         scrubTargetMs = mapped.targetMs
         scrubDeltaMs = mapped.deltaMs
 
         if (!nextCancel) {
+            val boundaryEdge = resolveBoundaryEdge(mapped.targetMs, scrubDurationMs)
+            val hitNewBoundary = boundaryEdge != 0 && boundaryEdge != scrubAtBoundaryEdge
+            scrubAtBoundaryEdge = boundaryEdge
+
             val bucket = floor(mapped.deltaMs.toDouble() / GESTURE_SCRUB_STEP_DETENT_MS.toDouble()).toLong()
-            if (bucket != lastDetentBucket) {
+            val crossedDetent = bucket != lastDetentBucket
+            if (crossedDetent) {
                 lastDetentBucket = bucket
+            }
+
+            if (hitNewBoundary) {
+                // Single crisp boundary tick on first contact with 0L or durationMs; zero spam while pinned
+                tickThrottle.markAcquired(nowMs)
+                actions += SpatialGestureAction.PlayMicroSound(GestureMicroSound.SCRUB_TICK)
+            } else if (crossedDetent && boundaryEdge == 0) {
                 if (tickThrottle.tryAcquire(nowMs)) {
                     actions += SpatialGestureAction.PlayMicroSound(GestureMicroSound.SCRUB_TICK)
                 }
@@ -826,6 +1043,7 @@ class SpatialScreenGestureArbiter(
                 if (guards.locked || guards.hasBlockingOverlay) {
                     return actions + onCancel(activePointerId, nowMs, showInterruptToast = false)
                 }
+                syncActiveConfig(config)
                 val liveCaps = resolveSpatialGestureCapabilities(config, guards)
                 if (!activeCaps.canLongPressSpeed || !liveCaps.canLongPressSpeed) {
                     if (phase == SpatialGesturePhase.ARMING) {
@@ -837,7 +1055,7 @@ class SpatialScreenGestureArbiter(
                     return actions
                 }
                 val elapsed = (nowMs - downAtMs).coerceAtLeast(0L)
-                if (elapsed >= longPressLockMs) {
+                if (elapsed >= activeLongPressLockMs) {
                     phase = SpatialGesturePhase.LONG_PRESS_SPEED
                     isSecondTapCandidate = false
                     speedLockAnchorDxDp = lastMoveDxDp
@@ -847,11 +1065,11 @@ class SpatialScreenGestureArbiter(
                     hudState = SpatialGestureHudState.TempSpeed(spd)
                     actions += SpatialGestureAction.StartTempSpeed(spd)
                     actions += SpatialGestureAction.PlayMicroSound(GestureMicroSound.SPEED_START)
-                } else if (elapsed >= armingStartMs) {
+                } else if (elapsed >= activeArmingStartMs) {
                     phase = SpatialGesturePhase.ARMING
                     clearTransient()
-                    val span = (longPressLockMs - armingStartMs).coerceAtLeast(1L).toFloat()
-                    val progress = ((elapsed - armingStartMs).toFloat() / span).coerceIn(0f, 1f)
+                    val span = (activeLongPressLockMs - activeArmingStartMs).coerceAtLeast(1L).toFloat()
+                    val progress = ((elapsed - activeArmingStartMs).toFloat() / span).coerceIn(0f, 1f)
                     hudState =
                         SpatialGestureHudState.Arming(
                             targetSpeed = activeCaps.longPressTargetSpeed,
@@ -916,7 +1134,7 @@ class SpatialScreenGestureArbiter(
                 val wasArming = phase == SpatialGesturePhase.ARMING
                 val wasSecondTap = isSecondTapCandidate
                 val canDouble = activeCaps.canDoubleTap
-                val validTap = !tapExceededSlop && elapsed < GESTURE_MAX_TAP_HOLD_MS
+                val validTap = !tapExceededSlop && elapsed < activeMaxTapHoldMs
                 finishPointer(channel, nowMs, applyCooldown = false)
                 if (wasArming) {
                     hudState = SpatialGestureHudState.Hidden
@@ -929,7 +1147,7 @@ class SpatialScreenGestureArbiter(
                     actions += SpatialGestureAction.DoubleTapTogglePlayPause
                 } else if (canDouble) {
                     phase = SpatialGesturePhase.PENDING_SINGLE_TAP
-                    pendingSingleTapDeadlineMs = nowMs + doubleTapWindowMs
+                    pendingSingleTapDeadlineMs = nowMs + activeDoubleTapWindowMs
                 } else {
                     // Double-tap disabled (or locked/blocking overlay): 0ms instantaneous SingleTap!
                     phase = SpatialGesturePhase.IDLE
@@ -1039,13 +1257,13 @@ class SpatialScreenGestureArbiter(
             }
             SpatialGesturePhase.POINTER_DOWN -> {
                 if (activeCaps.canLongPressSpeed) {
-                    val toArm = (downAtMs + armingStartMs) - nowMs
+                    val toArm = (downAtMs + activeArmingStartMs) - nowMs
                     consider(toArm.coerceAtLeast(1L))
                 }
             }
             SpatialGesturePhase.ARMING -> {
                 if (activeCaps.canLongPressSpeed) {
-                    val toLock = (downAtMs + longPressLockMs) - nowMs
+                    val toLock = (downAtMs + activeLongPressLockMs) - nowMs
                     consider(toLock.coerceIn(1L, 16L))
                 }
             }
@@ -1077,6 +1295,7 @@ class SpatialScreenGestureArbiter(
         scrubOriginDxDp = 0f
         scrubOriginUpwardDp = 0f
         scrubActiveDeadzoneDp = dragDeadzoneDp
+        scrubAtBoundaryEdge = 0
     }
 
     private fun clearTransient() {

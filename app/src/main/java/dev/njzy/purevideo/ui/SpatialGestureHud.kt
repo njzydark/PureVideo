@@ -57,6 +57,7 @@ fun SpatialGestureHudOverlay(
 ) {
     val isVisible = hudState !is SpatialGestureHudState.Hidden
     var retainedState by remember { mutableStateOf<SpatialGestureHudState?>(null) }
+    var retainedPlacement by remember { mutableStateOf(placement) }
 
     LaunchedEffect(hudState) {
         if (hudState !is SpatialGestureHudState.Hidden) {
@@ -67,7 +68,16 @@ fun SpatialGestureHudOverlay(
         }
     }
 
+    // Only update retainedPlacement while visible so fading out (e.g. when bottom bar opens and
+    // dismisses the persistent paused pill) stays anchored in place instead of teleporting upward.
+    SideEffect {
+        if (isVisible) {
+            retainedPlacement = placement
+        }
+    }
+
     val renderState = if (isVisible) hudState else retainedState ?: return
+    val renderPlacement = if (isVisible) placement else retainedPlacement
 
     val alpha by
         animateFloatAsState(
@@ -96,39 +106,41 @@ fun SpatialGestureHudOverlay(
         )
 
     val anchorPoint =
-        when (placement.anchor) {
+        when (renderPlacement.anchor) {
             GestureHudAnchor.BELOW_SCREEN,
             GestureHudAnchor.ABOVE_BOTTOM_BAR -> NormalizedPoint3D(0.5f, 1f, 0f)
             GestureHudAnchor.ABOVE_SCREEN -> NormalizedPoint3D(0.5f, 0f, 0f)
             GestureHudAnchor.CENTER_SCREEN -> NormalizedPoint3D(0.5f, 0.5f, 0f)
         }
     val augmentAlignment =
-        when (placement.anchor) {
+        when (renderPlacement.anchor) {
             GestureHudAnchor.BELOW_SCREEN -> AugmentContentAlignment.TopCenter
             GestureHudAnchor.ABOVE_BOTTOM_BAR,
             GestureHudAnchor.ABOVE_SCREEN -> AugmentContentAlignment.BottomCenter
             GestureHudAnchor.CENTER_SCREEN -> AugmentContentAlignment.Center
         }
 
-    Augment(
-        anchor = anchorPoint,
-        alignment = augmentAlignment,
-        offset = DpOffset3D(0.dp, placement.offsetYDp.dp, placement.zOffsetDp.dp),
-        cornerRadius = 0.dp,
-        enableMaterialBackground = false,
-        focusable = false,
-    ) {
-        MakeAugmentNonTouchable("SpatialGestureHud")
-        Box(
-            Modifier.widthIn(max = 360.dp)
-                .padding(6.dp)
-                .graphicsLayer {
-                    this.alpha = alpha
-                    scaleX = popScale
-                    scaleY = popScale
-                }
+    key(renderPlacement.anchor) {
+        Augment(
+            anchor = anchorPoint,
+            alignment = augmentAlignment,
+            offset = DpOffset3D(0.dp, renderPlacement.offsetYDp.dp, renderPlacement.zOffsetDp.dp),
+            cornerRadius = 0.dp,
+            enableMaterialBackground = false,
+            focusable = false,
         ) {
-            MorphingGestureCapsuleContent(renderState)
+            MakeAugmentNonTouchable("SpatialGestureHud")
+            Box(
+                Modifier.widthIn(max = 360.dp)
+                    .padding(6.dp)
+                    .graphicsLayer {
+                        this.alpha = alpha
+                        scaleX = popScale
+                        scaleY = popScale
+                    }
+            ) {
+                MorphingGestureCapsuleContent(renderState)
+            }
         }
     }
 }

@@ -1,14 +1,25 @@
 package dev.njzy.purevideo
 
+import dev.njzy.purevideo.core.model.DEFAULT_GESTURE_LONG_PRESS_DELAY_MS
 import dev.njzy.purevideo.core.model.DEFAULT_GESTURE_LONG_PRESS_SPEED
+import dev.njzy.purevideo.core.model.DEFAULT_GESTURE_SCRUB_SENSITIVITY
+import dev.njzy.purevideo.core.model.GESTURE_LONG_PRESS_SPEED_OPTIONS
+import dev.njzy.purevideo.core.model.GestureDoubleTapWindow
 import dev.njzy.purevideo.core.model.GestureHudPosition
+import dev.njzy.purevideo.core.model.GestureScrubMode
+import dev.njzy.purevideo.core.model.GestureSpeedBreakoutMode
 import dev.njzy.purevideo.core.model.GlobalCinemaPrefs
 import dev.njzy.purevideo.core.model.Prefs
 import dev.njzy.purevideo.core.model.applyGlobalCinemaPrefs
 import dev.njzy.purevideo.core.model.extractGlobalCinemaPrefs
+import dev.njzy.purevideo.core.model.hasCustomGestureFeel
 import dev.njzy.purevideo.core.model.parseGlobalCinemaPrefsJson
 import dev.njzy.purevideo.core.model.resolveEffectivePlaybackSpeed
+import dev.njzy.purevideo.core.model.sanitizeGestureDoubleTapWindowMs
+import dev.njzy.purevideo.core.model.sanitizeGestureLongPressDelayMs
 import dev.njzy.purevideo.core.model.sanitizeGestureLongPressSpeed
+import dev.njzy.purevideo.core.model.sanitizeGestureScrubSensitivity
+import dev.njzy.purevideo.core.model.sanitizeGestureSpeedBreakoutMode
 import dev.njzy.purevideo.ui.GESTURE_CENTER_ON_SCREEN_DANMAKU_DIM_ALPHA
 import dev.njzy.purevideo.ui.GESTURE_DOUBLE_TAP_WINDOW_MS
 import dev.njzy.purevideo.ui.GESTURE_DRAG_DEADZONE_DP
@@ -39,14 +50,20 @@ import dev.njzy.purevideo.ui.SpatialScreenGestureArbiter
 import dev.njzy.purevideo.ui.SpatialSoundKind
 import dev.njzy.purevideo.ui.classifyScreenPointerFrame
 import dev.njzy.purevideo.ui.computeFittedVideoRect
+import dev.njzy.purevideo.ui.computeGestureArmingStartMs
+import dev.njzy.purevideo.ui.computeGestureMaxTapHoldMs
 import dev.njzy.purevideo.ui.computePlayerAugmentOffsets
 import dev.njzy.purevideo.ui.evaluateGestureDemoFrame
+import dev.njzy.purevideo.ui.formatGestureDelaySeconds
 import dev.njzy.purevideo.ui.formatGestureDemoSpeedStatus
+import dev.njzy.purevideo.ui.formatGestureLongPressDelayLabel
+import dev.njzy.purevideo.ui.formatGestureSensitivityLabel
 import dev.njzy.purevideo.ui.formatGestureSettingsSummary
 import dev.njzy.purevideo.ui.formatGestureSpeedLabel
 import dev.njzy.purevideo.ui.formatSpatialScrubDelta
 import dev.njzy.purevideo.ui.generateSpatialSoundPcm
 import dev.njzy.purevideo.ui.mapSpatialScrubDeltaMs
+import dev.njzy.purevideo.ui.resolveEffectiveGestureHudState
 import dev.njzy.purevideo.ui.resolveGestureDemoCapsuleOffsetYDp
 import dev.njzy.purevideo.ui.resolveGestureDemoCycleDurationMs
 import dev.njzy.purevideo.ui.resolveGestureDemoDisabledLabel
@@ -265,14 +282,19 @@ class SpatialScreenGesturesTest {
         val fineMedium = mapSpatialScrubDeltaMs(GESTURE_DRAG_DEADZONE_DP + 60f, origin, dur)
         assertTrue("Expected +24..+32s, got ${fineMedium.deltaMs}", fineMedium.deltaMs in 24_000L..32_000L)
 
-        // Minute-scale acceleration at wide sweep (+260dp past deadzone) -> ~+5 min (300s)
-        val fullSweep = mapSpatialScrubDeltaMs(GESTURE_DRAG_DEADZONE_DP + 260f, origin, dur)
-        assertEquals(300_000L, fullSweep.deltaMs)
-        assertEquals(origin + 300_000L, fullSweep.targetMs)
+        // Minute-scale acceleration at wide sweep (+260dp past deadzone) exceeds legacy 5-min cap cleanly
+        val wideSweep = mapSpatialScrubDeltaMs(GESTURE_DRAG_DEADZONE_DP + 260f, origin, dur)
+        assertTrue("Wide sweep on 1h movie must exceed 5 min cap, got ${wideSweep.deltaMs}", wideSweep.deltaMs > 600_000L)
+        assertEquals(origin + wideSweep.deltaMs, wideSweep.targetMs)
+
+        // Full comfortable sweep (+395dp past deadzone) reaches end of 1h movie with zero ±5 min cap
+        val fullSweep = mapSpatialScrubDeltaMs(GESTURE_DRAG_DEADZONE_DP + 395f, origin, dur)
+        assertEquals(dur, fullSweep.targetMs)
+        assertEquals(dur - origin, fullSweep.deltaMs)
 
         // Strict monotonic acceleration (farther sweep moves faster per dp than fine zone)
         val slopeFine = fineMedium.deltaMs / 60.0
-        val slopeWide = (fullSweep.deltaMs - fineMedium.deltaMs) / 200.0
+        val slopeWide = (wideSweep.deltaMs - fineMedium.deltaMs) / 200.0
         assertTrue("Curve must accelerate smoothly ($slopeWide > $slopeFine)", slopeWide > slopeFine * 2.0)
 
         // Clamped cleanly to [0, durationMs]
@@ -283,6 +305,153 @@ class SpatialScreenGesturesTest {
         val clampedEnd = mapSpatialScrubDeltaMs(400f, originMs = dur - 20_000L, durationMs = dur)
         assertEquals(dur, clampedEnd.targetMs)
         assertEquals(20_000L, clampedEnd.deltaMs)
+    }
+
+    @Test
+    fun adaptiveAndFullDurationScrubReachFullEndsWithoutFiveMinuteCapAcrossAllDurations() {
+        val durations = listOf(180_000L, 2_700_000L, 7_200_000L) // 3 min, 45 min, 2 hours
+
+        for (dur in durations) {
+            // 1. ADAPTIVE @ 1.0x: fine 50dp stays ~20s, strictly monotonic & smooth across 90dp tail knee,
+            // and reaches both 00:00 and exact durationMs within <= 400dp effective sweep!
+            val fine50 =
+                mapSpatialScrubDeltaMs(
+                    dxDp = GESTURE_DRAG_DEADZONE_DP + 50f,
+                    originMs = 0L,
+                    durationMs = dur,
+                    mode = GestureScrubMode.ADAPTIVE,
+                    sensitivity = 1.0f,
+                )
+            assertTrue("50dp fine micro-scrub should stay ~18..24s, got ${fine50.deltaMs}", fine50.deltaMs in 18_000L..24_000L)
+
+            // Monotonicity & C¹ smoothness check around 90dp tail-boost threshold
+            var prevMs = 0L
+            for (stepDp in 1..400) {
+                val cur =
+                    mapSpatialScrubDeltaMs(
+                        dxDp = GESTURE_DRAG_DEADZONE_DP + stepDp.toFloat(),
+                        originMs = 0L,
+                        durationMs = dur,
+                        mode = GestureScrubMode.ADAPTIVE,
+                        sensitivity = 1.0f,
+                    )
+                assertTrue("ADAPTIVE must be monotonically non-decreasing at ${stepDp}dp (dur=$dur)", cur.deltaMs >= prevMs)
+                if (stepDp in 88..95) {
+                    assertTrue(
+                        "No discontinuity across 90dp knee at ${stepDp}dp: jump=${cur.deltaMs - prevMs}ms",
+                        cur.deltaMs - prevMs <= 3_000L,
+                    )
+                }
+                prevMs = cur.deltaMs
+            }
+
+            // Full forward sweep reaches exact end; full backward sweep from end reaches exact 00:00
+            val toEnd =
+                mapSpatialScrubDeltaMs(
+                    dxDp = GESTURE_DRAG_DEADZONE_DP + 400f,
+                    originMs = 0L,
+                    durationMs = dur,
+                    mode = GestureScrubMode.ADAPTIVE,
+                    sensitivity = 1.0f,
+                )
+            assertEquals("ADAPTIVE 1.0x must reach end for dur=$dur", dur, toEnd.targetMs)
+            assertEquals(dur, toEnd.deltaMs)
+
+            val toStart =
+                mapSpatialScrubDeltaMs(
+                    dxDp = -(GESTURE_DRAG_DEADZONE_DP + 400f),
+                    originMs = dur,
+                    durationMs = dur,
+                    mode = GestureScrubMode.ADAPTIVE,
+                    sensitivity = 1.0f,
+                )
+            assertEquals("ADAPTIVE 1.0x must reach 00:00 for dur=$dur", 0L, toStart.targetMs)
+            assertEquals(-dur, toStart.deltaMs)
+
+            // 2. FULL_DURATION @ 1.0x: linear 0% -> 50% at 140dp -> 100% at 280dp
+            val linearMid =
+                mapSpatialScrubDeltaMs(
+                    dxDp = GESTURE_DRAG_DEADZONE_DP + 140f,
+                    originMs = 0L,
+                    durationMs = dur,
+                    mode = GestureScrubMode.FULL_DURATION,
+                    sensitivity = 1.0f,
+                )
+            assertEquals(dur / 2L, linearMid.targetMs)
+
+            val linearFull =
+                mapSpatialScrubDeltaMs(
+                    dxDp = GESTURE_DRAG_DEADZONE_DP + 280f,
+                    originMs = 0L,
+                    durationMs = dur,
+                    mode = GestureScrubMode.FULL_DURATION,
+                    sensitivity = 1.0f,
+                )
+            assertEquals(dur, linearFull.targetMs)
+
+            val linearBackFull =
+                mapSpatialScrubDeltaMs(
+                    dxDp = -(GESTURE_DRAG_DEADZONE_DP + 280f),
+                    originMs = dur,
+                    durationMs = dur,
+                    mode = GestureScrubMode.FULL_DURATION,
+                    sensitivity = 1.0f,
+                )
+            assertEquals(0L, linearBackFull.targetMs)
+        }
+
+        // 3. Sensitivity scaling (0.5x < 1.0x < 2.0x < 3.0x) on 2h movie
+        val twoHours = 7_200_000L
+        val adp05 = mapSpatialScrubDeltaMs(GESTURE_DRAG_DEADZONE_DP + 120f, 0L, twoHours, mode = GestureScrubMode.ADAPTIVE, sensitivity = 0.5f)
+        val adp10 = mapSpatialScrubDeltaMs(GESTURE_DRAG_DEADZONE_DP + 120f, 0L, twoHours, mode = GestureScrubMode.ADAPTIVE, sensitivity = 1.0f)
+        val adp20 = mapSpatialScrubDeltaMs(GESTURE_DRAG_DEADZONE_DP + 120f, 0L, twoHours, mode = GestureScrubMode.ADAPTIVE, sensitivity = 2.0f)
+        val adp30 = mapSpatialScrubDeltaMs(GESTURE_DRAG_DEADZONE_DP + 120f, 0L, twoHours, mode = GestureScrubMode.ADAPTIVE, sensitivity = 3.0f)
+        assertTrue(adp05.deltaMs < adp10.deltaMs)
+        assertTrue(adp10.deltaMs < adp20.deltaMs)
+        assertTrue(adp20.deltaMs < adp30.deltaMs)
+
+        // FULL_DURATION sensitivity scaling: 2.0x reaches 100% in 140dp; 0.5x reaches 50% in 280dp & 100% in 560dp
+        assertEquals(
+            twoHours,
+            mapSpatialScrubDeltaMs(GESTURE_DRAG_DEADZONE_DP + 140f, 0L, twoHours, mode = GestureScrubMode.FULL_DURATION, sensitivity = 2.0f).targetMs,
+        )
+        assertEquals(
+            twoHours / 2L,
+            mapSpatialScrubDeltaMs(GESTURE_DRAG_DEADZONE_DP + 280f, 0L, twoHours, mode = GestureScrubMode.FULL_DURATION, sensitivity = 0.5f).targetMs,
+        )
+        assertEquals(
+            twoHours,
+            mapSpatialScrubDeltaMs(GESTURE_DRAG_DEADZONE_DP + 560f, 0L, twoHours, mode = GestureScrubMode.FULL_DURATION, sensitivity = 0.5f).targetMs,
+        )
+    }
+
+    @Test
+    fun scrubBoundaryTickFiresOnceOnEdgeContactAndDoesNotSpamWhilePinned() {
+        val arbiter = SpatialScreenGestureArbiter()
+        // Start 6s before the end of a 60s clip (so hitting durationMs stays in detent bucket 0 without boundary tracking)
+        val nearEndGuards = vodGuards.copy(durationMs = 60_000L, currentPositionMs = 54_000L)
+        arbiter.onDown(1L, GestureInputChannel.SPATIAL_ECS, 0L, defaultConfig, nearEndGuards)
+        arbiter.onMove(1L, 40L, dxDp = 24f, upwardDp = 0f, defaultConfig, nearEndGuards)
+        assertEquals(SpatialGesturePhase.HORIZONTAL_SCRUB, arbiter.phase)
+
+        // First arrival at durationMs emits exactly one SCRUB_TICK
+        val hitEnd = arbiter.onMove(1L, 120L, dxDp = 120f, upwardDp = 0f, defaultConfig, nearEndGuards)
+        assertEquals(60_000L, (arbiter.hudState as SpatialGestureHudState.HorizontalScrub).targetMs)
+        assertEquals(1, hitEnd.count { it == SpatialGestureAction.PlayMicroSound(GestureMicroSound.SCRUB_TICK) })
+
+        // Continuing to push past durationMs MUST NOT spam ticks
+        val pinned1 = arbiter.onMove(1L, 250L, dxDp = 180f, upwardDp = 0f, defaultConfig, nearEndGuards)
+        val pinned2 = arbiter.onMove(1L, 400L, dxDp = 260f, upwardDp = 0f, defaultConfig, nearEndGuards)
+        assertFalse(pinned1.contains(SpatialGestureAction.PlayMicroSound(GestureMicroSound.SCRUB_TICK)))
+        assertFalse(pinned2.contains(SpatialGestureAction.PlayMicroSound(GestureMicroSound.SCRUB_TICK)))
+
+        // Sweep all the way back to 0L -> emits one boundary tick on first contact, zero while pinned at 0L
+        val hitStart = arbiter.onMove(1L, 520L, dxDp = -220f, upwardDp = 0f, defaultConfig, nearEndGuards)
+        assertEquals(0L, (arbiter.hudState as SpatialGestureHudState.HorizontalScrub).targetMs)
+        assertEquals(1, hitStart.count { it == SpatialGestureAction.PlayMicroSound(GestureMicroSound.SCRUB_TICK) })
+
+        val pinnedStart = arbiter.onMove(1L, 650L, dxDp = -320f, upwardDp = 0f, defaultConfig, nearEndGuards)
+        assertFalse(pinnedStart.contains(SpatialGestureAction.PlayMicroSound(GestureMicroSound.SCRUB_TICK)))
     }
 
     @Test
@@ -1209,24 +1378,28 @@ class SpatialScreenGesturesTest {
         assertEquals(GestureHudAnchor.ABOVE_SCREEN, aboveClean.anchor)
         assertEquals(offsets.topDanmakuOffsetY, aboveClean.offsetYDp, 0.01f)
 
-        // 2b. ABOVE_SCREEN with above-screen danmaku & bottom bar hidden -> smart reroute below screen
-        val aboveRerouted =
+        // 2b. ABOVE_SCREEN with above-screen danmaku & bottom bar hidden -> stays ABOVE_SCREEN (NEVER drops below!)
+        val stripH = 180f
+        val dmDepth = 10f
+        val dmTilt = 25f
+        val expectedZ = dmDepth + (stripH * sin(dmTilt * PI / 180.0)).toFloat() + 12f
+        val aboveLiftedBarHidden =
             resolveGestureHudPlacement(
                 preferredPosition = GestureHudPosition.ABOVE_SCREEN,
                 augmentOffsets = offsets,
                 bottomBarVisible = false,
                 showAboveScreenDanmaku = true,
-                aboveDanmakuStripHeightDp = 198f,
+                aboveDanmakuStripHeightDp = stripH,
+                dmDepthDp = dmDepth,
+                dmTiltDeg = dmTilt,
             )
-        assertEquals(GestureHudAnchor.BELOW_SCREEN, aboveRerouted.anchor)
-        assertEquals(offsets.bottomBarOffsetY, aboveRerouted.offsetYDp, 0.01f)
-        assertEquals(GestureHudAvoidance.REROUTED_BELOW_ABOVE_DANMAKU, aboveRerouted.avoidance)
+        assertEquals(GestureHudAnchor.ABOVE_SCREEN, aboveLiftedBarHidden.anchor)
+        assertEquals(offsets.topDanmakuOffsetY - stripH - 12f, aboveLiftedBarHidden.offsetYDp, 0.01f)
+        assertEquals(expectedZ, aboveLiftedBarHidden.zOffsetDp, 0.05f)
+        assertEquals(GestureHudAvoidance.LIFTED_OVER_ABOVE_DANMAKU, aboveLiftedBarHidden.avoidance)
 
-        // 2c. ABOVE_SCREEN with above-screen danmaku & bottom bar visible -> lift over strip + tilted Z clearance
-        val stripH = 180f
-        val dmDepth = 10f
-        val dmTilt = 25f
-        val aboveLifted =
+        // 2c. ABOVE_SCREEN with above-screen danmaku & bottom bar visible -> identical ABOVE_SCREEN lifted clearance
+        val aboveLiftedBarVisible =
             resolveGestureHudPlacement(
                 preferredPosition = GestureHudPosition.ABOVE_SCREEN,
                 augmentOffsets = offsets,
@@ -1236,11 +1409,7 @@ class SpatialScreenGesturesTest {
                 dmDepthDp = dmDepth,
                 dmTiltDeg = dmTilt,
             )
-        val expectedZ = dmDepth + (stripH * sin(dmTilt * PI / 180.0)).toFloat() + 12f
-        assertEquals(GestureHudAnchor.ABOVE_SCREEN, aboveLifted.anchor)
-        assertEquals(offsets.topDanmakuOffsetY - stripH - 12f, aboveLifted.offsetYDp, 0.01f)
-        assertEquals(expectedZ, aboveLifted.zOffsetDp, 0.05f)
-        assertEquals(GestureHudAvoidance.LIFTED_OVER_ABOVE_DANMAKU, aboveLifted.avoidance)
+        assertEquals(aboveLiftedBarHidden, aboveLiftedBarVisible)
 
         // 3. CENTER_SCREEN -> zOffset = max(16f, dmDepthDp + 12f)
         val centerZeroDepth =
@@ -1330,7 +1499,7 @@ class SpatialScreenGesturesTest {
 
     @Test
     fun globalCinemaPrefsLegacyBackwardCompatibilityAndRoundTrip() {
-        // Legacy JSON from v1.0.55 without any gesture fields -> safe defaults preserved
+        // Legacy JSON from v1.0.55 without any gesture fields -> safe defaults preserved (including breakout=STANDARD & persistentPauseHud=true)
         val legacyJson = """{"pureBlack":true,"autoPauseOnDoff":false,"separateCinemaWindow":true}"""
         val parsed = parseGlobalCinemaPrefsJson(legacyJson)
         assertNotNull(parsed)
@@ -1338,56 +1507,130 @@ class SpatialScreenGesturesTest {
         assertTrue(parsed.gestureDoubleTapPlayPause)
         assertEquals(DEFAULT_GESTURE_LONG_PRESS_SPEED, parsed.gestureLongPressSpeed, 0.001f)
         assertTrue(parsed.gestureHorizontalScrub)
+        assertEquals(DEFAULT_GESTURE_LONG_PRESS_DELAY_MS, parsed.gestureLongPressDelayMs)
+        assertEquals(GestureScrubMode.ADAPTIVE.prefValue, parsed.gestureScrubMode)
+        assertEquals(DEFAULT_GESTURE_SCRUB_SENSITIVITY, parsed.gestureScrubSensitivity, 0.001f)
+        assertEquals(GestureDoubleTapWindow.STANDARD.windowMs, parsed.gestureDoubleTapWindowMs)
+        assertEquals(GestureSpeedBreakoutMode.STANDARD.prefValue, parsed.gestureSpeedBreakoutMode)
+        assertTrue(parsed.gesturePersistentPauseHud)
 
-        // Explicit custom settings including OFF (false / 0f) round-trip cleanly
+        // Explicit custom settings including OFF / 2.5x / full-duration / sensitivity / relaxed / guarded / persistent=false round-trip cleanly
         val custom =
             GlobalCinemaPrefs(
                 gestureHudPosition = GestureHudPosition.CENTER_SCREEN.prefValue,
                 gestureDoubleTapPlayPause = false,
-                gestureLongPressSpeed = 0f,
+                gestureLongPressSpeed = 2.5f,
                 gestureHorizontalScrub = false,
+                gestureLongPressDelayMs = 600,
+                gestureScrubMode = GestureScrubMode.FULL_DURATION.prefValue,
+                gestureScrubSensitivity = 2.3f,
+                gestureDoubleTapWindowMs = GestureDoubleTapWindow.RELAXED.windowMs,
+                gestureSpeedBreakoutMode = GestureSpeedBreakoutMode.OFF.prefValue,
+                gesturePersistentPauseHud = false,
             )
         val encoded = com.google.gson.Gson().toJson(custom)
         val decoded = parseGlobalCinemaPrefsJson(encoded)!!
         assertEquals(GestureHudPosition.CENTER_SCREEN.prefValue, decoded.gestureHudPosition)
         assertFalse(decoded.gestureDoubleTapPlayPause)
-        assertEquals(0f, decoded.gestureLongPressSpeed, 0.001f)
+        assertEquals(2.5f, decoded.gestureLongPressSpeed, 0.001f)
         assertFalse(decoded.gestureHorizontalScrub)
+        assertEquals(600, decoded.gestureLongPressDelayMs)
+        assertEquals(GestureScrubMode.FULL_DURATION.prefValue, decoded.gestureScrubMode)
+        assertEquals(2.3f, decoded.gestureScrubSensitivity, 0.001f)
+        assertEquals(GestureDoubleTapWindow.RELAXED.windowMs, decoded.gestureDoubleTapWindowMs)
+        assertEquals(GestureSpeedBreakoutMode.OFF.prefValue, decoded.gestureSpeedBreakoutMode)
+        assertFalse(decoded.gesturePersistentPauseHud)
 
-        // Extract -> Apply preserves Tier 3 gesture settings onto opened video Prefs
+        // Extract -> Apply preserves all Tier 3 gesture settings onto opened video Prefs
         val applied = applyGlobalCinemaPrefs(Prefs(pos = 42_000L), decoded, isBili = false)
         assertEquals(42_000L, applied.pos)
         assertEquals(GestureHudPosition.CENTER_SCREEN.prefValue, applied.gestureHudPosition)
         assertFalse(applied.gestureDoubleTapPlayPause)
-        assertEquals(0f, applied.gestureLongPressSpeed, 0.001f)
+        assertEquals(2.5f, applied.gestureLongPressSpeed, 0.001f)
         assertFalse(applied.gestureHorizontalScrub)
+        assertEquals(600, applied.gestureLongPressDelayMs)
+        assertEquals(GestureScrubMode.FULL_DURATION.prefValue, applied.gestureScrubMode)
+        assertEquals(2.3f, applied.gestureScrubSensitivity, 0.001f)
+        assertEquals(GestureDoubleTapWindow.RELAXED.windowMs, applied.gestureDoubleTapWindowMs)
+        assertEquals(GestureSpeedBreakoutMode.OFF.prefValue, applied.gestureSpeedBreakoutMode)
+        assertFalse(applied.gesturePersistentPauseHud)
         val reExtracted = extractGlobalCinemaPrefs(applied)
         assertEquals(decoded.gestureHudPosition, reExtracted.gestureHudPosition)
         assertEquals(decoded.gestureDoubleTapPlayPause, reExtracted.gestureDoubleTapPlayPause)
         assertEquals(decoded.gestureLongPressSpeed, reExtracted.gestureLongPressSpeed, 0.001f)
         assertEquals(decoded.gestureHorizontalScrub, reExtracted.gestureHorizontalScrub)
+        assertEquals(decoded.gestureLongPressDelayMs, reExtracted.gestureLongPressDelayMs)
+        assertEquals(decoded.gestureScrubMode, reExtracted.gestureScrubMode)
+        assertEquals(decoded.gestureScrubSensitivity, reExtracted.gestureScrubSensitivity, 0.001f)
+        assertEquals(decoded.gestureDoubleTapWindowMs, reExtracted.gestureDoubleTapWindowMs)
+        assertEquals(decoded.gestureSpeedBreakoutMode, reExtracted.gestureSpeedBreakoutMode)
+        assertEquals(decoded.gesturePersistentPauseHud, reExtracted.gesturePersistentPauseHud)
 
-        // Sanitizer & effective playback speed (allows 3.0x temp boost without mutating 2.5x normal cap)
+        // Sanitizers (including 2.5x option, delay 200..700 step 50, sensitivity 0.5..3.0 step 0.1, window, breakout)
+        assertEquals(listOf(0f, 1.5f, 2.0f, 2.5f, 3.0f), GESTURE_LONG_PRESS_SPEED_OPTIONS)
         assertEquals(0f, sanitizeGestureLongPressSpeed(0f), 0.001f)
         assertEquals(1.5f, sanitizeGestureLongPressSpeed(1.5f), 0.001f)
         assertEquals(2.0f, sanitizeGestureLongPressSpeed(2.0f), 0.001f)
+        assertEquals(2.5f, sanitizeGestureLongPressSpeed(2.5f), 0.001f)
         assertEquals(3.0f, sanitizeGestureLongPressSpeed(3.0f), 0.001f)
         assertEquals(2.0f, sanitizeGestureLongPressSpeed(Float.NaN), 0.001f)
         assertEquals(3.0f, resolveEffectivePlaybackSpeed(1.0f, 3.0f), 0.001f)
+        assertEquals(2.5f, resolveEffectivePlaybackSpeed(1.0f, 2.5f), 0.001f)
         assertEquals(1.25f, resolveEffectivePlaybackSpeed(1.25f, null), 0.001f)
+
+        assertEquals(350, sanitizeGestureLongPressDelayMs(0))
+        assertEquals(200, sanitizeGestureLongPressDelayMs(120))
+        assertEquals(250, sanitizeGestureLongPressDelayMs(230))
+        assertEquals(700, sanitizeGestureLongPressDelayMs(900))
+        assertEquals(1.0f, sanitizeGestureScrubSensitivity(0f), 0.001f)
+        assertEquals(1.0f, sanitizeGestureScrubSensitivity(Float.NaN), 0.001f)
+        assertEquals(0.5f, sanitizeGestureScrubSensitivity(0.2f), 0.001f)
+        assertEquals(1.3f, sanitizeGestureScrubSensitivity(1.26f), 0.001f)
+        assertEquals(3.0f, sanitizeGestureScrubSensitivity(5.0f), 0.001f)
+        assertEquals(180, sanitizeGestureDoubleTapWindowMs(180))
+        assertEquals(230, sanitizeGestureDoubleTapWindowMs(0))
+        assertEquals(320, sanitizeGestureDoubleTapWindowMs(320))
+        assertEquals(GestureSpeedBreakoutMode.STANDARD.prefValue, sanitizeGestureSpeedBreakoutMode(99))
+        assertFalse(
+            hasCustomGestureFeel(
+                longPressDelayMs = 350,
+                scrubMode = GestureScrubMode.ADAPTIVE,
+                scrubSensitivity = 1.0f,
+                doubleTapWindow = GestureDoubleTapWindow.STANDARD,
+                speedBreakoutMode = GestureSpeedBreakoutMode.STANDARD,
+                persistentPauseHud = true,
+            ),
+        )
+        assertTrue(
+            hasCustomGestureFeel(
+                longPressDelayMs = 350,
+                scrubMode = GestureScrubMode.ADAPTIVE,
+                scrubSensitivity = 1.0f,
+                doubleTapWindow = GestureDoubleTapWindow.STANDARD,
+                speedBreakoutMode = GestureSpeedBreakoutMode.STANDARD,
+                persistentPauseHud = false,
+            ),
+        )
 
         // Formatting helpers
         assertEquals("+00:15", formatSpatialScrubDelta(15_000L))
         assertEquals("-00:10", formatSpatialScrubDelta(-10_000L))
         assertEquals("+05:00", formatSpatialScrubDelta(300_000L))
+        assertEquals("+1:00:00", formatSpatialScrubDelta(3_600_000L))
         assertEquals("00:00", formatSpatialScrubDelta(0L))
         assertEquals("关闭", formatGestureSpeedLabel(0f))
         assertEquals("1.5×", formatGestureSpeedLabel(1.5f))
         assertEquals("2.0×", formatGestureSpeedLabel(2.0f))
+        assertEquals("2.5×", formatGestureSpeedLabel(2.5f))
         assertEquals("3.0×", formatGestureSpeedLabel(3.0f))
+        assertEquals("0.35", formatGestureDelaySeconds(350))
+        assertEquals("0.20s", formatGestureLongPressDelayLabel(200))
+        assertEquals("0.60s", formatGestureLongPressDelayLabel(600))
+        assertEquals("1.0×", formatGestureSensitivityLabel(1.0f))
+        assertEquals("2.4×", formatGestureSensitivityLabel(2.4f))
         assertEquals(
-            "双击暂停 · 2.0× 长按 · 水平滑动 · 银幕下方",
-            formatGestureSettingsSummary(GestureHudPosition.BELOW_SCREEN, true, 2.0f, true),
+            "双击暂停 · 2.5× 长按 · 水平滑动 · 银幕下方",
+            formatGestureSettingsSummary(GestureHudPosition.BELOW_SCREEN, true, 2.5f, true),
         )
     }
 
@@ -1564,5 +1807,416 @@ class SpatialScreenGesturesTest {
             assertTrue(mode.label.isNotBlank())
             assertTrue(resolveGestureDemoDisabledLabel(mode).endsWith("已关闭"))
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // 8. Dynamic Feel Tuning (2.5x, Delay, Double-Tap Window, Breakout, Persistent Pause HUD)
+    // -----------------------------------------------------------------------
+
+    @Test
+    fun dynamicLongPressDelayAnd25xSpeedAdjustArmingLockAndMaxTapHold() {
+        // 1. Fast 200ms trigger + 2.5x speed: arming at 90ms, lock at 200ms, maxTapHold = 190ms
+        assertEquals(90L, computeGestureArmingStartMs(200L))
+        assertEquals(190L, computeGestureMaxTapHoldMs(200L))
+
+        val fastCfg = defaultConfig.copy(longPressSpeed = 2.5f, longPressDelayMs = 200L)
+        val fastArbiter = SpatialScreenGestureArbiter()
+        fastArbiter.onDown(1L, GestureInputChannel.SPATIAL_ECS, 1_000L, fastCfg, vodGuards)
+        assertEquals(90L, fastArbiter.nextScheduledTickDelayMs(1_000L))
+        assertTrue(fastArbiter.onTick(1_089L, fastCfg, vodGuards).isEmpty())
+        assertEquals(SpatialGesturePhase.POINTER_DOWN, fastArbiter.phase)
+
+        fastArbiter.onTick(1_090L, fastCfg, vodGuards)
+        assertEquals(SpatialGesturePhase.ARMING, fastArbiter.phase)
+        assertEquals(2.5f, (fastArbiter.hudState as SpatialGestureHudState.Arming).targetSpeed, 0.001f)
+
+        val lockFast = fastArbiter.onTick(1_200L, fastCfg, vodGuards)
+        assertEquals(SpatialGesturePhase.LONG_PRESS_SPEED, fastArbiter.phase)
+        assertEquals(SpatialGestureHudState.TempSpeed(2.5f), fastArbiter.hudState)
+        assertTrue(lockFast.contains(SpatialGestureAction.StartTempSpeed(2.5f)))
+        assertTrue(fastArbiter.onUp(1L, 1_500L).contains(SpatialGestureAction.StopTempSpeed))
+
+        // Tap held 185ms (< 190ms) commits; tap held 195ms (>= 190ms) does not fire tap
+        val tapCfg = fastCfg.copy(doubleTapEnabled = false)
+        val tapArbiter = SpatialScreenGestureArbiter()
+        tapArbiter.onDown(2L, GestureInputChannel.SPATIAL_ECS, 2_000L, tapCfg, vodGuards)
+        assertEquals(listOf(SpatialGestureAction.SingleTap), tapArbiter.onUp(2L, 2_185L))
+        tapArbiter.onDown(3L, GestureInputChannel.SPATIAL_ECS, 3_000L, tapCfg, vodGuards)
+        assertTrue(tapArbiter.onUp(3L, 3_195L).isEmpty())
+
+        // 2. Deliberate 600ms trigger: arming at 258ms, lock at 600ms, maxTapHold = 590ms
+        assertEquals(258L, computeGestureArmingStartMs(600L))
+        assertEquals(590L, computeGestureMaxTapHoldMs(600L))
+
+        val slowCfg = defaultConfig.copy(longPressSpeed = 2.5f, longPressDelayMs = 600L)
+        val slowArbiter = SpatialScreenGestureArbiter()
+        slowArbiter.onDown(4L, GestureInputChannel.SPATIAL_ECS, 0L, slowCfg, vodGuards)
+        assertEquals(258L, slowArbiter.nextScheduledTickDelayMs(0L))
+        slowArbiter.onTick(257L, slowCfg, vodGuards)
+        assertEquals(SpatialGesturePhase.POINTER_DOWN, slowArbiter.phase)
+        slowArbiter.onTick(258L, slowCfg, vodGuards)
+        assertEquals(SpatialGesturePhase.ARMING, slowArbiter.phase)
+        slowArbiter.onTick(599L, slowCfg, vodGuards)
+        assertEquals(SpatialGesturePhase.ARMING, slowArbiter.phase)
+        val lockSlow = slowArbiter.onTick(600L, slowCfg, vodGuards)
+        assertEquals(SpatialGesturePhase.LONG_PRESS_SPEED, slowArbiter.phase)
+        assertTrue(lockSlow.contains(SpatialGestureAction.StartTempSpeed(2.5f)))
+    }
+
+    @Test
+    fun dynamicDoubleTapWindowAdjustsSingleTapLatencyAndDoubleTapAcceptance() {
+        // FAST (180ms): fires SingleTap at 180ms; a second tap at 190ms starts a fresh tap instead of double-tap
+        val fastCfg = defaultConfig.copy(doubleTapWindowMs = GestureDoubleTapWindow.FAST.windowMs.toLong())
+        val fastArbiter = SpatialScreenGestureArbiter()
+        fastArbiter.onDown(1L, GestureInputChannel.SPATIAL_ECS, 0L, fastCfg, vodGuards)
+        assertTrue(fastArbiter.onUp(1L, 50L).isEmpty())
+        assertEquals(180L, fastArbiter.nextScheduledTickDelayMs(50L))
+        assertTrue(fastArbiter.onTick(50L + 179L, fastCfg, vodGuards).isEmpty())
+        assertEquals(listOf(SpatialGestureAction.SingleTap), fastArbiter.onTick(50L + 180L, fastCfg, vodGuards))
+
+        // Second tap at 170ms within 180ms succeeds as DoubleTap
+        fastArbiter.onDown(2L, GestureInputChannel.SPATIAL_ECS, 1_000L, fastCfg, vodGuards)
+        fastArbiter.onUp(2L, 1_040L)
+        fastArbiter.onDown(3L, GestureInputChannel.SPATIAL_ECS, 1_210L, fastCfg, vodGuards)
+        assertEquals(listOf(SpatialGestureAction.DoubleTapTogglePlayPause), fastArbiter.onUp(3L, 1_250L))
+
+        // RELAXED (320ms): stays pending through 319ms, accepts double-tap at 300ms, commits single tap at 320ms
+        val relaxedCfg = defaultConfig.copy(doubleTapWindowMs = GestureDoubleTapWindow.RELAXED.windowMs.toLong())
+        val relaxedArbiter = SpatialScreenGestureArbiter()
+        relaxedArbiter.onDown(10L, GestureInputChannel.SPATIAL_ECS, 2_000L, relaxedCfg, vodGuards)
+        relaxedArbiter.onUp(10L, 2_050L)
+        assertEquals(320L, relaxedArbiter.nextScheduledTickDelayMs(2_050L))
+        assertTrue(relaxedArbiter.onTick(2_050L + 319L, relaxedCfg, vodGuards).isEmpty())
+        assertEquals(listOf(SpatialGestureAction.SingleTap), relaxedArbiter.onTick(2_050L + 320L, relaxedCfg, vodGuards))
+
+        relaxedArbiter.onDown(11L, GestureInputChannel.SPATIAL_ECS, 3_000L, relaxedCfg, vodGuards)
+        relaxedArbiter.onUp(11L, 3_040L)
+        relaxedArbiter.onDown(12L, GestureInputChannel.SPATIAL_ECS, 3_340L, relaxedCfg, vodGuards) // 300ms after UP <= 320ms
+        assertEquals(listOf(SpatialGestureAction.DoubleTapTogglePlayPause), relaxedArbiter.onUp(12L, 3_380L))
+    }
+
+    @Test
+    fun speedBreakoutModesControlOffStandardAndGuardedThresholds() {
+        // 1. OFF: never breaks out of LONG_PRESS_SPEED regardless of horizontal sweep
+        val offCfg = defaultConfig.copy(speedBreakoutMode = GestureSpeedBreakoutMode.OFF)
+        val offArbiter = SpatialScreenGestureArbiter()
+        offArbiter.onDown(1L, GestureInputChannel.SPATIAL_ECS, 0L, offCfg, vodGuards)
+        offArbiter.onTick(350L, offCfg, vodGuards)
+        assertEquals(SpatialGesturePhase.LONG_PRESS_SPEED, offArbiter.phase)
+        assertTrue(offArbiter.onMove(1L, 800L, dxDp = 150f, upwardDp = 0f, offCfg, vodGuards).isEmpty())
+        assertTrue(offArbiter.onMove(1L, 900L, dxDp = -160f, upwardDp = 0f, offCfg, vodGuards).isEmpty())
+        assertEquals(SpatialGesturePhase.LONG_PRESS_SPEED, offArbiter.phase)
+
+        // 2. STANDARD (52dp): 51dp stays locked, 52dp breaks out
+        val stdCfg = defaultConfig.copy(speedBreakoutMode = GestureSpeedBreakoutMode.STANDARD)
+        val stdArbiter = SpatialScreenGestureArbiter()
+        stdArbiter.onDown(2L, GestureInputChannel.SPATIAL_ECS, 0L, stdCfg, vodGuards)
+        stdArbiter.onTick(350L, stdCfg, vodGuards)
+        assertTrue(stdArbiter.onMove(2L, 600L, dxDp = 51f, upwardDp = 0f, stdCfg, vodGuards).isEmpty())
+        assertEquals(SpatialGesturePhase.LONG_PRESS_SPEED, stdArbiter.phase)
+        val stdBreak = stdArbiter.onMove(2L, 660L, dxDp = 52f, upwardDp = 0f, stdCfg, vodGuards)
+        assertEquals(SpatialGesturePhase.HORIZONTAL_SCRUB, stdArbiter.phase)
+        assertTrue(stdBreak.contains(SpatialGestureAction.StopTempSpeed))
+
+        // 3. GUARDED (80dp): 79dp stays locked (even past 52dp), 80dp cleanly breaks out
+        val guardedCfg = defaultConfig.copy(speedBreakoutMode = GestureSpeedBreakoutMode.GUARDED)
+        val guardedArbiter = SpatialScreenGestureArbiter()
+        guardedArbiter.onDown(3L, GestureInputChannel.SPATIAL_ECS, 0L, guardedCfg, vodGuards)
+        guardedArbiter.onTick(350L, guardedCfg, vodGuards)
+        assertTrue(guardedArbiter.onMove(3L, 600L, dxDp = 64f, upwardDp = 0f, guardedCfg, vodGuards).isEmpty())
+        assertTrue(guardedArbiter.onMove(3L, 660L, dxDp = 79f, upwardDp = 0f, guardedCfg, vodGuards).isEmpty())
+        assertEquals(SpatialGesturePhase.LONG_PRESS_SPEED, guardedArbiter.phase)
+        val guardedBreak = guardedArbiter.onMove(3L, 720L, dxDp = 80f, upwardDp = 0f, guardedCfg, vodGuards)
+        assertEquals(SpatialGesturePhase.HORIZONTAL_SCRUB, guardedArbiter.phase)
+        assertTrue(guardedBreak.contains(SpatialGestureAction.StopTempSpeed))
+    }
+
+    @Test
+    fun arbiterRespectsDynamicScrubModeAndSensitivityEndToEnd() {
+        val twoHourGuards = vodGuards.copy(durationMs = 7_200_000L, currentPositionMs = 0L)
+        val cfg =
+            defaultConfig.copy(
+                scrubMode = GestureScrubMode.FULL_DURATION,
+                scrubSensitivity = 2.0f,
+            )
+        val arbiter = SpatialScreenGestureArbiter()
+        arbiter.onDown(1L, GestureInputChannel.SPATIAL_ECS, 0L, cfg, twoHourGuards)
+        // FULL_DURATION @ 2.0x -> 140dp past 18dp deadzone reaches full 2-hour duration
+        arbiter.onMove(1L, 120L, dxDp = GESTURE_DRAG_DEADZONE_DP + 140f, upwardDp = 0f, cfg, twoHourGuards)
+        val hud = arbiter.hudState as SpatialGestureHudState.HorizontalScrub
+        assertEquals(7_200_000L, hud.targetMs)
+        assertEquals(7_200_000L, hud.deltaMs)
+        assertEquals(
+            listOf(SpatialGestureAction.CommitSeek(targetMs = 7_200_000L, deltaMs = 7_200_000L)),
+            arbiter.onUp(1L, 200L),
+        )
+    }
+
+    @Test
+    fun aboveScreenGestureHudNeverFallsBackBelowWhenBottomBarHides() {
+        val fitted = computeFittedVideoRect(1600f, 900f, 16f / 9f)
+        val offsets = computePlayerAugmentOffsets(1600f, 900f, fitted)
+
+        for (barVisible in listOf(true, false)) {
+            val clean =
+                resolveGestureHudPlacement(
+                    preferredPosition = GestureHudPosition.ABOVE_SCREEN,
+                    augmentOffsets = offsets,
+                    bottomBarVisible = barVisible,
+                    showAboveScreenDanmaku = false,
+                )
+            assertEquals(GestureHudAnchor.ABOVE_SCREEN, clean.anchor)
+            assertEquals(offsets.topDanmakuOffsetY, clean.offsetYDp, 0.01f)
+            assertEquals(24f, clean.zOffsetDp, 0.01f)
+            assertEquals(GestureHudAvoidance.NONE, clean.avoidance)
+
+            val overDanmaku =
+                resolveGestureHudPlacement(
+                    preferredPosition = GestureHudPosition.ABOVE_SCREEN,
+                    augmentOffsets = offsets,
+                    bottomBarVisible = barVisible,
+                    showAboveScreenDanmaku = true,
+                    aboveDanmakuStripHeightDp = 198f,
+                    dmDepthDp = 8f,
+                    dmTiltDeg = 15f,
+                )
+            assertEquals(GestureHudAnchor.ABOVE_SCREEN, overDanmaku.anchor)
+            assertEquals(offsets.topDanmakuOffsetY - 198f - 12f, overDanmaku.offsetYDp, 0.01f)
+            assertEquals(GestureHudAvoidance.LIFTED_OVER_ABOVE_DANMAKU, overDanmaku.avoidance)
+        }
+    }
+
+    @Test
+    fun resolveEffectiveGestureHudStateCoversFullPersistentPauseMatrix() {
+        val persistentPaused = SpatialGestureHudState.PlayPauseToggle(playing = false, seq = 0)
+
+        // 1. Toggle ON + paused + bottom bar hidden + clean state -> shows persistent "已暂停"
+        assertEquals(
+            persistentPaused,
+            resolveEffectiveGestureHudState(
+                rawHudState = SpatialGestureHudState.Hidden,
+                persistentPauseHudEnabled = true,
+                isPlaying = false,
+                bottomBarVisuallyOpen = false,
+                hasBlockingOverlay = false,
+                hasError = false,
+                isBuffering = false,
+                isLocked = false,
+            ),
+        )
+
+        // 2. Toggle OFF -> stays Hidden even when paused with bottom bar hidden
+        assertEquals(
+            SpatialGestureHudState.Hidden,
+            resolveEffectiveGestureHudState(
+                rawHudState = SpatialGestureHudState.Hidden,
+                persistentPauseHudEnabled = false,
+                isPlaying = false,
+                bottomBarVisuallyOpen = false,
+                hasBlockingOverlay = false,
+                hasError = false,
+                isBuffering = false,
+                isLocked = false,
+            ),
+        )
+
+        // 3. Actively playing -> never shows persistent pause
+        assertEquals(
+            SpatialGestureHudState.Hidden,
+            resolveEffectiveGestureHudState(
+                rawHudState = SpatialGestureHudState.Hidden,
+                persistentPauseHudEnabled = true,
+                isPlaying = true,
+                bottomBarVisuallyOpen = false,
+                hasBlockingOverlay = false,
+                hasError = false,
+                isBuffering = false,
+                isLocked = false,
+            ),
+        )
+
+        // 4. Bottom bar open -> immediately hides BOTH persistent and transient PlayPauseToggle(playing = false)
+        assertEquals(
+            SpatialGestureHudState.Hidden,
+            resolveEffectiveGestureHudState(
+                rawHudState = SpatialGestureHudState.Hidden,
+                persistentPauseHudEnabled = true,
+                isPlaying = false,
+                bottomBarVisuallyOpen = true,
+                hasBlockingOverlay = false,
+                hasError = false,
+                isBuffering = false,
+                isLocked = false,
+            ),
+        )
+        assertEquals(
+            SpatialGestureHudState.Hidden,
+            resolveEffectiveGestureHudState(
+                rawHudState = SpatialGestureHudState.PlayPauseToggle(playing = false, seq = 7),
+                persistentPauseHudEnabled = true,
+                isPlaying = false,
+                bottomBarVisuallyOpen = true,
+                hasBlockingOverlay = false,
+                hasError = false,
+                isBuffering = false,
+                isLocked = false,
+            ),
+        )
+
+        // 5. Blocking overlay / error / buffering / screen lock suppress persistent pause HUD
+        assertEquals(
+            SpatialGestureHudState.Hidden,
+            resolveEffectiveGestureHudState(
+                rawHudState = SpatialGestureHudState.Hidden,
+                persistentPauseHudEnabled = true,
+                isPlaying = false,
+                bottomBarVisuallyOpen = false,
+                hasBlockingOverlay = true,
+                hasError = false,
+                isBuffering = false,
+                isLocked = false,
+            ),
+        )
+        assertEquals(
+            SpatialGestureHudState.Hidden,
+            resolveEffectiveGestureHudState(
+                rawHudState = SpatialGestureHudState.Hidden,
+                persistentPauseHudEnabled = true,
+                isPlaying = false,
+                bottomBarVisuallyOpen = false,
+                hasBlockingOverlay = false,
+                hasError = true,
+                isBuffering = false,
+                isLocked = false,
+            ),
+        )
+        assertEquals(
+            SpatialGestureHudState.Hidden,
+            resolveEffectiveGestureHudState(
+                rawHudState = SpatialGestureHudState.Hidden,
+                persistentPauseHudEnabled = true,
+                isPlaying = false,
+                bottomBarVisuallyOpen = false,
+                hasBlockingOverlay = false,
+                hasError = false,
+                isBuffering = true,
+                isLocked = false,
+            ),
+        )
+        assertEquals(
+            SpatialGestureHudState.Hidden,
+            resolveEffectiveGestureHudState(
+                rawHudState = SpatialGestureHudState.Hidden,
+                persistentPauseHudEnabled = true,
+                isPlaying = false,
+                bottomBarVisuallyOpen = false,
+                hasBlockingOverlay = false,
+                hasError = false,
+                isBuffering = false,
+                isLocked = true,
+            ),
+        )
+
+        // 6. Active gestures while paused take strict priority (scrub / arming / speed / interrupted / resume)
+        val scrubState =
+            SpatialGestureHudState.HorizontalScrub(
+                originMs = 60_000L,
+                targetMs = 95_000L,
+                durationMs = 3_600_000L,
+                deltaMs = 35_000L,
+                isCancelZone = false,
+            )
+        assertEquals(
+            scrubState,
+            resolveEffectiveGestureHudState(
+                rawHudState = scrubState,
+                persistentPauseHudEnabled = true,
+                isPlaying = false,
+                bottomBarVisuallyOpen = false,
+                hasBlockingOverlay = false,
+                hasError = false,
+                isBuffering = false,
+                isLocked = false,
+            ),
+        )
+        val resumeState = SpatialGestureHudState.PlayPauseToggle(playing = true, seq = 9)
+        assertEquals(
+            resumeState,
+            resolveEffectiveGestureHudState(
+                rawHudState = resumeState,
+                persistentPauseHudEnabled = true,
+                isPlaying = true,
+                bottomBarVisuallyOpen = true,
+                hasBlockingOverlay = false,
+                hasError = false,
+                isBuffering = false,
+                isLocked = false,
+            ),
+        )
+        val tempSpeed = SpatialGestureHudState.TempSpeed(2.5f)
+        assertEquals(
+            tempSpeed,
+            resolveEffectiveGestureHudState(
+                rawHudState = tempSpeed,
+                persistentPauseHudEnabled = true,
+                isPlaying = true,
+                bottomBarVisuallyOpen = true,
+                hasBlockingOverlay = false,
+                hasError = false,
+                isBuffering = false,
+                isLocked = false,
+            ),
+        )
+        val interrupted = SpatialGestureHudState.Interrupted(seq = 3)
+        assertEquals(
+            interrupted,
+            resolveEffectiveGestureHudState(
+                rawHudState = interrupted,
+                persistentPauseHudEnabled = true,
+                isPlaying = false,
+                bottomBarVisuallyOpen = true,
+                hasBlockingOverlay = false,
+                hasError = false,
+                isBuffering = false,
+                isLocked = false,
+            ),
+        )
+    }
+
+    @Test
+    fun gestureDemoFrame_respondsLiveToFeelSettingsAndPersistentPause() {
+        // 1. 2.5x speed renders cleanly in LONG_PRESS demo
+        val boost25 = evaluateGestureDemoFrame(GestureDemoMode.LONG_PRESS, 0.55f, longPressSpeed = 2.5f)
+        assertEquals(GestureDemoCapsuleKind.SPEED_ACTIVE, boost25.capsuleKind)
+        assertEquals("2.5× 倍速中", boost25.capsuleText)
+        assertEquals(2.5f, boost25.screenMotionSpeed, 0.001f)
+
+        // 2. Dynamic longPressDelayMs scales arming duration (200ms locks earlier than 350ms, 600ms later)
+        val fastAt30 = evaluateGestureDemoFrame(GestureDemoMode.LONG_PRESS, 0.30f, longPressDelayMs = 200)
+        val stdAt30 = evaluateGestureDemoFrame(GestureDemoMode.LONG_PRESS, 0.30f, longPressDelayMs = 350)
+        val slowAt42 = evaluateGestureDemoFrame(GestureDemoMode.LONG_PRESS, 0.42f, longPressDelayMs = 600)
+        val stdAt42 = evaluateGestureDemoFrame(GestureDemoMode.LONG_PRESS, 0.42f, longPressDelayMs = 350)
+        assertEquals(GestureDemoCapsuleKind.SPEED_ACTIVE, fastAt30.capsuleKind)
+        assertEquals(GestureDemoCapsuleKind.SPEED_ARMING, stdAt30.capsuleKind)
+        assertEquals(GestureDemoCapsuleKind.SPEED_ARMING, slowAt42.capsuleKind)
+        assertEquals(GestureDemoCapsuleKind.SPEED_ACTIVE, stdAt42.capsuleKind)
+
+        // 3. HORIZONTAL_SCRUB demo responds live to scrubMode & scrubSensitivity
+        val adp05 = evaluateGestureDemoFrame(GestureDemoMode.HORIZONTAL_SCRUB, 0.66f, scrubMode = GestureScrubMode.ADAPTIVE, scrubSensitivity = 0.5f)
+        val adp10 = evaluateGestureDemoFrame(GestureDemoMode.HORIZONTAL_SCRUB, 0.66f, scrubMode = GestureScrubMode.ADAPTIVE, scrubSensitivity = 1.0f)
+        val adp25 = evaluateGestureDemoFrame(GestureDemoMode.HORIZONTAL_SCRUB, 0.66f, scrubMode = GestureScrubMode.ADAPTIVE, scrubSensitivity = 2.5f)
+        val full10 = evaluateGestureDemoFrame(GestureDemoMode.HORIZONTAL_SCRUB, 0.66f, scrubMode = GestureScrubMode.FULL_DURATION, scrubSensitivity = 1.0f)
+        assertTrue(adp05.scrubDeltaMs < adp10.scrubDeltaMs)
+        assertTrue(adp10.scrubDeltaMs < adp25.scrubDeltaMs)
+        assertTrue(full10.scrubDeltaMs > adp10.scrubDeltaMs)
+        assertTrue(adp25.scrubTargetFraction > adp10.scrubTargetFraction)
+
+        // 4. DOUBLE_TAP demo reflects persistentPauseHud ON (stays visible late in pause) vs OFF (fades midway)
+        val latePausePersistent = evaluateGestureDemoFrame(GestureDemoMode.DOUBLE_TAP, 0.58f, persistentPauseHud = true)
+        val latePauseTransient = evaluateGestureDemoFrame(GestureDemoMode.DOUBLE_TAP, 0.58f, persistentPauseHud = false)
+        assertEquals(GestureDemoCapsuleKind.PAUSED, latePausePersistent.capsuleKind)
+        assertEquals(1f, latePausePersistent.capsuleAlpha, 0.001f)
+        assertEquals(GestureDemoCapsuleKind.NONE, latePauseTransient.capsuleKind)
+        assertEquals(0f, latePauseTransient.capsuleAlpha, 0.001f)
     }
 }

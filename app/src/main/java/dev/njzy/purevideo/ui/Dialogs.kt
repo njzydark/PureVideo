@@ -407,6 +407,7 @@ internal fun Dialogs(l: Library, local: () -> Unit, discovery: LanDiscoverySessi
             when (what) {
                 "检查更新" -> 512.dp
                 "媒体库管理" -> 520.dp
+                "银幕快捷手势" -> 488.dp
                 else -> 468.dp
             },
         onBack = if (l.canPopModal) ({ l.popModal() }) else null,
@@ -424,10 +425,15 @@ internal fun Dialogs(l: Library, local: () -> Unit, discovery: LanDiscoverySessi
                 null
             },
     ) {
+        val sheetScrollState = rememberScrollState()
+        LaunchedEffect(what) { sheetScrollState.scrollTo(0) }
+        if (what == "银幕快捷手势") {
+            SpatialScreenGesturesSettingsContent(l)
+        } else {
         Column(
             Modifier.fillMaxWidth()
                 .heightIn(max = 620.dp)
-                .verticalScroll(rememberScrollState()),
+                .verticalScroll(sheetScrollState),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             if (l.error != "") {
@@ -927,10 +933,6 @@ internal fun Dialogs(l: Library, local: () -> Unit, discovery: LanDiscoverySessi
                         EmbyLibraryManagerSheetContent(l)
                     }
 
-                    "银幕快捷手势" -> {
-                        SpatialScreenGesturesSettingsContent(l)
-                    }
-
                     "移除来源" -> {
                         PVText(
                             "移除后将清除 ${l.s.name} 的连接配置与本地播放历史索引。",
@@ -1194,6 +1196,7 @@ internal fun Dialogs(l: Library, local: () -> Unit, discovery: LanDiscoverySessi
                     )
                 }
             }
+        }
         }
     }
 }
@@ -1553,12 +1556,22 @@ internal fun embyCollectionTypeLabel(collectionType: String): String =
 @Composable
 private fun SpatialScreenGesturesSettingsContent(l: Library) {
     var demoMode by remember { mutableStateOf(GestureDemoMode.DOUBLE_TAP) }
+    val feelScrollState = rememberScrollState()
+    val hasCustomFeel =
+        hasCustomGestureFeel(
+            longPressDelayMs = l.gestureLongPressDelayMs,
+            scrubMode = l.gestureScrubMode,
+            scrubSensitivity = l.gestureScrubSensitivity,
+            doubleTapWindow = l.gestureDoubleTapWindow,
+            speedBreakoutMode = l.gestureSpeedBreakoutMode,
+            persistentPauseHud = l.gesturePersistentPauseHud,
+        )
 
     Column(
-        Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(11.dp),
+        Modifier.fillMaxWidth().heightIn(max = 620.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        // 0. Apple / visionOS 风格纯矢量实时「迷你影院手势演示窗」
+        // 0. 顶部固定纯矢量实时「迷你影院手势演示窗」——滚动调节「手感微调」时实时联动可见
         SpatialGestureSettingsDemo(
             mode = demoMode,
             onSelectMode = { demoMode = it },
@@ -1566,76 +1579,267 @@ private fun SpatialScreenGesturesSettingsContent(l: Library) {
             doubleTapEnabled = l.gestureDoubleTapPlayPause,
             longPressSpeed = l.gestureLongPressSpeed,
             horizontalScrubEnabled = l.gestureHorizontalScrub,
+            longPressDelayMs = l.gestureLongPressDelayMs,
+            scrubMode = l.gestureScrubMode,
+            scrubSensitivity = l.gestureScrubSensitivity,
+            persistentPauseHud = l.gesturePersistentPauseHud,
         )
 
-        // 1. 反馈胶囊位置
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            ObsidianSectionHeader("反馈胶囊位置")
-            val posOptions = GestureHudPosition.entries
-            ObsidianSegmentedControl(
-                options = posOptions.map { it.label },
-                selectedIndex = posOptions.indexOf(l.gestureHudPosition).coerceAtLeast(0),
-                onSelect = { idx -> l.updateGestureHudPosition(posOptions[idx]) },
-            )
-        }
-
         HairlineHorizontalDivider()
 
-        // 2. 双击银幕
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            ObsidianSectionHeader("双击银幕")
-            ObsidianSegmentedControl(
-                options = listOf("暂停 / 播放", "关闭"),
-                selectedIndex = if (l.gestureDoubleTapPlayPause) 0 else 1,
-                onSelect = { idx ->
+        Column(
+            Modifier.fillMaxWidth()
+                .weight(1f, fill = false)
+                .verticalScroll(feelScrollState)
+                .padding(bottom = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(11.dp),
+        ) {
+            // 1. 反馈胶囊位置 & 暂停常驻提示
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                ObsidianSectionHeader("反馈胶囊位置")
+                val posOptions = GestureHudPosition.entries
+                ObsidianSegmentedControl(
+                    options = posOptions.map { it.label },
+                    selectedIndex = posOptions.indexOf(l.gestureHudPosition).coerceAtLeast(0),
+                    onSelect = { idx -> l.updateGestureHudPosition(posOptions[idx]) },
+                )
+                SettingToggleRow(
+                    title = "暂停常驻提示",
+                    subtitle = "控制栏隐藏且暂停时常驻显示「已暂停」，控制栏出现自动消失",
+                    checked = l.gesturePersistentPauseHud,
+                ) { enabled ->
                     demoMode = GestureDemoMode.DOUBLE_TAP
-                    l.updateGestureDoubleTapPlayPause(idx == 0)
-                },
-            )
-            PVText(
-                "关闭后单击底栏零延迟弹出",
-                style = PicoTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
-                color = PVColors.textTertiary,
-                maxLines = 2,
-            )
-        }
+                    l.updateGesturePersistentPauseHud(enabled)
+                }
+            }
 
-        HairlineHorizontalDivider()
+            HairlineHorizontalDivider()
 
-        // 3. 长按临时倍速
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            ObsidianSectionHeader("长按临时倍速")
-            val speedOptions = GESTURE_LONG_PRESS_SPEED_OPTIONS
-            val curSpeed = sanitizeGestureLongPressSpeed(l.gestureLongPressSpeed)
-            val selectedSpeedIdx =
-                speedOptions.indexOfFirst { kotlin.math.abs(it - curSpeed) < 0.05f }
-                    .coerceAtLeast(0)
-            ObsidianSegmentedControl(
-                options = speedOptions.map { formatGestureSpeedLabel(it) },
-                selectedIndex = selectedSpeedIdx,
-                onSelect = { idx ->
+            // 2. 双击银幕
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                ObsidianSectionHeader("双击银幕")
+                ObsidianSegmentedControl(
+                    options = listOf("暂停 / 播放", "关闭"),
+                    selectedIndex = if (l.gestureDoubleTapPlayPause) 0 else 1,
+                    onSelect = { idx ->
+                        demoMode = GestureDemoMode.DOUBLE_TAP
+                        l.updateGestureDoubleTapPlayPause(idx == 0)
+                    },
+                )
+                PVText(
+                    "关闭后单击底栏零延迟弹出",
+                    style = PicoTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
+                    color = PVColors.textTertiary,
+                    maxLines = 2,
+                )
+            }
+
+            HairlineHorizontalDivider()
+
+            // 3. 长按临时倍速（5 档：关闭 / 1.5× / 2.0× / 2.5× / 3.0×）
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                ObsidianSectionHeader("长按临时倍速")
+                val speedOptions = GESTURE_LONG_PRESS_SPEED_OPTIONS
+                val curSpeed = sanitizeGestureLongPressSpeed(l.gestureLongPressSpeed)
+                val selectedSpeedIdx =
+                    speedOptions.indexOfFirst { kotlin.math.abs(it - curSpeed) < 0.05f }
+                        .coerceAtLeast(0)
+                ObsidianSegmentedControl(
+                    options = speedOptions.map { formatGestureSpeedLabel(it) },
+                    selectedIndex = selectedSpeedIdx,
+                    onSelect = { idx ->
+                        demoMode = GestureDemoMode.LONG_PRESS
+                        l.updateGestureLongPressSpeed(speedOptions[idx])
+                    },
+                )
+                PVText(
+                    "注视银幕捏住不动 ${formatGestureDelaySeconds(l.gestureLongPressDelayMs)} 秒加速，松手恢复",
+                    style = PicoTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
+                    color = PVColors.textTertiary,
+                    maxLines = 2,
+                )
+            }
+
+            HairlineHorizontalDivider()
+
+            // 4. 水平滑动调进度
+            SettingToggleRow(
+                title = "水平滑动调进度",
+                subtitle = "捏住左右滑预览，支持拖至片头片尾，松手跳转、上抬取消",
+                checked = l.gestureHorizontalScrub,
+            ) { enabled ->
+                demoMode = GestureDemoMode.HORIZONTAL_SCRUB
+                l.updateGestureHorizontalScrub(enabled)
+            }
+
+            HairlineHorizontalDivider()
+
+            // 5. 手感微调分区
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                ObsidianSectionHeader("手感微调")
+
+                // 5.1 长按触发时间（0.20s ~ 0.70s，步进 0.05s）
+                SettingSliderRow(
+                    label = "长按触发时间",
+                    valueText = formatGestureLongPressDelayLabel(l.gestureLongPressDelayMs),
+                    value = l.gestureLongPressDelayMs / 1000f,
+                    range =
+                        (MIN_GESTURE_LONG_PRESS_DELAY_MS / 1000f)..(MAX_GESTURE_LONG_PRESS_DELAY_MS / 1000f),
+                ) { rawSec ->
                     demoMode = GestureDemoMode.LONG_PRESS
-                    l.updateGestureLongPressSpeed(speedOptions[idx])
-                },
-            )
-            PVText(
-                "注视银幕捏住不动 0.35 秒加速，松手恢复",
-                style = PicoTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
-                color = PVColors.textTertiary,
-                maxLines = 2,
-            )
-        }
+                    l.updateGestureLongPressDelayMs(kotlin.math.round(rawSec * 1000f).toInt())
+                }
 
-        HairlineHorizontalDivider()
+                // 5.2 滑动映射方式（自适应变速 / 全片比例）
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    PVText(
+                        "滑动映射方式",
+                        style =
+                            PicoTheme.typography.bodyMedium.copy(
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Medium,
+                            ),
+                        color = PVColors.textPrimary.copy(alpha = 0.88f),
+                    )
+                    val scrubModes = GestureScrubMode.entries
+                    ObsidianSegmentedControl(
+                        options = scrubModes.map { it.label },
+                        selectedIndex = scrubModes.indexOf(l.gestureScrubMode).coerceAtLeast(0),
+                        onSelect = { idx ->
+                            demoMode = GestureDemoMode.HORIZONTAL_SCRUB
+                            l.updateGestureScrubMode(scrubModes[idx])
+                        },
+                    )
+                    PVText(
+                        formatGestureScrubModeDescription(l.gestureScrubMode),
+                        style = PicoTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
+                        color = PVColors.textTertiary,
+                        maxLines = 1,
+                    )
+                }
 
-        // 4. 水平滑动调进度
-        SettingToggleRow(
-            title = "水平滑动调进度",
-            subtitle = "注视银幕捏住左右轻滑预览，松手跳转，上抬取消",
-            checked = l.gestureHorizontalScrub,
-        ) { enabled ->
-            demoMode = GestureDemoMode.HORIZONTAL_SCRUB
-            l.updateGestureHorizontalScrub(enabled)
+                // 5.3 滑动灵敏度（0.5× ~ 3.0×，步进 0.1×）
+                SettingSliderRow(
+                    label = "滑动灵敏度",
+                    valueText = formatGestureSensitivityLabel(l.gestureScrubSensitivity),
+                    value = l.gestureScrubSensitivity,
+                    range = MIN_GESTURE_SCRUB_SENSITIVITY..MAX_GESTURE_SCRUB_SENSITIVITY,
+                ) { rawSens ->
+                    demoMode = GestureDemoMode.HORIZONTAL_SCRUB
+                    l.updateGestureScrubSensitivity(rawSens)
+                }
+
+                // 5.4 双击判定窗口（敏捷 0.18s / 标准 0.23s / 宽松 0.32s）
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    PVText(
+                        "双击判定窗口",
+                        style =
+                            PicoTheme.typography.bodyMedium.copy(
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Medium,
+                            ),
+                        color = PVColors.textPrimary.copy(alpha = 0.88f),
+                    )
+                    val dtWindows = GestureDoubleTapWindow.entries
+                    ObsidianSegmentedControl(
+                        options = dtWindows.map { it.label },
+                        selectedIndex = dtWindows.indexOf(l.gestureDoubleTapWindow).coerceAtLeast(0),
+                        onSelect = { idx ->
+                            demoMode = GestureDemoMode.DOUBLE_TAP
+                            l.updateGestureDoubleTapWindow(dtWindows[idx])
+                        },
+                    )
+                }
+
+                // 5.5 倍速中横滑切进度（关闭 / 标准 / 防误触）
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    PVText(
+                        "倍速中横滑切进度",
+                        style =
+                            PicoTheme.typography.bodyMedium.copy(
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Medium,
+                            ),
+                        color = PVColors.textPrimary.copy(alpha = 0.88f),
+                    )
+                    val breakoutModes = GestureSpeedBreakoutMode.entries
+                    ObsidianSegmentedControl(
+                        options = breakoutModes.map { it.label },
+                        selectedIndex =
+                            breakoutModes.indexOf(l.gestureSpeedBreakoutMode).coerceAtLeast(0),
+                        onSelect = { idx ->
+                            l.updateGestureSpeedBreakoutMode(breakoutModes[idx])
+                        },
+                    )
+                }
+
+                // 5.6 底部紧凑行：恢复默认手感轻量按钮（仅在偏离默认时高亮可点）
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    PVText(
+                        if (hasCustomFeel) "已自定义手感参数，实时生效" else "当前使用默认推荐手感",
+                        style = PicoTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
+                        color = PVColors.textTertiary,
+                        maxLines = 1,
+                    )
+                    val resetShape = CircleShape
+                    val resetHoverGroup = remember { SpatialHoverEffectGroup.obtain() }
+                    Box(
+                        modifier =
+                            if (hasCustomFeel) {
+                                Modifier.spatialHoverEffectGroup(resetHoverGroup)
+                                    .clip(resetShape)
+                                    .silentClick("恢复默认手感") { l.resetGestureFeelDefaults() }
+                            } else {
+                                Modifier.clip(resetShape)
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            Modifier.matchParentSize()
+                                .clip(resetShape)
+                                .background(
+                                    if (hasCustomFeel) PVColors.accent.copy(alpha = 0.16f)
+                                    else Color.White.copy(alpha = 0.04f)
+                                )
+                                .border(
+                                    0.75.dp,
+                                    if (hasCustomFeel) PVColors.accent.copy(alpha = 0.42f)
+                                    else Color.White.copy(alpha = 0.08f),
+                                    resetShape,
+                                )
+                        )
+                        if (hasCustomFeel) {
+                            Box(
+                                Modifier.matchParentSize()
+                                    .spatialHoverEffect {
+                                        animation(tween(durationMillis = 135, easing = FastOutSlowInEasing)) {
+                                            alpha(if (it.isActive) 1f else 0f)
+                                        }
+                                    }
+                                    .clip(resetShape)
+                                    .background(PVColors.accent.copy(alpha = 0.18f))
+                                    .border(0.75.dp, PVColors.accent.copy(alpha = 0.65f), resetShape)
+                            )
+                        }
+                        PVText(
+                            "恢复默认手感",
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            style =
+                                PicoTheme.typography.labelMedium.copy(
+                                    fontSize = 12.sp,
+                                    fontWeight = if (hasCustomFeel) FontWeight.SemiBold else FontWeight.Medium,
+                                ),
+                            color =
+                                if (hasCustomFeel) PVColors.accent
+                                else Color.White.copy(alpha = 0.34f),
+                        )
+                    }
+                }
+            }
         }
     }
 }

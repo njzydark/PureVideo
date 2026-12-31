@@ -335,7 +335,6 @@ enum class GestureHudAnchor {
 enum class GestureHudAvoidance {
     NONE,
     SHIFTED_ABOVE_BOTTOM_BAR,
-    REROUTED_BELOW_ABOVE_DANMAKU,
     LIFTED_OVER_ABOVE_DANMAKU,
     ELEVATED_OVER_ON_SCREEN_DANMAKU,
 }
@@ -403,16 +402,9 @@ fun resolveGestureHudPlacement(
                     zOffsetDp = 24f,
                     avoidance = GestureHudAvoidance.NONE,
                 )
-            } else if (!bottomBarVisible) {
-                // Smart avoidance: drop gracefully below screen so viewer doesn't crane neck over 5 rows of danmaku
-                GestureHudPlacement(
-                    anchor = GestureHudAnchor.BELOW_SCREEN,
-                    offsetYDp = augmentOffsets.bottomBarOffsetY,
-                    zOffsetDp = 28f,
-                    avoidance = GestureHudAvoidance.REROUTED_BELOW_ABOVE_DANMAKU,
-                )
             } else {
-                // Both above-screen danmaku & bottom bar visible: lift above danmaku strip + forward Z clearance
+                // Honor user's ABOVE_SCREEN preference regardless of bottomBarVisible:
+                // always lift above the top danmaku strip with forward Z tilt clearance.
                 val tiltForwardZ =
                     (safeStripH * sin(safeTiltDeg.toDouble() * PI / 180.0)).toFloat().coerceAtLeast(0f)
                 val clearedZ = safeDmDepth + tiltForwardZ + 12f

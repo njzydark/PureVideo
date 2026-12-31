@@ -763,6 +763,11 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
             doubleTapEnabled = p.gestureDoubleTapPlayPause,
             longPressSpeed = p.gestureLongPressSpeed,
             horizontalScrubEnabled = p.gestureHorizontalScrub,
+            longPressDelayMs = p.gestureLongPressDelayMs.toLong(),
+            scrubMode = GestureScrubMode.fromPref(p.gestureScrubMode),
+            scrubSensitivity = p.gestureScrubSensitivity,
+            doubleTapWindowMs = p.gestureDoubleTapWindowMs.toLong(),
+            speedBreakoutMode = GestureSpeedBreakoutMode.fromPref(p.gestureSpeedBreakoutMode),
         )
 
     fun currentGestureGuards(): SpatialGestureGuards {
@@ -2867,10 +2872,21 @@ fun Cinema(l: Library, t: PlaybackTarget) {
         l.gestureDoubleTapPlayPause,
         l.gestureLongPressSpeed,
         l.gestureHorizontalScrub,
+        l.gestureLongPressDelayMs,
+        l.gestureScrubMode,
+        l.gestureScrubSensitivity,
+        l.gestureDoubleTapWindow,
+        l.gestureSpeedBreakoutMode,
+        l.gesturePersistentPauseHud,
     ) {
         val placementId = l.browseWindowPlacement.id
         val hudPosPref = l.gestureHudPosition.prefValue
         val longPressSpd = sanitizeGestureLongPressSpeed(l.gestureLongPressSpeed)
+        val longPressDelay = sanitizeGestureLongPressDelayMs(l.gestureLongPressDelayMs)
+        val scrubModePref = l.gestureScrubMode.prefValue
+        val scrubSens = sanitizeGestureScrubSensitivity(l.gestureScrubSensitivity)
+        val doubleTapWinMs = l.gestureDoubleTapWindow.windowMs
+        val breakoutPref = l.gestureSpeedBreakoutMode.prefValue
         if (
             a.p.autoPauseOnDoff != l.autoPauseOnDoff ||
                 a.p.separateCinemaWindow != l.separateCinemaWindow ||
@@ -2878,7 +2894,13 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                 a.p.gestureHudPosition != hudPosPref ||
                 a.p.gestureDoubleTapPlayPause != l.gestureDoubleTapPlayPause ||
                 kotlin.math.abs(a.p.gestureLongPressSpeed - longPressSpd) > 0.01f ||
-                a.p.gestureHorizontalScrub != l.gestureHorizontalScrub
+                a.p.gestureHorizontalScrub != l.gestureHorizontalScrub ||
+                a.p.gestureLongPressDelayMs != longPressDelay ||
+                a.p.gestureScrubMode != scrubModePref ||
+                kotlin.math.abs(a.p.gestureScrubSensitivity - scrubSens) > 0.01f ||
+                a.p.gestureDoubleTapWindowMs != doubleTapWinMs ||
+                a.p.gestureSpeedBreakoutMode != breakoutPref ||
+                a.p.gesturePersistentPauseHud != l.gesturePersistentPauseHud
         ) {
             a.p =
                 a.p.copy(
@@ -2889,6 +2911,12 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                     gestureDoubleTapPlayPause = l.gestureDoubleTapPlayPause,
                     gestureLongPressSpeed = longPressSpd,
                     gestureHorizontalScrub = l.gestureHorizontalScrub,
+                    gestureLongPressDelayMs = longPressDelay,
+                    gestureScrubMode = scrubModePref,
+                    gestureScrubSensitivity = scrubSens,
+                    gestureDoubleTapWindowMs = doubleTapWinMs,
+                    gestureSpeedBreakoutMode = breakoutPref,
+                    gesturePersistentPauseHud = l.gesturePersistentPauseHud,
                 )
         }
     }
@@ -3883,8 +3911,30 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                         .graphicsLayer { alpha = bufferingHudAlpha },
             )
         }
+        val bottomBarVisuallyOpen =
+            (a.visible && !a.barIdle) ||
+                hasBlockingPlayerDrawer(a.panel, a.leftPanel, a.isPersistentBiliDualWings) ||
+                a.hasBottomPopoverOpen
+        val hasBlockingGestureOverlay =
+            hasBlockingPlayerDrawer(a.panel, a.leftPanel, a.isPersistentBiliDualWings) ||
+                a.hasBottomPopoverOpen ||
+                a.activePopover != BottomPopover.NONE ||
+                a.autoNextCountdownSec > 0 ||
+                a.biliCoinPickerOpen ||
+                a.biliFavSheetOpen
+        val effectiveGestureHudState =
+            resolveEffectiveGestureHudState(
+                rawHudState = a.gestureHudState,
+                persistentPauseHudEnabled = a.p.gesturePersistentPauseHud,
+                isPlaying = a.playing,
+                bottomBarVisuallyOpen = bottomBarVisuallyOpen,
+                hasBlockingOverlay = hasBlockingGestureOverlay,
+                hasError = a.error.isNotEmpty(),
+                isBuffering = a.loading || a.bufferingHudVisible,
+                isLocked = a.locked,
+            )
         val suppressCenterShortcutHud =
-            a.gestureHudState !is SpatialGestureHudState.Hidden &&
+            effectiveGestureHudState !is SpatialGestureHudState.Hidden &&
                 preferredGestureHudPos == GestureHudPosition.CENTER_SCREEN
         if (a.skip != 0L) {
             ObsidianSkipCapsule(
@@ -3949,10 +3999,6 @@ fun Cinema(l: Library, t: PlaybackTarget) {
             else 0f
         val dmDepthDp = resolveDanmakuZOffsetDp(a.p.dmDepth)
         val dmTiltDeg = resolveDanmakuTiltDeg(a.p.dmTilt)
-        val bottomBarVisuallyOpen =
-            (a.visible && !a.barIdle) ||
-                hasBlockingPlayerDrawer(a.panel, a.leftPanel, a.isPersistentBiliDualWings) ||
-                a.hasBottomPopoverOpen
         val gestureHudPlacement =
             resolveGestureHudPlacement(
                 preferredPosition = preferredGestureHudPos,
@@ -3966,7 +4012,7 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                 dmTiltDeg = dmTiltDeg,
             )
         SpatialGestureHudOverlay(
-            hudState = a.gestureHudState,
+            hudState = effectiveGestureHudState,
             placement = gestureHudPlacement,
         )
         if (showAboveScreenDanmaku) {
