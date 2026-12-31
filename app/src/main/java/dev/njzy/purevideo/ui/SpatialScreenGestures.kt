@@ -20,13 +20,13 @@ const val GESTURE_LONG_PRESS_LOCK_MS = 350L
 const val GESTURE_MAX_TAP_HOLD_MS = 340L
 const val GESTURE_POST_ACTION_COOLDOWN_MS = 200L
 
-const val GESTURE_DRAG_DEADZONE_DP = 22f
-const val GESTURE_DRAG_HORIZONTAL_DOMINANCE = 1.8f
-const val GESTURE_TAP_SLOP_DP = 24f
-const val GESTURE_VERTICAL_CANCEL_TAP_DP = 34f
+const val GESTURE_DRAG_DEADZONE_DP = 18f
+const val GESTURE_DRAG_HORIZONTAL_DOMINANCE = 1.45f
+const val GESTURE_TAP_SLOP_DP = 30f
+const val GESTURE_VERTICAL_CANCEL_TAP_DP = 110f
 
-const val GESTURE_SCRUB_CANCEL_ENTER_UPWARD_DP = 84f
-const val GESTURE_SCRUB_CANCEL_EXIT_UPWARD_DP = 68f
+const val GESTURE_SCRUB_CANCEL_ENTER_UPWARD_DP = 96f
+const val GESTURE_SCRUB_CANCEL_EXIT_UPWARD_DP = 76f
 const val GESTURE_SCRUB_CANCEL_ENTER_DOWNWARD_DP = -125f
 const val GESTURE_SCRUB_CANCEL_EXIT_DOWNWARD_DP = -105f
 
@@ -37,6 +37,7 @@ const val GESTURE_SCRUB_TICK_MIN_INTERVAL_MS = 55L
 
 const val GESTURE_HUD_PLAY_PAUSE_AUTO_HIDE_MS = 850L
 const val GESTURE_HUD_INTERRUPTED_AUTO_HIDE_MS = 900L
+const val GESTURE_WINDOW_FOCUS_LOSS_DEBOUNCE_MS = 220L
 
 const val GESTURE_DUAL_CHANNEL_DEDUP_MS = 140L
 const val GESTURE_DEFAULT_HAND_DP_PER_METER = 1200f
@@ -118,14 +119,13 @@ data class SpatialPointerDelta(
 )
 
 /**
- * Pure JVM tracker separating stable physical hand displacement (`inputDevicePose.rawPosition`,
- * meters, right-handed `+X` right / `+Y` up) from eye-gaze-projected 2D view coordinates (`(x, y)`,
- * px, `+X` right / `+Y` down).
+ * Pure JVM displacement tracker converting window-local Compose pointer coordinates (`(x, y)` px,
+ * `+X` right / `+Y` down) into unified screen-centric dp (`dxDp > 0` right, `upwardDp > 0` up).
  *
- * On PICO B3110 GazePinch / RayBasedPinch / DirectPinch, hand movement drives `rawPosition`
- * smoothly even if the viewer glances away from the movie center toward the Mini capsule.
- * On emulator / mouse / non-spatial fallback where `rawPosition` is zero or static, seamlessly
- * uses view-space `(x, y)` converted to dp.
+ * Defaults to window-local coordinates (`preferDevicePose = false`): on PICO OS 6 (B3110),
+ * `change.position` is already projected into the viewer's window plane regardless of room facing
+ * or reclined posture, matching `SpatialTimelineRail`. Optional 3D device-pose mode remains
+ * available only when explicitly requested.
  */
 class SpatialPointerCoordinateTracker {
     private var active = false
@@ -361,6 +361,93 @@ sealed class SpatialGestureAction {
     data object ShowInterrupted : SpatialGestureAction()
 }
 
+/** Pure JVM classification for a Compose `PointerEvent` frame while tracking an active screen gesture. */
+enum class ScreenPointerFrameAction {
+    IGNORE,
+    MOVE,
+    UP,
+    CANCEL,
+    END_MISSING_RELEASE,
+}
+
+/**
+ * Classifies a Compose `PointerEvent` frame for an actively tracked screen pointer:
+ * - Strictly ignores hover `Enter` / `Exit` and unrelated auxiliary / second-hand pointer frames.
+ * - Only terminates a missing-pointer stream on `PointerEventType.Release` with zero pressed pointers.
+ * - Distinguishes Compose's synthetic `ACTION_CANCEL` frame (`!pressed && isConsumed`) from a real
+ *   pointer release (`!pressed && !isConsumed`) so tracking loss during scrub never commits a seek.
+ */
+fun classifyScreenPointerFrame(
+    isEnterOrExit: Boolean,
+    isReleaseEvent: Boolean,
+    trackedPointerPresent: Boolean,
+    trackedPointerPressed: Boolean,
+    trackedPointerConsumed: Boolean,
+    anyPointerPressed: Boolean,
+): ScreenPointerFrameAction {
+    if (isEnterOrExit) return ScreenPointerFrameAction.IGNORE
+    if (!trackedPointerPresent) {
+        return if (isReleaseEvent && !anyPointerPressed) {
+            ScreenPointerFrameAction.END_MISSING_RELEASE
+        } else {
+            ScreenPointerFrameAction.IGNORE
+        }
+    }
+    if (!trackedPointerPressed) {
+        return if (trackedPointerConsumed) {
+            ScreenPointerFrameAction.CANCEL
+        } else {
+            ScreenPointerFrameAction.UP
+        }
+    }
+    return ScreenPointerFrameAction.MOVE
+}
+
+/**
+ * Pure JVM scheduler gate separating high-frequency state sync (90 Hz MOVE / ARMING progress)
+ * from `LaunchedEffect` timer coroutine wakeups (`gestureTickSignal++`).
+ *
+ * Returns `true` ONLY when a new timer deadline must be scheduled or reset:
+ * - A new transient capsule (`PlayPauseToggle` / `Interrupted` with a new `seq`) appeared
+ * - The arbiter transitioned into a timer-driven phase (`POINTER_DOWN` / `PENDING_SINGLE_TAP` / `ARMING`)
+ *
+ * Returns `false` for steady-state 90 Hz `onMove` / `ARMING` progress updates so the active timer
+ * coroutine is never cancelled and restarted mid-hold.
+ */
+fun shouldWakeGestureTimer(
+    prevPhase: SpatialGesturePhase,
+    nextPhase: SpatialGesturePhase,
+    prevHud: SpatialGestureHudState,
+    nextHud: SpatialGestureHudState,
+    nextTickDelayMs: Long?,
+): Boolean {
+    if (nextTickDelayMs == null) return false
+
+    val prevTransientSeq =
+        when (prevHud) {
+            is SpatialGestureHudState.PlayPauseToggle -> prevHud.seq
+            is SpatialGestureHudState.Interrupted -> prevHud.seq
+            else -> -1
+        }
+    val nextTransientSeq =
+        when (nextHud) {
+            is SpatialGestureHudState.PlayPauseToggle -> nextHud.seq
+            is SpatialGestureHudState.Interrupted -> nextHud.seq
+            else -> -1
+        }
+    val newTransientCapsule =
+        nextTransientSeq != -1 &&
+            (prevHud::class != nextHud::class || prevTransientSeq != nextTransientSeq)
+    if (newTransientCapsule) return true
+
+    if (prevPhase != nextPhase) {
+        return nextPhase == SpatialGesturePhase.POINTER_DOWN ||
+            nextPhase == SpatialGesturePhase.PENDING_SINGLE_TAP ||
+            nextPhase == SpatialGesturePhase.ARMING
+    }
+    return false
+}
+
 /** Pure JVM throttle gate preventing crown-ratchet scrub ticks from flooding or crackling during fast sweeps. */
 class ScrubTickThrottle(
     private val minIntervalMs: Long = GESTURE_SCRUB_TICK_MIN_INTERVAL_MS,
@@ -387,7 +474,7 @@ class ScrubTickThrottle(
  * - Single tap (`0 ms` immediate when double-tap is OFF or locked/blocking overlay; `230 ms` window when ON)
  * - Full-screen double-tap Play/Pause (zero hidden spatial zones)
  * - Long-press temporary speed (`0–150ms` silent → `150–350ms` arming → `>=350ms` locked speed; immune to hand wobble; unconditional restore on UP/CANCEL/blur/pause)
- * - Pinch + horizontal spatial scrub (`<350ms`, `|dx| >= 22dp`, `|dx| > 1.8 * |dy|`, nonlinear curve, upward cancel zone with hysteresis, commit ONLY on UP & !cancelZone, zero seek on CANCEL)
+ * - Pinch + horizontal spatial scrub (`<350ms`, `|dx| >= 18dp`, `|dx| > 1.45 * |dy|`, nonlinear curve, upward cancel zone with hysteresis, commit ONLY on UP & !cancelZone, zero seek on CANCEL)
  * - `200 ms` post-action cooldown suppressing residual release micro-events
  * - Dual-channel (`SPATIAL_ECS` vs `FALLBACK_2D`) ownership deduplication
  */
@@ -442,6 +529,10 @@ class SpatialScreenGestureArbiter(
 
     val isScrubbing: Boolean
         get() = phase == SpatialGesturePhase.HORIZONTAL_SCRUB
+
+    /** Returns milliseconds elapsed since the active pointer went down, or 0 when idle. */
+    fun elapsedSinceDownMs(nowMs: Long): Long =
+        if (activePointerId != Long.MIN_VALUE) (nowMs - downAtMs).coerceAtLeast(0L) else 0L
 
     /**
      * Evaluates whether a new pointer stream on [channel] should be accepted.

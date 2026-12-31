@@ -116,6 +116,7 @@ fun SpatialGestureHudOverlay(
         offset = DpOffset3D(0.dp, placement.offsetYDp.dp, placement.zOffsetDp.dp),
         cornerRadius = 0.dp,
         enableMaterialBackground = false,
+        focusable = false,
     ) {
         MakeAugmentNonTouchable("SpatialGestureHud")
         Box(

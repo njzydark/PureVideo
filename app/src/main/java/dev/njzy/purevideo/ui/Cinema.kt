@@ -745,6 +745,8 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
     var gestureHudState by mutableStateOf<SpatialGestureHudState>(SpatialGestureHudState.Hidden)
     var gestureTempSpeed by mutableStateOf<Float?>(null)
     var gestureTickSignal by mutableIntStateOf(0)
+    private var lastGestureDxDp = 0f
+    private var lastGestureUpwardDp = 0f
 
     val isPersistentBiliDualWings: Boolean
         get() =
@@ -781,10 +783,70 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         )
     }
 
-    private fun syncGestureStateFromArbiter() {
-        gesturePhase = gestureArbiter.phase
-        gestureHudState = gestureArbiter.hudState
-        gestureTickSignal++
+    private fun logGestureLifecycle(
+        event: String,
+        elapsedMs: Long,
+        dxDp: Float,
+        upwardDp: Float,
+        guards: SpatialGestureGuards,
+        caps: SpatialGestureCapabilities,
+        extra: String = "",
+    ) {
+        val capsStr =
+            "dt=${caps.canDoubleTap},lp=${if (caps.canLongPressSpeed) formatGestureSpeedLabel(caps.longPressTargetSpeed) else "off"},scrub=${caps.canHorizontalScrub}"
+        val suffix = if (extra.isNotEmpty()) " $extra" else ""
+        android.util.Log.i(
+            "PureVideoGesture",
+            "$event phase=${gestureArbiter.phase} elapsedMs=$elapsedMs " +
+                "dxDp=${"%.1f".format(dxDp)} upwardDp=${"%.1f".format(upwardDp)} " +
+                "durationMs=${guards.durationMs} caps=($capsStr)$suffix",
+        )
+    }
+
+    private fun logGesturePhaseTransition(
+        prevPhase: SpatialGesturePhase,
+        nextPhase: SpatialGesturePhase,
+        nowMs: Long,
+        dxDp: Float,
+        upwardDp: Float,
+        guards: SpatialGestureGuards,
+        caps: SpatialGestureCapabilities,
+    ) {
+        if (prevPhase == nextPhase) return
+        val event =
+            when (nextPhase) {
+                SpatialGesturePhase.ARMING -> "ENTER_ARMING"
+                SpatialGesturePhase.LONG_PRESS_SPEED -> "LOCK_SPEED"
+                SpatialGesturePhase.HORIZONTAL_SCRUB -> "ENTER_SCRUB"
+                SpatialGesturePhase.SUPPRESSED_VERTICAL -> "SUPPRESSED_VERTICAL"
+                else -> return
+            }
+        logGestureLifecycle(
+            event = event,
+            elapsedMs = gestureArbiter.elapsedSinceDownMs(nowMs),
+            dxDp = dxDp,
+            upwardDp = upwardDp,
+            guards = guards,
+            caps = caps,
+        )
+    }
+
+    private fun syncGestureStateFromArbiter(
+        nowMs: Long,
+        allowTimerWake: Boolean = true,
+    ) {
+        val prevPhase = gesturePhase
+        val prevHud = gestureHudState
+        val nextPhase = gestureArbiter.phase
+        val nextHud = gestureArbiter.hudState
+        gesturePhase = nextPhase
+        gestureHudState = nextHud
+        if (allowTimerWake) {
+            val nextDelay = gestureArbiter.nextScheduledTickDelayMs(nowMs)
+            if (shouldWakeGestureTimer(prevPhase, nextPhase, prevHud, nextHud, nextDelay)) {
+                gestureTickSignal++
+            }
+        }
     }
 
     private fun applyEffectivePlaybackSpeedNow() {
@@ -824,16 +886,30 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         channel: GestureInputChannel,
         nowMs: Long = elapsedRealtime(),
     ) {
+        val config = currentGestureConfig()
+        val guards = currentGestureGuards()
+        val caps = resolveSpatialGestureCapabilities(config, guards)
+        lastGestureDxDp = 0f
+        lastGestureUpwardDp = 0f
         val actions =
             gestureArbiter.onDown(
                 pointerId = pointerId,
                 channel = channel,
                 nowMs = nowMs,
-                config = currentGestureConfig(),
-                guards = currentGestureGuards(),
+                config = config,
+                guards = guards,
             )
+        logGestureLifecycle(
+            event = "DOWN",
+            elapsedMs = 0L,
+            dxDp = 0f,
+            upwardDp = 0f,
+            guards = guards,
+            caps = caps,
+            extra = "ch=$channel pid=$pointerId",
+        )
         applyGestureActions(actions, nowMs)
-        syncGestureStateFromArbiter()
+        syncGestureStateFromArbiter(nowMs, allowTimerWake = true)
     }
 
     fun handleScreenGestureMove(
@@ -842,26 +918,57 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         upwardDp: Float,
         nowMs: Long = elapsedRealtime(),
     ) {
+        val prevPhase = gestureArbiter.phase
+        val config = currentGestureConfig()
+        val guards = currentGestureGuards()
+        lastGestureDxDp = dxDp
+        lastGestureUpwardDp = upwardDp
         val actions =
             gestureArbiter.onMove(
                 pointerId = pointerId,
                 nowMs = nowMs,
                 dxDp = dxDp,
                 upwardDp = upwardDp,
-                config = currentGestureConfig(),
-                guards = currentGestureGuards(),
+                config = config,
+                guards = guards,
             )
+        val nextPhase = gestureArbiter.phase
+        if (nextPhase != prevPhase) {
+            logGesturePhaseTransition(
+                prevPhase = prevPhase,
+                nextPhase = nextPhase,
+                nowMs = nowMs,
+                dxDp = dxDp,
+                upwardDp = upwardDp,
+                guards = guards,
+                caps = resolveSpatialGestureCapabilities(config, guards),
+            )
+        }
         applyGestureActions(actions, nowMs)
-        syncGestureStateFromArbiter()
+        syncGestureStateFromArbiter(nowMs, allowTimerWake = true)
     }
 
     fun handleScreenGestureUp(
         pointerId: Long,
         nowMs: Long = elapsedRealtime(),
     ) {
+        val prevPhase = gestureArbiter.phase
+        val elapsedMs = gestureArbiter.elapsedSinceDownMs(nowMs)
+        val config = currentGestureConfig()
+        val guards = currentGestureGuards()
+        val caps = resolveSpatialGestureCapabilities(config, guards)
         val actions = gestureArbiter.onUp(pointerId = pointerId, nowMs = nowMs)
         applyGestureActions(actions, nowMs)
-        syncGestureStateFromArbiter()
+        logGestureLifecycle(
+            event = "UP",
+            elapsedMs = elapsedMs,
+            dxDp = lastGestureDxDp,
+            upwardDp = lastGestureUpwardDp,
+            guards = guards,
+            caps = caps,
+            extra = "from=$prevPhase",
+        )
+        syncGestureStateFromArbiter(nowMs, allowTimerWake = true)
     }
 
     fun handleScreenGestureCancel(
@@ -869,6 +976,11 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         showInterruptToast: Boolean = true,
         nowMs: Long = elapsedRealtime(),
     ) {
+        val prevPhase = gestureArbiter.phase
+        val elapsedMs = gestureArbiter.elapsedSinceDownMs(nowMs)
+        val config = currentGestureConfig()
+        val guards = currentGestureGuards()
+        val caps = resolveSpatialGestureCapabilities(config, guards)
         val actions =
             gestureArbiter.onCancel(
                 pointerId = pointerId,
@@ -880,23 +992,50 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
             gestureTempSpeed = null
             applyEffectivePlaybackSpeedNow()
         }
-        syncGestureStateFromArbiter()
+        if (prevPhase != SpatialGesturePhase.IDLE) {
+            logGestureLifecycle(
+                event = "CANCEL",
+                elapsedMs = elapsedMs,
+                dxDp = lastGestureDxDp,
+                upwardDp = lastGestureUpwardDp,
+                guards = guards,
+                caps = caps,
+                extra = "from=$prevPhase toast=$showInterruptToast",
+            )
+        }
+        syncGestureStateFromArbiter(nowMs, allowTimerWake = true)
     }
 
     fun tickScreenGesture(nowMs: Long = elapsedRealtime()) {
+        val prevPhase = gestureArbiter.phase
+        val config = currentGestureConfig()
+        val guards = currentGestureGuards()
         val actions =
             gestureArbiter.onTick(
                 nowMs = nowMs,
-                config = currentGestureConfig(),
-                guards = currentGestureGuards(),
+                config = config,
+                guards = guards,
             )
+        val nextPhase = gestureArbiter.phase
+        if (nextPhase != prevPhase) {
+            logGesturePhaseTransition(
+                prevPhase = prevPhase,
+                nextPhase = nextPhase,
+                nowMs = nowMs,
+                dxDp = lastGestureDxDp,
+                upwardDp = lastGestureUpwardDp,
+                guards = guards,
+                caps = resolveSpatialGestureCapabilities(config, guards),
+            )
+        }
         applyGestureActions(actions, nowMs)
         if (gestureTempSpeed != null && !gestureArbiter.isTempSpeedActive) {
             gestureTempSpeed = null
             applyEffectivePlaybackSpeedNow()
         }
+        // Called from inside the active LaunchedEffect timer loop; never self-cancel the loop.
         if (gesturePhase != gestureArbiter.phase || gestureHudState != gestureArbiter.hudState) {
-            syncGestureStateFromArbiter()
+            syncGestureStateFromArbiter(nowMs, allowTimerWake = false)
         }
     }
 
@@ -940,6 +1079,11 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                 handleScreenGestureCancel(pointerId = null, showInterruptToast = false)
                 onScreenTap()
             }
+
+            override fun shouldConsumeMove(): Boolean =
+                gestureArbiter.phase == SpatialGesturePhase.ARMING ||
+                    gestureArbiter.phase == SpatialGesturePhase.LONG_PRESS_SPEED ||
+                    gestureArbiter.phase == SpatialGesturePhase.HORIZONTAL_SCRUB
         }
 
     fun lockControls() {
@@ -2751,14 +2895,19 @@ fun Cinema(l: Library, t: PlaybackTarget) {
         }
     }
 
-    // Unconditional gesture safety abort on window focus loss, Activity pause/stop, lock, or modal overlays
+    // Unconditional gesture safety abort on sustained window focus loss (debounced so transient
+    // intra-activity Augment/decor focus flickers never kill an active scrub/hold), Activity pause/stop,
+    // lock, or modal overlays.
     val windowInfo = androidx.compose.ui.platform.LocalWindowInfo.current
     LaunchedEffect(windowInfo.isWindowFocused) {
         if (!windowInfo.isWindowFocused) {
-            a.handleScreenGestureCancel(
-                pointerId = null,
-                showInterruptToast = a.gestureArbiter.isScrubbing,
-            )
+            delay(GESTURE_WINDOW_FOCUS_LOSS_DEBOUNCE_MS)
+            if (!windowInfo.isWindowFocused) {
+                a.handleScreenGestureCancel(
+                    pointerId = null,
+                    showInterruptToast = a.gestureArbiter.isScrubbing,
+                )
+            }
         }
     }
     DisposableEffect(lifecycle, a) {
