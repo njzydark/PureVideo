@@ -29,7 +29,7 @@ import androidx.compose.ui.unit.dp
 import com.pico.spatial.ui.foundation.layout.zOffset
 import dev.njzy.purevideo.core.model.DanmakuDisplayMode
 import dev.njzy.purevideo.core.model.Kind
-import dev.njzy.purevideo.core.model.resolveDanmakuZOffsetDp
+import dev.njzy.purevideo.core.model.resolveOnScreenDanmakuZOffsetDp
 import dev.njzy.purevideo.core.model.sanitizePlaybackSpeed
 import dev.njzy.purevideo.core.source.Dan
 import kotlin.math.abs
@@ -794,7 +794,7 @@ fun BiliDanmakuOverlay(
         }
     }
 
-    val zDp = if (applyInternalZOffset) resolveDanmakuZOffsetDp(p.dmDepth) else 0f
+    val zDp = if (applyInternalZOffset) resolveOnScreenDanmakuZOffsetDp(p.dmDepth) else 0f
     val clampedFade = edgeFadeFraction.coerceIn(0f, 0.25f)
     val edgeFadeBrush =
         remember(clampedFade) {

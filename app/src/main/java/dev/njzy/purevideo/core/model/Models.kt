@@ -1482,22 +1482,44 @@ enum class DanmakuPosition(val prefValue: Int, val label: String) {
 }
 
 /**
+ * Minimum +Z elevation (dp) keeping subtitles cleanly ahead of both `videoEntity` (`z = 0.0000 m`,
+ * `depthWrite = true` in default opaque mode) and `vignetteEntity` (`z = +0.0015 m`) to eliminate
+ * PICO OS 6.4.0+ coplanar Z-fighting (`3 dp ≈ 2.4 mm`, `< 0.0006 D` at 2 m viewing distance).
+ */
+const val CAPTION_ANTI_Z_FIGHT_FLOOR_DP = 3f
+
+/**
+ * Minimum +Z elevation (dp) for on-screen Bilibili danmaku (`2.5 dp ≈ 2.0 mm`): cleanly ahead of
+ * `videoEntity` and `vignetteEntity` while remaining `0.5 dp` behind subtitles so subtitles always
+ * layer above danmaku with zero inter-layer Z-fighting.
+ */
+const val ON_SCREEN_DANMAKU_ANTI_Z_FIGHT_FLOOR_DP = 2.5f
+
+/**
  * Resolves subtitle Z-offset in dp:
- * - 2D videos stay strictly coplanar at `0 dp` (Screen.kt already sorts video behind Compose via
- *   `distanceBias = -0.008f`), eliminating binocular vergence focus shifts.
- * - 3D stereo videos apply the user's explicit depth (`0..48 dp`) without forcing a hidden `+4 dp` floor.
+ * - 2D videos always sit at [CAPTION_ANTI_Z_FIGHT_FLOOR_DP] (`3 dp`), ignoring 3D `userDepthDp`.
+ * - 3D stereo videos apply the user's explicit depth clamped to `[CAPTION_ANTI_Z_FIGHT_FLOOR_DP, 48 dp]`.
  */
 fun resolveCaptionZOffsetDp(isStereo3d: Boolean, userDepthDp: Float): Float {
-    if (!isStereo3d) return 0f
-    return if (userDepthDp.isFinite()) userDepthDp.coerceIn(0f, 48f) else 0f
+    if (!isStereo3d) return CAPTION_ANTI_Z_FIGHT_FLOOR_DP
+    return (if (userDepthDp.isFinite()) userDepthDp else 0f)
+        .coerceIn(CAPTION_ANTI_Z_FIGHT_FLOOR_DP, 48f)
 }
 
 /**
  * Resolves independent Bilibili danmaku Z-offset in dp (`0..24 dp`, default `0 dp` coplanar with
  * the video plane), fully decoupled from 3D movie subtitle `Prefs.depth`.
+ * Used by above-screen Augment placement, slider state, and `SpatialGestureHud` avoidance.
  */
 fun resolveDanmakuZOffsetDp(dmDepthDp: Float): Float =
     if (dmDepthDp.isFinite()) dmDepthDp.coerceIn(0f, 24f) else 0f
+
+/**
+ * Resolves on-screen Bilibili danmaku Z-offset in dp, enforcing
+ * [ON_SCREEN_DANMAKU_ANTI_Z_FIGHT_FLOOR_DP] (`2.5 dp`) while preserving user depths up to `24 dp`.
+ */
+fun resolveOnScreenDanmakuZOffsetDp(dmDepthDp: Float): Float =
+    resolveDanmakuZOffsetDp(dmDepthDp).coerceAtLeast(ON_SCREEN_DANMAKU_ANTI_Z_FIGHT_FLOOR_DP)
 
 /**
  * Resolves overhead tilt angle in degrees (`0°..35°`, default `0°` vertical & coplanar with screen)

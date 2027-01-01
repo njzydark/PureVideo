@@ -1,8 +1,17 @@
 package dev.njzy.purevideo
 
 import androidx.media3.common.C
+import androidx.media3.common.DataReader
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.util.ParsableByteArray
+import androidx.media3.extractor.Extractor
+import androidx.media3.extractor.ExtractorInput
+import androidx.media3.extractor.ExtractorOutput
+import androidx.media3.extractor.ExtractorsFactory
+import androidx.media3.extractor.PositionHolder
+import androidx.media3.extractor.SeekMap
+import androidx.media3.extractor.TrackOutput
 import dev.njzy.puremvc.MvcChapterInfo
 import dev.njzy.puremvc.MvcStreamLayout
 import dev.njzy.puremvc.MvcTitleInfo
@@ -103,7 +112,9 @@ import dev.njzy.purevideo.player.ChunkOpenResult
 import dev.njzy.purevideo.player.ChunkStreamUpstream
 import dev.njzy.purevideo.player.ResilientChunkedStreamEngine
 import dev.njzy.purevideo.player.isChunkFailoverEligible
+import dev.njzy.purevideo.player.AssCapturingExtractorsFactory
 import dev.njzy.purevideo.player.AssDialogueConverter
+import dev.njzy.purevideo.player.AssSubtitleSession
 import dev.njzy.purevideo.player.AudioSyncAction
 import dev.njzy.purevideo.player.AuthReaderMvcBlockSource
 import dev.njzy.purevideo.player.BlackBarStabilizer
@@ -2698,6 +2709,24 @@ class CoreTest {
         assertNotNull(parsedMkv)
         assertEquals(14_000L, parsedMkv!!.durationMs)
         assertEquals("3,0,TopBanner,,0,0,0,,{\\an8}顶部横幅", String(parsedMkv.chunkBytes, Charsets.UTF_8))
+
+        // Canonical parser extracts originalReadOrder & canonicalBody (including negative Layer)
+        val canonicalMkv = AssDialogueConverter.parseMedia3MkvDialogue(rawMkvBlock)
+        assertNotNull(canonicalMkv)
+        assertEquals(14_000L, canonicalMkv!!.durationMs)
+        assertEquals(0, canonicalMkv.originalReadOrder)
+        assertEquals("0,TopBanner,,0,0,0,,{\\an8}顶部横幅", canonicalMkv.canonicalBody)
+
+        val negativeLayerBlock = "Dialogue: 0:00:00.00,0:00:05.00,15,-1,Sign,,0,0,0,,背景标牌".toByteArray(Charsets.UTF_8)
+        val canonicalNegLayer = AssDialogueConverter.parseMedia3MkvDialogue(negativeLayerBlock)
+        assertNotNull(canonicalNegLayer)
+        assertEquals(15, canonicalNegLayer!!.originalReadOrder)
+        assertEquals("-1,Sign,,0,0,0,,背景标牌", canonicalNegLayer.canonicalBody)
+
+        val canonicalSsa = AssDialogueConverter.parseMedia3MkvDialogue(rawLine)
+        assertNotNull(canonicalSsa)
+        assertNull(canonicalSsa!!.originalReadOrder)
+        assertEquals("0,Default,,0,0,0,,{\\pos(960,120)}你好世界", canonicalSsa.canonicalBody)
 
         // Build a valid minimal Matroska binary: EBML header + Segment + Inline Attachments -> AttachedFile (TTF)
         fun ebmlSize(n: Int): ByteArray =
@@ -9617,19 +9646,57 @@ class CoreTest {
 
     @Test
     fun captionAndDanmakuSpatialDepthAndAboveScreenLayout() {
-        // 2D captions always lie coplanar at 0 dp even if user previously set 3D subtitle depth
-        assertEquals(0f, resolveCaptionZOffsetDp(isStereo3d = false, userDepthDp = 0f), 0.001f)
-        assertEquals(0f, resolveCaptionZOffsetDp(isStereo3d = false, userDepthDp = 28f), 0.001f)
-        // 3D captions respect explicit depth with 0 dp floor (no forced +4 dp!)
-        assertEquals(0f, resolveCaptionZOffsetDp(isStereo3d = true, userDepthDp = 0f), 0.001f)
+        // 2D captions always sit at the anti-Z-fighting floor (3 dp), ignoring any 3D depth slider value
+        assertEquals(
+            CAPTION_ANTI_Z_FIGHT_FLOOR_DP,
+            resolveCaptionZOffsetDp(isStereo3d = false, userDepthDp = 0f),
+            0.001f,
+        )
+        assertEquals(
+            CAPTION_ANTI_Z_FIGHT_FLOOR_DP,
+            resolveCaptionZOffsetDp(isStereo3d = false, userDepthDp = 28f),
+            0.001f,
+        )
+        assertEquals(
+            CAPTION_ANTI_Z_FIGHT_FLOOR_DP,
+            resolveCaptionZOffsetDp(isStereo3d = false, userDepthDp = Float.NaN),
+            0.001f,
+        )
+        // 3D captions respect explicit depth clamped to [CAPTION_ANTI_Z_FIGHT_FLOOR_DP, 48 dp]
+        assertEquals(
+            CAPTION_ANTI_Z_FIGHT_FLOOR_DP,
+            resolveCaptionZOffsetDp(isStereo3d = true, userDepthDp = 0f),
+            0.001f,
+        )
         assertEquals(18f, resolveCaptionZOffsetDp(isStereo3d = true, userDepthDp = 18f), 0.001f)
         assertEquals(48f, resolveCaptionZOffsetDp(isStereo3d = true, userDepthDp = 99f), 0.001f)
+        assertEquals(
+            CAPTION_ANTI_Z_FIGHT_FLOOR_DP,
+            resolveCaptionZOffsetDp(isStereo3d = true, userDepthDp = Float.NaN),
+            0.001f,
+        )
 
-        // Independent danmaku depth & overhead tilt
+        // Independent danmaku depth (0..24 dp for ABOVE_SCREEN / slider / GestureHud avoidance) & overhead tilt
         assertEquals(0f, resolveDanmakuZOffsetDp(0f), 0.001f)
         assertEquals(12f, resolveDanmakuZOffsetDp(12f), 0.001f)
         assertEquals(24f, resolveDanmakuZOffsetDp(60f), 0.001f)
         assertEquals(0f, resolveDanmakuZOffsetDp(Float.NaN), 0.001f)
+
+        // On-screen danmaku enforces its 2.5 dp anti-Z-fighting floor strictly below captions (3 dp)
+        assertTrue(ON_SCREEN_DANMAKU_ANTI_Z_FIGHT_FLOOR_DP < CAPTION_ANTI_Z_FIGHT_FLOOR_DP)
+        assertEquals(
+            ON_SCREEN_DANMAKU_ANTI_Z_FIGHT_FLOOR_DP,
+            resolveOnScreenDanmakuZOffsetDp(0f),
+            0.001f,
+        )
+        assertEquals(12f, resolveOnScreenDanmakuZOffsetDp(12f), 0.001f)
+        assertEquals(24f, resolveOnScreenDanmakuZOffsetDp(60f), 0.001f)
+        assertEquals(
+            ON_SCREEN_DANMAKU_ANTI_Z_FIGHT_FLOOR_DP,
+            resolveOnScreenDanmakuZOffsetDp(Float.NaN),
+            0.001f,
+        )
+
         assertEquals(0f, resolveDanmakuTiltDeg(0f), 0.001f)
         assertEquals(0f, resolveDanmakuTiltDeg(Float.NaN), 0.001f)
         assertEquals(35f, resolveDanmakuTiltDeg(90f), 0.001f)
@@ -11573,5 +11640,291 @@ class CoreTest {
         val fallbackOutro = detectActiveSkipSegment(2_330_000L, dur, corrupted, communitySegments = community)
         assertEquals(2_742_000L, fallbackOutro?.targetMs)
         assertFalse(fallbackOutro!!.hasPostCredits)
+    }
+
+    @Test
+    fun assSubtitleSessionDeduplicatesSeekReplaysWithoutAdvancingReadOrder() {
+        AssSubtitleSession().use { session ->
+            val header = "[Script Info]\nScriptType: v4.00+\n".toByteArray(Charsets.UTF_8)
+            session.registerEmbeddedTrack("3", listOf(byteArrayOf(), header))
+
+            val line1 =
+                "Dialogue: 0:00:00.00,0:00:04.20,42,0,Default,,0,0,0,,第一行台词"
+                    .toByteArray(Charsets.UTF_8)
+            // Feed the same MKV block 3 times (simulating forward/backward seeks re-emitting it)
+            session.onEmbeddedSample("3", 12_500_000L, line1)
+            session.onEmbeddedSample("3", 12_500_000L, line1)
+            session.onEmbeddedSample("3", 12_500_000L, line1)
+
+            assertEquals(
+                listOf("1,0,Default,,0,0,0,,第一行台词"),
+                session.embeddedChunkStringsForTest("3"),
+            )
+
+            // Next distinct event must get readOrderSeq = 2 (proving duplicates did not waste sequence numbers)
+            val line2 =
+                "Dialogue: 0:00:00.00,0:00:03.00,43,0,Default,,0,0,0,,第二行台词"
+                    .toByteArray(Charsets.UTF_8)
+            session.onEmbeddedSample("3", 17_000_000L, line2)
+            assertEquals(
+                listOf(
+                    "1,0,Default,,0,0,0,,第一行台词",
+                    "2,0,Default,,0,0,0,,第二行台词",
+                ),
+                session.embeddedChunkStringsForTest("3"),
+            )
+        }
+    }
+
+    @Test
+    fun assSubtitleSessionRetainsDistinctConcurrentEventsByReadOrderLayerOrStyle() {
+        AssSubtitleSession().use { session ->
+            val header = "[Script Info]\nScriptType: v4.00+\n".toByteArray(Charsets.UTF_8)
+            session.registerEmbeddedTrack("4", listOf(byteArrayOf(), header))
+
+            // Same timestamp & identical text, different original ReadOrder (11 vs 12)
+            val fxA =
+                "Dialogue: 0:00:00.00,0:00:05.00,11,0,Default,,0,0,0,,{\\an8}特效双行"
+                    .toByteArray(Charsets.UTF_8)
+            val fxB =
+                "Dialogue: 0:00:00.00,0:00:05.00,12,0,Default,,0,0,0,,{\\an8}特效双行"
+                    .toByteArray(Charsets.UTF_8)
+            // Same timestamp & ReadOrder, different Layer (1 vs 0) and different Style (Top vs Default)
+            val fxLayer =
+                "Dialogue: 0:00:00.00,0:00:05.00,11,1,Default,,0,0,0,,{\\an8}特效双行"
+                    .toByteArray(Charsets.UTF_8)
+            val fxStyle =
+                "Dialogue: 0:00:00.00,0:00:05.00,11,0,Top,,0,0,0,,{\\an8}特效双行"
+                    .toByteArray(Charsets.UTF_8)
+
+            session.onEmbeddedSample("4", 20_000_000L, fxA)
+            session.onEmbeddedSample("4", 20_000_000L, fxB)
+            session.onEmbeddedSample("4", 20_000_000L, fxLayer)
+            session.onEmbeddedSample("4", 20_000_000L, fxStyle)
+            // Seek replays of all 4 must be ignored cleanly
+            session.onEmbeddedSample("4", 20_000_000L, fxA)
+            session.onEmbeddedSample("4", 20_000_000L, fxB)
+            session.onEmbeddedSample("4", 20_000_000L, fxLayer)
+            session.onEmbeddedSample("4", 20_000_000L, fxStyle)
+
+            assertEquals(
+                listOf(
+                    "1,0,Default,,0,0,0,,{\\an8}特效双行",
+                    "2,0,Default,,0,0,0,,{\\an8}特效双行",
+                    "3,1,Default,,0,0,0,,{\\an8}特效双行",
+                    "4,0,Top,,0,0,0,,{\\an8}特效双行",
+                ),
+                session.embeddedChunkStringsForTest("4"),
+            )
+        }
+    }
+
+    @Test
+    fun assSubtitleSessionHandlesZeroReadOrderPoorlyMuxedMkvAndDeduplicatesOnSeek() {
+        AssSubtitleSession().use { session ->
+            val header = "[Script Info]\nScriptType: v4.00+\n".toByteArray(Charsets.UTF_8)
+            session.registerEmbeddedTrack("5", listOf(byteArrayOf(), header))
+
+            val ev1 =
+                "Dialogue: 0:00:00.00,0:00:03.00,0,0,Default,,0,0,0,,第一句"
+                    .toByteArray(Charsets.UTF_8)
+            val ev2 =
+                "Dialogue: 0:00:00.00,0:00:03.00,0,0,Default,,0,0,0,,第二句"
+                    .toByteArray(Charsets.UTF_8)
+            val ev3 =
+                "Dialogue: 0:00:00.00,0:00:03.00,0,0,Default,,0,0,0,,第三句"
+                    .toByteArray(Charsets.UTF_8)
+
+            // Every line has ReadOrder=0; ev1 and ev2 differ in text at same time, ev3 differs in timestamp
+            session.onEmbeddedSample("5", 5_000_000L, ev1)
+            session.onEmbeddedSample("5", 5_000_000L, ev2)
+            session.onEmbeddedSample("5", 9_000_000L, ev3)
+            // Seek back and re-emit ev1 -> must deduplicate accurately
+            session.onEmbeddedSample("5", 5_000_000L, ev1)
+
+            assertEquals(
+                listOf(
+                    "1,0,Default,,0,0,0,,第一句",
+                    "2,0,Default,,0,0,0,,第二句",
+                    "3,0,Default,,0,0,0,,第三句",
+                ),
+                session.embeddedChunkStringsForTest("5"),
+            )
+        }
+    }
+
+    @Test
+    fun assSubtitleSessionDeduplicatesSyntheticSsaWithoutReadOrderOnSeek() {
+        AssSubtitleSession().use { session ->
+            val header = "[Script Info]\nScriptType: v4.00\n".toByteArray(Charsets.UTF_8)
+            session.registerEmbeddedTrack("6", listOf(byteArrayOf(), header))
+
+            val ssaLine =
+                "Dialogue: 0:00:00.00,0:00:04.50,Default,,0,0,0,,合成SSA台词"
+                    .toByteArray(Charsets.UTF_8)
+            session.onEmbeddedSample("6", 30_000_000L, ssaLine)
+            session.onEmbeddedSample("6", 30_000_000L, ssaLine)
+
+            val ssaNext =
+                "Dialogue: 0:00:00.00,0:00:02.00,Default,,0,0,0,,下一句SSA"
+                    .toByteArray(Charsets.UTF_8)
+            session.onEmbeddedSample("6", 35_000_000L, ssaNext)
+
+            assertEquals(
+                listOf(
+                    "1,0,Default,,0,0,0,,合成SSA台词",
+                    "2,0,Default,,0,0,0,,下一句SSA",
+                ),
+                session.embeddedChunkStringsForTest("6"),
+            )
+        }
+    }
+
+    @Test
+    fun assCapturingExtractorSeekClearsResidualPartialSampleBuffer() {
+        AssSubtitleSession().use { session ->
+            val header = "[Script Info]\nScriptType: v4.00+\n".toByteArray(Charsets.UTF_8)
+            lateinit var capturedTrack: TrackOutput
+
+            val fakeInnerExtractor =
+                object : Extractor {
+                    override fun sniff(input: ExtractorInput): Boolean = true
+
+                    override fun init(output: ExtractorOutput) {
+                        capturedTrack = output.track(1, C.TRACK_TYPE_TEXT)
+                        capturedTrack.format(
+                            Format.Builder()
+                                .setId("ass_seek_test")
+                                .setSampleMimeType(MimeTypes.TEXT_SSA)
+                                .setInitializationData(listOf(byteArrayOf(), header))
+                                .build()
+                        )
+                        output.endTracks()
+                    }
+
+                    override fun read(input: ExtractorInput, seekPosition: PositionHolder): Int =
+                        Extractor.RESULT_END_OF_INPUT
+
+                    override fun seek(position: Long, timeUs: Long) = Unit
+
+                    override fun release() = Unit
+                }
+
+            val noopTrackOutput =
+                object : TrackOutput {
+                    override fun format(format: Format) = Unit
+
+                    override fun sampleData(
+                        input: DataReader,
+                        length: Int,
+                        allowEndOfInput: Boolean,
+                        sampleDataPart: Int,
+                    ): Int = C.RESULT_END_OF_INPUT
+
+                    override fun sampleData(
+                        data: ParsableByteArray,
+                        length: Int,
+                        sampleDataPart: Int,
+                    ) {
+                        data.skipBytes(length)
+                    }
+
+                    override fun sampleMetadata(
+                        timeUs: Long,
+                        flags: Int,
+                        size: Int,
+                        offset: Int,
+                        cryptoData: TrackOutput.CryptoData?,
+                    ) = Unit
+                }
+
+            val noopExtractorOutput =
+                object : ExtractorOutput {
+                    override fun track(id: Int, type: Int): TrackOutput = noopTrackOutput
+
+                    override fun endTracks() = Unit
+
+                    override fun seekMap(seekMap: SeekMap) = Unit
+                }
+
+            val factory =
+                AssCapturingExtractorsFactory(
+                    delegate = ExtractorsFactory { arrayOf(fakeInnerExtractor) },
+                    session = session,
+                )
+            val extractor = factory.createExtractors().single()
+            extractor.init(noopExtractorOutput)
+
+            // 1. Write a truncated half-packet via ParsableByteArray without sampleMetadata, then seek
+            val truncated1 =
+                "Dialogue: 0:00:00.00,0:00:02.00,7,0,Default,,0,0,0,,HALF_1"
+                    .toByteArray(Charsets.UTF_8)
+            capturedTrack.sampleData(
+                ParsableByteArray(truncated1),
+                truncated1.size,
+                TrackOutput.SAMPLE_DATA_PART_MAIN,
+            )
+            extractor.seek(0L, 10_000_000L)
+
+            // 2. Post-seek full packet must be parsed cleanly with zero prefix contamination
+            val clean1 =
+                "Dialogue: 0:00:00.00,0:00:03.00,8,0,Default,,0,0,0,,Seek后完整字幕A"
+                    .toByteArray(Charsets.UTF_8)
+            capturedTrack.sampleData(
+                ParsableByteArray(clean1),
+                clean1.size,
+                TrackOutput.SAMPLE_DATA_PART_MAIN,
+            )
+            capturedTrack.sampleMetadata(
+                10_000_000L,
+                C.BUFFER_FLAG_KEY_FRAME,
+                clean1.size,
+                0,
+                null,
+            )
+
+            // 3. Also verify half-packet written via DataReader is cleared by seek()
+            val truncated2 = "GARBAGE_HALF_PACKET".toByteArray(Charsets.UTF_8)
+            var readerOffset = 0
+            val reader =
+                DataReader { buffer, offset, length ->
+                    val rem = truncated2.size - readerOffset
+                    if (rem <= 0) {
+                        C.RESULT_END_OF_INPUT
+                    } else {
+                        val n = minOf(length, rem)
+                        System.arraycopy(truncated2, readerOffset, buffer, offset, n)
+                        readerOffset += n
+                        n
+                    }
+                }
+            capturedTrack.sampleData(reader, truncated2.size, true, TrackOutput.SAMPLE_DATA_PART_MAIN)
+            extractor.seek(0L, 20_000_000L)
+
+            val clean2 =
+                "Dialogue: 0:00:00.00,0:00:02.50,9,0,Default,,0,0,0,,Seek后完整字幕B"
+                    .toByteArray(Charsets.UTF_8)
+            capturedTrack.sampleData(
+                ParsableByteArray(clean2),
+                clean2.size,
+                TrackOutput.SAMPLE_DATA_PART_MAIN,
+            )
+            capturedTrack.sampleMetadata(
+                20_000_000L,
+                C.BUFFER_FLAG_KEY_FRAME,
+                clean2.size,
+                0,
+                null,
+            )
+
+            assertEquals(
+                listOf(
+                    "1,0,Default,,0,0,0,,Seek后完整字幕A",
+                    "2,0,Default,,0,0,0,,Seek后完整字幕B",
+                ),
+                session.embeddedChunkStringsForTest("ass_seek_test"),
+            )
+            extractor.release()
+        }
     }
 }
