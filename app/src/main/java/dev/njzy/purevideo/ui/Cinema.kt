@@ -3795,16 +3795,47 @@ fun Cinema(l: Library, t: PlaybackTarget) {
         val activeChapters = a.t.title?.chapters ?: a.t.item.chapters
         val activeMediaSegments = a.t.skipSegments
         val activeExternalIds = a.t.externalIds
-        var communitySkipSegments by remember(a.t.key) { mutableStateOf<List<MediaSkipSegment>>(emptyList()) }
-        LaunchedEffect(a.t.key, activeExternalIds, a.t.isLive) {
+        var communitySkipSegments by
+            remember(a.t.key, a.t.session) { mutableStateOf<List<MediaSkipSegment>>(emptyList()) }
+        LaunchedEffect(a.t.key, a.t.session, activeExternalIds, a.t.isLive) {
             communitySkipSegments = emptyList()
             if (!a.t.isLive && activeExternalIds != null) {
-                communitySkipSegments = fetchCommunitySkipSegments(activeExternalIds)
+                val effectScope = this
+                suspend fun runCommunityFetch(): CommunitySkipFetchResult {
+                    var settled = false
+                    var latestAppliedSeq = 0L
+                    val progressSeq = java.util.concurrent.atomic.AtomicLong(0L)
+                    val res =
+                        fetchCommunitySkipSegmentsDetailed(
+                            externalIds = activeExternalIds,
+                            onProgress = { partial ->
+                                val seq = progressSeq.incrementAndGet()
+                                effectScope.launch(Dispatchers.Main) {
+                                    if (!settled && seq > latestAppliedSeq) {
+                                        latestAppliedSeq = seq
+                                        communitySkipSegments = partial
+                                    }
+                                }
+                            },
+                        )
+                    settled = true
+                    communitySkipSegments = res.segments
+                    return res
+                }
+
+                val first = runCommunityFetch()
+                val missingIntroOrOutro =
+                    first.segments.none { it.kind == SkipSegmentKind.INTRO } ||
+                        first.segments.none { it.kind == SkipSegmentKind.OUTRO }
+                if (!first.allSourcesCompleted && missingIntroOrOutro) {
+                    delay(12_000L)
+                    runCommunityFetch()
+                }
             }
         }
-        var dismissedSkipIds by remember(a.t.key) { mutableStateOf<Set<String>>(emptySet()) }
+        var dismissedSkipIds by remember(a.t.key, a.t.session) { mutableStateOf<Set<String>>(emptySet()) }
         val visibleSkipSeg by
-            remember(a, a.t.key, activeChapters, activeMediaSegments) {
+            remember(a, a.t.key, a.t.session, activeChapters, activeMediaSegments) {
                 derivedStateOf {
                     if (
                         a.error.isEmpty() &&
@@ -3822,6 +3853,27 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                     } else null
                 }
             }
+        val nextEpisodeExternalIds =
+            deriveNextEpisodeExternalIds(
+                currentIds = activeExternalIds,
+                currentEntry = a.t.item,
+                nextEntry = a.autoNextCandidate?.entry,
+            )
+        val shouldPrefetchNextSkip by
+            remember(a, a.t.key, a.t.session, activeChapters, activeMediaSegments, nextEpisodeExternalIds) {
+                derivedStateOf {
+                    !a.t.isLive &&
+                        nextEpisodeExternalIds != null &&
+                        (a.autoNextCountdownSec > 0 ||
+                            visibleSkipSeg?.kind == SkipSegmentKind.OUTRO ||
+                            (a.duration > 30_000L && a.time >= a.duration - 30_000L))
+                }
+            }
+        LaunchedEffect(a.t.key, a.t.session, nextEpisodeExternalIds, shouldPrefetchNextSkip) {
+            if (shouldPrefetchNextSkip && nextEpisodeExternalIds != null) {
+                fetchCommunitySkipSegments(nextEpisodeExternalIds)
+            }
+        }
 
         val showAboveScreenDanmaku =
             a.t.source.kind == Kind.BILI &&

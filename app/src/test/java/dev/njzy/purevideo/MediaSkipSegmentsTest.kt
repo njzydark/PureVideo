@@ -15,6 +15,9 @@ import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
@@ -987,5 +990,479 @@ class MediaSkipSegmentsTest {
 
         val introOnly = SkipSegment("intro:0:90000", "跳过片头", 0L, 90_000L, SkipSegmentKind.INTRO, false)
         assertFalse(shouldSkipOutroAdvanceToNextEpisode(introOnly, hasAutoNextCandidate = true))
+    }
+
+    // ==================== 6. Progressive Emission, Partial-Failure Resilience, Retry & Next-Episode Prefetch ====================
+
+    @Test
+    fun communityFetchEmitsFasterSourceProgressivelyBeforeSlowerSourceCompletes() {
+        clearCommunitySkipDbCache()
+        val theIntroEmittedLatch = CountDownLatch(1)
+        val introSawFirstEmission = AtomicBoolean(false)
+        val server =
+            startMockServer { req, out ->
+                when (req.target) {
+                    "/v2/media?tmdb_id=254321&season=1&episode=1" ->
+                        writeHttp(
+                            out,
+                            "200 OK",
+                            """{
+                                "recap": [{"start_ms": 0, "end_ms": 15000}],
+                                "intro": [{"start_ms": 500, "end_ms": 31000}],
+                                "credits": []
+                            }""",
+                        )
+                    "/segments?imdb_id=tt32550101&season=1&episode=1" -> {
+                        val released = theIntroEmittedLatch.await(3, TimeUnit.SECONDS)
+                        introSawFirstEmission.set(released)
+                        Thread.sleep(60)
+                        writeHttp(
+                            out,
+                            "200 OK",
+                            """{
+                                "intro": {"start_ms": 0, "end_ms": 30600},
+                                "outro": {"start_ms": 2312000, "end_ms": 2743000}
+                            }""",
+                        )
+                    }
+                    else -> writeHttp(out, "404 Not Found", "{}")
+                }
+            }
+        try {
+            val base = "http://127.0.0.1:${server.localPort}"
+            val epIds = ExternalMediaIds("tt32550101", "254321", isEpisode = true, season = 1, episode = 1)
+            val emissions = CopyOnWriteArrayList<List<MediaSkipSegment>>()
+
+            val result =
+                runBlocking {
+                    fetchCommunitySkipSegmentsDetailed(
+                        externalIds = epIds,
+                        durationMs = 2_743_000L,
+                        introDbBaseUrl = base,
+                        theIntroDbV2BaseUrl = "$base/v2",
+                        retryDelayMs = 10L,
+                        onProgress = { partial ->
+                            emissions += partial
+                            if (partial.any { it.source == COMMUNITY_SOURCE_THEINTRODB_V2 }) {
+                                theIntroEmittedLatch.countDown()
+                            }
+                        },
+                    )
+                }
+
+            assertTrue(
+                "TheIntroDB v2 emission must arrive before IntroDB finishes responding",
+                introSawFirstEmission.get(),
+            )
+            assertTrue(result.allSourcesCompleted)
+            assertEquals("Expected 2 progressive emissions (fast source, then merged)", 2, emissions.size)
+
+            // Emission 1: TheIntroDB v2 arrived immediately with RECAP + INTRO
+            val first = emissions[0]
+            assertEquals(2, first.size)
+            assertEquals(SkipSegmentKind.RECAP, first[0].kind)
+            assertEquals(COMMUNITY_SOURCE_THEINTRODB_V2, first[0].source)
+            assertEquals(SkipSegmentKind.INTRO, first[1].kind)
+            assertEquals(COMMUNITY_SOURCE_THEINTRODB_V2, first[1].source)
+            assertEquals(31_000L, first[1].endMs)
+
+            // Emission 2: IntroDB finished and upgraded INTRO + added OUTRO while preserving RECAP
+            val second = emissions[1]
+            assertEquals(3, second.size)
+            assertEquals(SkipSegmentKind.INTRO, second[0].kind)
+            assertEquals(COMMUNITY_SOURCE_INTRODB, second[0].source)
+            assertEquals(0L, second[0].startMs)
+            assertEquals(30_600L, second[0].endMs)
+            assertEquals(SkipSegmentKind.RECAP, second[1].kind)
+            assertEquals(COMMUNITY_SOURCE_THEINTRODB_V2, second[1].source)
+            assertEquals(SkipSegmentKind.OUTRO, second[2].kind)
+            assertEquals(COMMUNITY_SOURCE_INTRODB, second[2].source)
+            assertEquals(2_312_000L, second[2].startMs)
+            assertEquals(2_743_000L, second[2].endMs)
+
+            assertEquals(second, result.segments)
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun partialTransientFailureNeverPoisonsCacheAndRecoversMissingSourceWithoutRefetchingHealthySource() {
+        clearCommunitySkipDbCache()
+        val introHits = AtomicInteger(0)
+        val theIntroHits = AtomicInteger(0)
+        val server =
+            startMockServer { req, out ->
+                when (req.target) {
+                    "/segments?imdb_id=tt32550101&season=1&episode=1" -> {
+                        when (val hit = introHits.incrementAndGet()) {
+                            1 -> writeHttp(out, "503 Service Unavailable", """{"error":"busy"}""")
+                            2 -> writeHttp(out, "429 Too Many Requests", """{"error":"rate_limited"}""")
+                            else ->
+                                writeHttp(
+                                    out,
+                                    "200 OK",
+                                    """{
+                                        "intro": {"start_ms": 0, "end_ms": 30600},
+                                        "outro": {"start_ms": 2312000, "end_ms": 2743000}
+                                    }""",
+                                )
+                        }
+                    }
+                    "/v2/media?tmdb_id=254321&season=1&episode=1" -> {
+                        theIntroHits.incrementAndGet()
+                        writeHttp(
+                            out,
+                            "200 OK",
+                            """{"intro": [{"start_ms": null, "end_ms": 30600}], "credits": []}""",
+                        )
+                    }
+                    else -> writeHttp(out, "404 Not Found", "{}")
+                }
+            }
+        try {
+            val base = "http://127.0.0.1:${server.localPort}"
+            val epIds = ExternalMediaIds("tt32550101", "254321", isEpisode = true, season = 1, episode = 1)
+
+            // Call 1: IntroDB fails 503 then 429; TheIntroDB v2 succeeds with [INTRO] only
+            val call1 =
+                runBlocking {
+                    fetchCommunitySkipSegmentsDetailed(
+                        externalIds = epIds,
+                        durationMs = 2_743_000L,
+                        introDbBaseUrl = base,
+                        theIntroDbV2BaseUrl = "$base/v2",
+                        retryDelayMs = 10L,
+                    )
+                }
+            assertEquals(1, call1.segments.size)
+            assertEquals(SkipSegmentKind.INTRO, call1.segments[0].kind)
+            assertEquals(COMMUNITY_SOURCE_THEINTRODB_V2, call1.segments[0].source)
+            assertFalse("Transient failure on IntroDB must report allSourcesCompleted=false", call1.allSourcesCompleted)
+            assertEquals("IntroDB must attempt once + 1 backoff retry", 2, introHits.get())
+            assertEquals("TheIntroDB v2 must be fetched once", 1, theIntroHits.get())
+
+            // Call 2: TheIntroDB v2 is served from per-source cache (0 HTTP calls), IntroDB recovers with [INTRO, OUTRO]
+            val call2Progress = CopyOnWriteArrayList<List<MediaSkipSegment>>()
+            val call2 =
+                runBlocking {
+                    fetchCommunitySkipSegmentsDetailed(
+                        externalIds = epIds,
+                        durationMs = 2_743_000L,
+                        introDbBaseUrl = base,
+                        theIntroDbV2BaseUrl = "$base/v2",
+                        retryDelayMs = 10L,
+                        onProgress = { call2Progress += it },
+                    )
+                }
+            assertEquals("Healthy TheIntroDB v2 must come from cache with ZERO new HTTP requests", 1, theIntroHits.get())
+            assertEquals("Only missing IntroDB should be retried", 3, introHits.get())
+            assertTrue("Call 2 must complete cleanly once IntroDB succeeds", call2.allSourcesCompleted)
+            assertEquals(2, call2.segments.size)
+            assertEquals(SkipSegmentKind.INTRO, call2.segments[0].kind)
+            assertEquals(COMMUNITY_SOURCE_INTRODB, call2.segments[0].source)
+            assertEquals(SkipSegmentKind.OUTRO, call2.segments[1].kind)
+            assertEquals(COMMUNITY_SOURCE_INTRODB, call2.segments[1].source)
+            assertEquals("Should emit cached TheIntroDB v2 first, then merged IntroDB result", 2, call2Progress.size)
+            assertEquals(COMMUNITY_SOURCE_THEINTRODB_V2, call2Progress[0].single().source)
+            assertEquals(2, call2Progress[1].size)
+
+            // Call 3: Both sources are now hot in per-source caches -> ZERO HTTP requests to either source
+            val call3 =
+                runBlocking {
+                    fetchCommunitySkipSegmentsDetailed(
+                        externalIds = epIds,
+                        durationMs = 2_743_000L,
+                        introDbBaseUrl = base,
+                        theIntroDbV2BaseUrl = "$base/v2",
+                        retryDelayMs = 10L,
+                    )
+                }
+            assertEquals("Call 3 must make zero requests to IntroDB", 3, introHits.get())
+            assertEquals("Call 3 must make zero requests to TheIntroDB v2", 1, theIntroHits.get())
+            assertTrue(call3.allSourcesCompleted)
+            assertEquals(call2.segments, call3.segments)
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun singleRetryWithinOneCallRecoversFromTransient503() {
+        clearCommunitySkipDbCache()
+        val introHits = AtomicInteger(0)
+        val server =
+            startMockServer { req, out ->
+                when (req.target) {
+                    "/segments?imdb_id=tt32550101&season=1&episode=2" -> {
+                        if (introHits.incrementAndGet() == 1) {
+                            writeHttp(out, "503 Service Unavailable", """{"error":"upstream"}""")
+                        } else {
+                            writeHttp(
+                                out,
+                                "200 OK",
+                                """{
+                                    "intro": {"start_ms": 0, "end_ms": 30600},
+                                    "outro": {"start_ms": 2300000, "end_ms": 2700000}
+                                }""",
+                            )
+                        }
+                    }
+                    "/v2/media?tmdb_id=254321&season=1&episode=2" ->
+                        writeHttp(out, "200 OK", """{"intro": [], "credits": []}""")
+                    else -> writeHttp(out, "404 Not Found", "{}")
+                }
+            }
+        try {
+            val base = "http://127.0.0.1:${server.localPort}"
+            val epIds = ExternalMediaIds("tt32550101", "254321", isEpisode = true, season = 1, episode = 2)
+
+            val res =
+                runBlocking {
+                    fetchCommunitySkipSegmentsDetailed(
+                        externalIds = epIds,
+                        durationMs = 2_700_000L,
+                        introDbBaseUrl = base,
+                        theIntroDbV2BaseUrl = "$base/v2",
+                        retryDelayMs = 10L,
+                    )
+                }
+            assertEquals(2, introHits.get())
+            assertTrue(res.allSourcesCompleted)
+            assertEquals(2, res.segments.size)
+            assertEquals(SkipSegmentKind.INTRO, res.segments[0].kind)
+            assertEquals(SkipSegmentKind.OUTRO, res.segments[1].kind)
+            assertEquals(COMMUNITY_SOURCE_INTRODB, res.segments[0].source)
+            assertEquals(COMMUNITY_SOURCE_INTRODB, res.segments[1].source)
+
+            // Subsequent lookup is served from cache
+            val cached =
+                runBlocking {
+                    fetchCommunitySkipSegmentsDetailed(
+                        externalIds = epIds,
+                        durationMs = 2_700_000L,
+                        introDbBaseUrl = base,
+                        theIntroDbV2BaseUrl = "$base/v2",
+                        retryDelayMs = 10L,
+                    )
+                }
+            assertEquals(2, introHits.get())
+            assertTrue(cached.allSourcesCompleted)
+            assertEquals(res.segments, cached.segments)
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun definitive404IsCachedWithoutRetryOrRepeatRequests() {
+        clearCommunitySkipDbCache()
+        val introHits = AtomicInteger(0)
+        val theIntroHits = AtomicInteger(0)
+        val server =
+            startMockServer { req, out ->
+                when (req.target) {
+                    "/segments?imdb_id=tt0000404&season=1&episode=9" -> {
+                        introHits.incrementAndGet()
+                        writeHttp(out, "404 Not Found", """{"error":"not_found"}""")
+                    }
+                    "/v2/media?tmdb_id=404404&season=1&episode=9" -> {
+                        theIntroHits.incrementAndGet()
+                        writeHttp(out, "404 Not Found", """{"error":"not_found"}""")
+                    }
+                    else -> writeHttp(out, "404 Not Found", "{}")
+                }
+            }
+        try {
+            val base = "http://127.0.0.1:${server.localPort}"
+            val epIds = ExternalMediaIds("tt0000404", "404404", isEpisode = true, season = 1, episode = 9)
+
+            val first =
+                runBlocking {
+                    fetchCommunitySkipSegmentsDetailed(
+                        externalIds = epIds,
+                        introDbBaseUrl = base,
+                        theIntroDbV2BaseUrl = "$base/v2",
+                        retryDelayMs = 10L,
+                    )
+                }
+            assertTrue(first.segments.isEmpty())
+            assertTrue("Definitive 404 must complete without retry", first.allSourcesCompleted)
+            assertEquals(1, introHits.get())
+            assertEquals(1, theIntroHits.get())
+
+            val second =
+                runBlocking {
+                    fetchCommunitySkipSegmentsDetailed(
+                        externalIds = epIds,
+                        introDbBaseUrl = base,
+                        theIntroDbV2BaseUrl = "$base/v2",
+                        retryDelayMs = 10L,
+                    )
+                }
+            assertTrue(second.segments.isEmpty())
+            assertTrue(second.allSourcesCompleted)
+            assertEquals("Cached 404 must fire zero repeat requests to IntroDB", 1, introHits.get())
+            assertEquals("Cached 404 must fire zero repeat requests to TheIntroDB v2", 1, theIntroHits.get())
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun deriveNextEpisodeExternalIdsCoversSameSeasonCrossSeasonSkippedFallbackAndInvalidCases() {
+        val baseIds = ExternalMediaIds("tt32550101", "254321", isEpisode = true, season = 1, episode = 1)
+        val ep1 = Entry(id = "ep1", name = "第一集", subtitle = "S01E01", itemType = "Episode", seriesId = "ser1")
+
+        // 1. Same-season S01E01 -> S01E02 from subtitle
+        val ep2 = Entry(id = "ep2", name = "第二集", subtitle = "S01E02", itemType = "Episode", seriesId = "ser1")
+        assertEquals(
+            baseIds.copy(season = 1, episode = 2),
+            deriveNextEpisodeExternalIds(baseIds, ep1, ep2),
+        )
+
+        // 2. Cross-season S01E08 -> S02E01 (from subtitle and from name fallback)
+        val ep8Ids = baseIds.copy(season = 1, episode = 8)
+        val ep8 = Entry(id = "ep8", name = "第八集", subtitle = "S01E08", itemType = "Episode", seriesId = "ser1")
+        val s2e1Sub = Entry(id = "ep9", name = "新起点", subtitle = "s02e01", itemType = "Episode", seriesId = "ser1")
+        assertEquals(
+            baseIds.copy(season = 2, episode = 1),
+            deriveNextEpisodeExternalIds(ep8Ids, ep8, s2e1Sub),
+        )
+        val s2e1Name = Entry(id = "ep9b", name = "梦响年代 · S02E01 启程", subtitle = "第 1 集", itemType = "Episode", seriesId = "ser1")
+        assertEquals(
+            baseIds.copy(season = 2, episode = 1),
+            deriveNextEpisodeExternalIds(ep8Ids, ep8, s2e1Name),
+        )
+
+        // 3. Skipped episode S01E02 -> S01E04
+        val ep2Ids = baseIds.copy(season = 1, episode = 2)
+        val ep4 = Entry(id = "ep4", name = "第四集", subtitle = "S01E04", itemType = "Episode", seriesId = "ser1")
+        assertEquals(
+            baseIds.copy(season = 1, episode = 4),
+            deriveNextEpisodeExternalIds(ep2Ids, ep2, ep4),
+        )
+
+        // 4. Fallback to episode + 1 when no SxxExx code is present
+        val plainNext = Entry(id = "ep3", name = "第三集", subtitle = "第 3 集", itemType = "Episode", seriesId = "ser1")
+        assertEquals(
+            baseIds.copy(season = 1, episode = 3),
+            deriveNextEpisodeExternalIds(ep2Ids, ep2, plainNext),
+        )
+
+        // 5. Invalid / ineligible cases return null
+        val movieIds = ExternalMediaIds("tt0816692", "157336", isEpisode = false)
+        assertNull(deriveNextEpisodeExternalIds(movieIds, ep1, ep2))
+        assertNull(deriveNextEpisodeExternalIds(null, ep1, ep2))
+        assertNull(deriveNextEpisodeExternalIds(baseIds, ep1, null))
+        assertNull(deriveNextEpisodeExternalIds(baseIds, ep1, ep1))
+        assertNull(deriveNextEpisodeExternalIds(baseIds, ep1, ep2.copy(id = " ")))
+        assertNull(
+            deriveNextEpisodeExternalIds(
+                baseIds,
+                ep1,
+                ep2.copy(seriesId = "ser_other"),
+            )
+        )
+    }
+
+    @Test
+    fun embyEmptySeriesProviderIdsAreNotNegativeCachedAndBestEffortOfflineMetadataDegradesSafely() {
+        clearEmbySeriesProviderIdsCache()
+        val seriesFetches = AtomicInteger(0)
+        val server =
+            startMockServer { req, out ->
+                when {
+                    req.target.startsWith("/Users/u1/Items/ep_nc1") ->
+                        writeHttp(
+                            out,
+                            "200 OK",
+                            """{
+                                "Id": "ep_nc1",
+                                "Type": "Episode",
+                                "SeriesId": "ser_nc",
+                                "SeasonId": "sea_nc",
+                                "ParentIndexNumber": 1,
+                                "IndexNumber": 1,
+                                "Name": "第一集",
+                                "MediaSources": [{"Id": "ms1", "Container": "mkv", "DirectStreamUrl": "/Videos/ep_nc1/stream.mkv"}],
+                                "Chapters": [
+                                    {"Name": "OP", "StartPositionTicks": 100000000, "MarkerType": "IntroStart"},
+                                    {"Name": "Main", "StartPositionTicks": 1000000000, "MarkerType": "IntroEnd"}
+                                ]
+                            }""",
+                        )
+                    req.target.startsWith("/Users/u1/Items/ser_nc") -> {
+                        if (seriesFetches.incrementAndGet() == 1) {
+                            writeHttp(
+                                out,
+                                "200 OK",
+                                """{"Id": "ser_nc", "Type": "Series", "Name": "梦响年代", "ProviderIds": {}}""",
+                            )
+                        } else {
+                            writeHttp(
+                                out,
+                                "200 OK",
+                                """{"Id": "ser_nc", "Type": "Series", "Name": "梦响年代", "ProviderIds": {"Imdb": "tt32550101", "Tmdb": "254321"}}""",
+                            )
+                        }
+                    }
+                    req.target.contains("/PlaybackInfo") ->
+                        writeHttp(
+                            out,
+                            "200 OK",
+                            """{"PlaySessionId": "ps_nc", "MediaSources": [{"Id": "ms1", "Container": "mkv", "DirectStreamUrl": "/Videos/ep_nc1/stream.mkv"}]}""",
+                        )
+                    req.target == "/MediaSegments/ep_nc1" ->
+                        writeHttp(
+                            out,
+                            "200 OK",
+                            """{"Items": [{"Type": "Intro", "StartTicks": 100000000, "EndTicks": 1000000000}]}""",
+                        )
+                    else -> writeHttp(out, "404 Not Found", "{}")
+                }
+            }
+        try {
+            val base = "http://127.0.0.1:${server.localPort}"
+            val jfSrc = SourceInstance(Kind.JELLYFIN, "Jellyfin", base, "alice", "tok_nc", "u1")
+            val entry = Entry(id = "ep_nc1", name = "第一集", itemType = "Episode", seriesId = "ser_nc")
+
+            // Call 1: Series has empty ProviderIds -> resolves null and MUST NOT negative-cache
+            val first = Emby(jfSrc).play(entry, knownQueue = listOf(entry, entry.copy(id = "ep_nc2")))
+            assertNull(first.externalIds)
+            assertEquals(1, seriesFetches.get())
+
+            // Call 2: Series now returns valid Imdb/Tmdb -> fetches fresh and caches non-empty pair
+            val second = Emby(jfSrc).play(entry, knownQueue = listOf(entry, entry.copy(id = "ep_nc2")))
+            assertEquals(
+                ExternalMediaIds("tt32550101", "254321", isEpisode = true, season = 1, episode = 1),
+                second.externalIds,
+            )
+            assertEquals(2, seriesFetches.get())
+
+            // Call 3: Best-effort offline-override helper backfills chapters, Jellyfin skipSegments & cached externalIds
+            val (chapters, skipSegments, externalIds) = Emby(jfSrc).fetchSkipMetadataBestEffort(entry)
+            assertEquals(2, chapters.size)
+            assertEquals("IntroStart", chapters[0].markerType)
+            assertEquals(1, skipSegments.size)
+            assertEquals(SkipSegmentKind.INTRO, skipSegments[0].kind)
+            assertEquals(second.externalIds, externalIds)
+            assertEquals("Non-empty Series ProviderIds must stay cached on subsequent call", 2, seriesFetches.get())
+        } finally {
+            server.close()
+        }
+
+        // Unreachable server: fetchSkipMetadataBestEffort never throws and preserves entry chapters
+        val closedPort = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+        val offlineSrc =
+            SourceInstance(Kind.JELLYFIN, "OfflineJF", "http://127.0.0.1:$closedPort", "alice", "tok", "u1")
+        val existingChapters = listOf(Chapter("Existing", 12_000L))
+        val (offChapters, offSegments, offIds) =
+            Emby(offlineSrc).fetchSkipMetadataBestEffort(
+                Entry(id = "ep_off", name = "Offline", itemType = "Episode", chapters = existingChapters)
+            )
+        assertEquals(existingChapters, offChapters)
+        assertTrue(offSegments.isEmpty())
+        assertNull(offIds)
     }
 }

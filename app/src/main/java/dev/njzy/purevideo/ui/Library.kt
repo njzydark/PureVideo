@@ -1719,14 +1719,29 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
                     } else null
                 val t =
                     if (completedLocal != null) {
+                        val (metaChapters, metaSkipSegments, metaExternalIds) =
+                            if (src.isMediaServer) {
+                                runCatching { Emby(src).fetchSkipMetadataBestEffort(e) }
+                                    .getOrElse { Triple(e.chapters, emptyList(), null) }
+                            } else {
+                                Triple(e.chapters, emptyList(), null)
+                            }
+                        val enrichedEntry =
+                            if (e.chapters.isEmpty() && metaChapters.isNotEmpty()) {
+                                e.copy(chapters = metaChapters)
+                            } else {
+                                e
+                            }
                         val baseTarget =
                             PlaybackTarget(
                                 source = src,
-                                item = e,
+                                item = enrichedEntry,
                                 url = e.id,
                                 episodeQueue = effectiveQueue,
                                 seriesSeasons = if (src.isMediaServer && isActiveBrowseShelf) frame.page.seasons else emptyList(),
                                 selectedSeasonId = if (src.isMediaServer && isActiveBrowseShelf) frame.page.selectedSeasonId else "",
+                                skipSegments = metaSkipSegments,
+                                externalIds = metaExternalIds,
                             )
                         offline.buildLocalOverrideTarget(baseTarget, completedLocal)
                     } else {
