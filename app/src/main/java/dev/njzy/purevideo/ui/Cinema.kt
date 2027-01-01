@@ -184,6 +184,8 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
     private var seasonFetchJob: Job? = null
     var time by mutableLongStateOf(if (initialTarget.isLive) 0L else (l.start ?: p.pos).coerceAtLeast(0L))
     var duration by mutableLongStateOf(if (initialTarget.isLive) 0L else (initialTarget.title?.duration ?: initialTarget.item.duration))
+    var bufferedMs by mutableLongStateOf(0L)
+    var seekPreviewFrame by mutableStateOf<SeekPreviewFrame?>(null)
     val liveSessionStartMonoMs: Long = elapsedRealtime()
     private var liveQualityJob: Job? = null
 
@@ -353,6 +355,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
     var volumePopoverOpen by mutableStateOf(false)
     var hasBottomPopoverOpen by mutableStateOf(false)
     var timelineTapPreviewActive by mutableStateOf(false)
+    var timelineTapPreviewMs by mutableStateOf<Long?>(null)
     internal var activePopover by mutableStateOf(BottomPopover.NONE)
     var shortcutHudText by mutableStateOf("")
     var shortcutHudSeq by mutableIntStateOf(0)
@@ -549,12 +552,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
     }
 
     val isLocalPlayback: Boolean
-        get() =
-            t.source.kind == Kind.LOCAL ||
-                t.source.kind == Kind.OFFLINE ||
-                t.url.startsWith("content:", ignoreCase = true) ||
-                t.url.startsWith("file:", ignoreCase = true) ||
-                t.url.startsWith("/")
+        get() = isLocalOrOfflinePlaybackUrl(t.source.kind, t.url)
 
     fun sampleCurrentSpeedBps(nowMs: Long = elapsedRealtime()): Long {
         if (isLocalPlayback) return 0L
@@ -575,6 +573,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
     fun resetNetworkAndSeekState() {
         pendingSeek.cancel()
         pendingSeekActive = false
+        bufferedMs = 0L
         speedMeter.reset()
         uidBandwidthSampler.reset()
         lastUidBandwidthSampleAtMs = 0L
@@ -1225,6 +1224,8 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         autoNextCountdownSec = 0
         autoNextDismissedForKey = ""
         autoNextTriggeredForKey = autoNextSessionKey
+        bufferedMs = 0L
+        seekPreviewFrame = null
         if (candidate.preserveEpisodeQueue) {
             switchEpisode(candidate.entry, queue = t.episodeQueue)
         } else {
@@ -1258,6 +1259,8 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         autoNextCountdownSec = 0
         autoNextDismissedForKey = ""
         autoNextTriggeredForKey = autoNextSessionKey
+        bufferedMs = 0L
+        seekPreviewFrame = null
         cancelRetry()
         save()
         if (started) {
@@ -1414,6 +1417,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         triedFallbackVideoUrls.clear()
         l.vault.set("bili_pref_qn", "${option.qn}")
         time = resumeAt
+        bufferedMs = 0L
         retryController.setSeekPosition(resumeAt)
         error = ""
         loading = true
@@ -1438,6 +1442,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         triedFallbackAudioIds.clear()
         l.vault.set("bili_pref_audio", "${option.id}")
         time = resumeAt
+        bufferedMs = 0L
         retryController.setSeekPosition(resumeAt)
         error = ""
         loading = true
@@ -1852,6 +1857,8 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
         autoNextCountdownSec = 0
         autoNextDismissedForKey = ""
         autoNextTriggeredForKey = autoNextSessionKey
+        bufferedMs = 0L
+        seekPreviewFrame = null
         reportBiliHistory(force = true)
         save()
         l.play(
@@ -2708,6 +2715,7 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
             if (activeRenderers === factory) activeRenderers = null
             activeDiscRef.set(null)
             exo = null
+            bufferedMs = 0L
             pgsCache.reset()
             cue = emptyList()
             assBitmap = null
@@ -3193,11 +3201,23 @@ fun Cinema(l: Library, t: PlaybackTarget) {
             if (exoPlayer != null) {
                 if (a.t.isLive) {
                     a.duration = 0L
+                    if (a.bufferedMs != 0L) a.bufferedMs = 0L
                     if (a.playing && !a.loading) {
                         a.time = a.currentLiveClockMs()
                     }
                 } else {
                     if (exoPlayer.duration > 0) a.duration = exoPlayer.duration
+                    val nextBuffered =
+                        resolveBufferedPositionMs(
+                            rawBufferedMs = exoPlayer.bufferedPosition,
+                            durationMs = a.duration,
+                            isLive = false,
+                            isLocalPlayback = a.isLocalPlayback,
+                            isMvc = mvcPlayer != null || a.isMvc3d,
+                        )
+                    if (a.bufferedMs != nextBuffered) {
+                        a.bufferedMs = nextBuffered
+                    }
                     val isReady = exoPlayer.playbackState == Player.STATE_READY
                     if (isReady || a.pendingSeek.isPending) {
                         val pos =
@@ -3216,6 +3236,7 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                     }
                 }
             } else if (mvcPlayer != null) {
+                if (a.bufferedMs != 0L) a.bufferedMs = 0L
                 if (a.pendingSeek.isPending) {
                     val pos =
                         a.pendingSeek.resolveReportedPosition(
@@ -3231,6 +3252,8 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                 } else if (a.time > 0L) {
                     a.retryController.notePosition(a.time)
                 }
+            } else {
+                if (a.bufferedMs != 0L) a.bufferedMs = 0L
             }
             val mvcQueueStarved =
                 mvcPlayer != null &&
@@ -4090,9 +4113,65 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                 dmDepthDp = dmDepthDp,
                 dmTiltDeg = dmTiltDeg,
             )
+        val seekPreviewSession =
+            remember(a.t.key, a.t.seekPreview) {
+                a.t.seekPreview?.takeIf { !a.t.isLive }?.let { spec ->
+                    SeekPreviewSession(
+                        trackKey = a.t.key,
+                        initialSpec = spec,
+                        durationMsProvider = { a.duration },
+                    )
+                }
+            }
+        DisposableEffect(seekPreviewSession) {
+            a.seekPreviewFrame = null
+            seekPreviewSession?.startBackgroundPrepare()
+            onDispose {
+                seekPreviewSession?.close()
+                a.seekPreviewFrame = null
+            }
+        }
+        LaunchedEffect(seekPreviewSession) {
+            if (seekPreviewSession == null) {
+                a.seekPreviewFrame = null
+            } else {
+                launch {
+                    snapshotFlow {
+                        when {
+                            a.t.isLive || a.duration <= 0L -> null
+                            a.candidate != null -> a.candidate
+                            a.timelineTapPreviewMs != null -> a.timelineTapPreviewMs
+                            else -> (a.gestureHudState as? SpatialGestureHudState.HorizontalScrub)?.targetMs
+                        }
+                    }.collect { posMs ->
+                        seekPreviewSession.requestPosition(posMs)
+                    }
+                }
+                seekPreviewSession.currentFrame.collect { frame ->
+                    a.seekPreviewFrame = frame
+                }
+            }
+        }
+        val aboveScreenDanmakuAlphaMult by
+            animateFloatAsState(
+                targetValue =
+                    resolveAboveScreenDanmakuAlphaMultiplier(
+                        preferredPosition = preferredGestureHudPos,
+                        hudVisible = effectiveGestureHudState !is SpatialGestureHudState.Hidden,
+                        aboveScreenDanmakuActive = showAboveScreenDanmaku,
+                    ),
+                animationSpec =
+                    composeTween(
+                        durationMillis = 150,
+                        easing = FastOutSlowInEasing,
+                    ),
+                label = "aboveScreenDanmakuGestureDim",
+            )
         SpatialGestureHudOverlay(
             hudState = effectiveGestureHudState,
             placement = gestureHudPlacement,
+            bufferedMsProvider = { a.bufferedMs },
+            previewFrameProvider = { a.seekPreviewFrame },
         )
         if (showAboveScreenDanmaku) {
             val stripH = aboveDanmakuStripH
@@ -4114,7 +4193,11 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                 enableMaterialBackground = false,
             ) {
                 MakeAugmentNonTouchable()
-                Box(Modifier.size(fittedRect.width.dp, stripH.dp).clipToBounds()) {
+                Box(
+                    Modifier.size(fittedRect.width.dp, stripH.dp)
+                        .graphicsLayer { alpha = aboveScreenDanmakuAlphaMult }
+                        .clipToBounds()
+                ) {
                     BiliDanmakuOverlay(
                         a = a,
                         areaRatioOverride = 1f,

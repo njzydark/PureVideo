@@ -2817,6 +2817,27 @@ class Emby(val s: SourceInstance) {
             } else {
                 null
             }
+        val seekPreview =
+            if (isLiveItem) {
+                null
+            } else {
+                when (s.kind) {
+                    Kind.JELLYFIN ->
+                        buildJellyfinTrickplaySpec(
+                            source = s,
+                            itemId = e.id,
+                            mediaSourceId = mediaId,
+                            itemObj = full,
+                        )
+                    Kind.EMBY ->
+                        buildEmbyBifSpec(
+                            source = s,
+                            itemId = e.id,
+                            mediaSourceId = mediaId,
+                        )
+                    else -> null
+                }
+            }
         return PlaybackTarget(
             source = s,
             item = updatedEntry,
@@ -2829,6 +2850,7 @@ class Emby(val s: SourceInstance) {
             selectedSeasonId = selectedSeasonId,
             skipSegments = skipSegments,
             externalIds = externalIds,
+            seekPreview = seekPreview,
         )
     }
 
