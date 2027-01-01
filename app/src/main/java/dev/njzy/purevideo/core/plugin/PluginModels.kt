@@ -41,6 +41,9 @@ data class PluginManifest(
     val updateUrl: String = "",
     val sha256: String = "",
     val entry: String = "plugin.js",
+    val minAppVersion: String = "",
+    val maxAppVersion: String = "",
+    val requiredHostCapabilities: List<String> = emptyList(),
 ) {
     fun accentColorLong(): Long {
         val clean = accentColor.trim().removePrefix("#")
@@ -81,7 +84,12 @@ data class PluginUpdateCheckResult(
     val hasUpdate: Boolean,
     val remoteManifest: PluginManifest? = null,
     val message: String = "",
-)
+    val compatible: Boolean = true,
+    val compatibility: PluginCompatibilityResult? = null,
+) {
+    val canApplyUpdate: Boolean
+        get() = hasUpdate && compatible
+}
 
 data class PluginTabSpec(
     val id: String,
@@ -358,6 +366,19 @@ fun validatePluginManifest(manifest: PluginManifest): String? {
             return "插件 updateUrl 必须为 http(s) 地址"
         }
     }
+    if (manifest.minAppVersion.isNotBlank() && parseStrictSemver(manifest.minAppVersion) == null) {
+        return "插件 minAppVersion 格式无效：${manifest.minAppVersion}"
+    }
+    if (manifest.maxAppVersion.isNotBlank() && parseStrictSemver(manifest.maxAppVersion) == null) {
+        return "插件 maxAppVersion 格式无效：${manifest.maxAppVersion}"
+    }
+    if (
+        manifest.minAppVersion.isNotBlank() &&
+            manifest.maxAppVersion.isNotBlank() &&
+            compareStrictSemver(manifest.minAppVersion, manifest.maxAppVersion) > 0
+    ) {
+        return "插件版本兼容区间无效（minAppVersion 高于 maxAppVersion）"
+    }
     return null
 }
 
@@ -395,18 +416,8 @@ fun isHostAllowedByPluginManifest(host: String, allowedDomains: List<String>): B
     }
 }
 
-/** Compares semantic version strings (`1.2.10` > `1.2.3`). Returns >0 if `a > b`. */
-fun compareSemver(a: String, b: String): Int {
-    val pa = a.trim().removePrefix("v").substringBefore('-').split('.').map { it.toIntOrNull() ?: 0 }
-    val pb = b.trim().removePrefix("v").substringBefore('-').split('.').map { it.toIntOrNull() ?: 0 }
-    val n = maxOf(pa.size, pb.size)
-    for (i in 0 until n) {
-        val va = pa.getOrElse(i) { 0 }
-        val vb = pb.getOrElse(i) { 0 }
-        if (va != vb) return va.compareTo(vb)
-    }
-    return 0
-}
+/** Compares semantic version strings (`1.2.10` > `1.2.3`, `1.0.0` > `1.0.0-beta.1`). Returns >0 if `a > b`. */
+fun compareSemver(a: String, b: String): Int = compareStrictSemver(a, b)
 
 private val REDACT_HEADER_REGEX =
     Regex("""(?i)\b(cookie|set-cookie|authorization|x-goog-authuser|sapisid|sapisidhash|access_token|refresh_token|device_code|user_code|client_secret|po_token|pot|token|secret|apikey|api_key)\b\s*[:=]\s*[^\s,;}"']+""")
@@ -461,6 +472,9 @@ fun parsePluginManifestObject(obj: JsonObject): PluginManifest {
         updateUrl = obj.optStr("updateUrl"),
         sha256 = obj.optStr("sha256"),
         entry = obj.optStr("entry", "plugin.js"),
+        minAppVersion = obj.optStr("minAppVersion"),
+        maxAppVersion = obj.optStr("maxAppVersion"),
+        requiredHostCapabilities = obj.optStringList("requiredHostCapabilities"),
     )
 }
 

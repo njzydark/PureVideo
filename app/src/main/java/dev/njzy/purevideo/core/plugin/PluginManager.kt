@@ -36,6 +36,8 @@ class PluginManager(
     private val webViewChallengeRunner: PluginWebViewChallengeRunner = NoOpWebViewChallengeRunner,
     private val engineFactory: (HostBridgeCallback) -> JsEngine = { cb -> QuickJsEngine(cb) },
     private val catalogLoader: () -> List<PluginCatalogItem> = { emptyList() },
+    private val currentAppVersion: String = resolveCurrentHostAppVersion(),
+    private val hostCapabilities: Set<String> = DEFAULT_HOST_CAPABILITIES,
 ) {
     private val gson = Gson()
     private val activeRuntimes = ConcurrentHashMap<String, PluginRuntime>()
@@ -60,6 +62,13 @@ class PluginManager(
 
     fun listCatalog(): List<PluginCatalogItem> =
         runCatching { catalogLoader() }.getOrDefault(emptyList())
+
+    fun evaluateCompatibility(manifest: PluginManifest): PluginCompatibilityResult =
+        evaluatePluginCompatibility(
+            manifest = manifest,
+            currentAppVersion = currentAppVersion,
+            hostCapabilities = hostCapabilities,
+        )
 
     private fun readInstalledRecord(pluginId: String): InstalledPluginRecord? {
         val mf = manifestFile(pluginId)
@@ -90,6 +99,8 @@ class PluginManager(
     ): InstalledPluginRecord {
         val manifestErr = validatePluginManifest(bundle.manifest)
         if (manifestErr != null) throw Failure(manifestErr)
+        val compat = evaluateCompatibility(bundle.manifest)
+        if (!compat.isCompatible) throw Failure(compat.message)
         if (bundle.script.isBlank()) throw Failure("插件脚本为空")
 
         val actualSha = computeSha256Hex(bundle.script)
@@ -178,6 +189,10 @@ class PluginManager(
                     parsePluginBundleJson(trimmed, sourceUrl = cleanUrl)
                 } else {
                     val manifest = parsePluginManifestObject(root)
+                    val manifestErr = validatePluginManifest(manifest)
+                    if (manifestErr != null) throw Failure(manifestErr)
+                    val compat = evaluateCompatibility(manifest)
+                    if (!compat.isCompatible) throw Failure(compat.message)
                     val entryUrl =
                         parsed.resolve(manifest.entry.ifBlank { "plugin.js" })?.toString()
                             ?: throw Failure("无法解析插件入口脚本地址")
@@ -217,6 +232,19 @@ class PluginManager(
         val err = validatePluginManifest(remoteManifest)
         if (err != null) throw Failure(err)
         val newer = compareSemver(remoteManifest.version, installed.manifest.version) > 0
+        val compat = evaluateCompatibility(remoteManifest)
+        if (newer && !compat.isCompatible) {
+            return PluginUpdateCheckResult(
+                pluginId = pluginId,
+                currentVersion = installed.manifest.version,
+                remoteVersion = remoteManifest.version,
+                hasUpdate = true,
+                remoteManifest = remoteManifest,
+                message = "发现新版本 v${remoteManifest.version}，但${compat.message}",
+                compatible = false,
+                compatibility = compat,
+            )
+        }
         return PluginUpdateCheckResult(
             pluginId = pluginId,
             currentVersion = installed.manifest.version,
@@ -224,6 +252,8 @@ class PluginManager(
             hasUpdate = newer,
             remoteManifest = remoteManifest,
             message = if (newer) "发现新版本 v${remoteManifest.version}" else "已是最新版本 v${installed.manifest.version}",
+            compatible = compat.isCompatible,
+            compatibility = compat,
         )
     }
 
@@ -246,6 +276,10 @@ class PluginManager(
                     parsePluginBundleJson(trimmed, sourceUrl = updateUrl)
                 } else {
                     val manifest = parsePluginManifestObject(root)
+                    val manifestErr = validatePluginManifest(manifest)
+                    if (manifestErr != null) throw Failure(manifestErr)
+                    val compat = evaluateCompatibility(manifest)
+                    if (!compat.isCompatible) throw Failure(compat.message)
                     val entryUrl =
                         parsed.resolve(manifest.entry.ifBlank { "plugin.js" })?.toString()
                             ?: throw Failure("无法解析更新脚本地址")
@@ -257,6 +291,10 @@ class PluginManager(
             }
         if (bundle.manifest.id != pluginId) {
             throw Failure("热更新包 ID 与当前插件不匹配")
+        }
+        val compat = evaluateCompatibility(bundle.manifest)
+        if (!compat.isCompatible) {
+            throw Failure(compat.message)
         }
         return installFromBundle(bundle, installSource = installed.installSource.ifBlank { "url" })
     }

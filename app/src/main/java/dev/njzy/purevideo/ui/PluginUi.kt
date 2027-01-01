@@ -175,7 +175,13 @@ internal fun PluginManagerSheetContent(
                             PVText(
                                 upd.message,
                                 style = PicoTheme.typography.labelMedium.copy(fontSize = 12.sp),
-                                color = if (upd.hasUpdate) PVColors.accent else PVColors.textTertiary,
+                                color =
+                                    when {
+                                        upd.canApplyUpdate -> PVColors.accent
+                                        upd.hasUpdate && !upd.compatible -> Color(0xFFFFB74D)
+                                        else -> PVColors.textTertiary
+                                    },
+                                maxLines = 3,
                             )
                         }
 
@@ -198,7 +204,7 @@ internal fun PluginManagerSheetContent(
                             ) {
                                 expandedDomainsId = if (domainsOpen) "" else m.id
                             }
-                            if (upd?.hasUpdate == true) {
+                            if (upd?.canApplyUpdate == true) {
                                 Pill("应用热更新 v${upd.remoteVersion}", icons.Refresh, white = true, compact = true) {
                                     if (!busyAction) {
                                         busyAction = true
@@ -296,6 +302,7 @@ internal fun PluginManagerSheetContent(
                 unaddedCatalog.forEach { item ->
                     val m = item.manifest
                     val already = installed.firstOrNull { it.manifest.id == m.id }
+                    val compat = remember(m) { l.plugins.evaluateCompatibility(m) }
                     Row(
                         Modifier.fillMaxWidth()
                             .clip(RoundedCornerShape(14.dp))
@@ -322,19 +329,24 @@ internal fun PluginManagerSheetContent(
                                 ),
                             )
                             PVText(
-                                m.description.ifBlank { "动态 JS 插件 · ${m.allowedDomains.size} 个声明域名" },
+                                if (!compat.isCompatible) compat.message
+                                else m.description.ifBlank { "动态 JS 插件 · ${m.allowedDomains.size} 个声明域名" },
                                 style = PicoTheme.typography.bodySmall.copy(fontSize = 12.sp),
-                                color = PVColors.textSecondary,
+                                color = if (!compat.isCompatible) Color(0xFFFFB74D) else PVColors.textSecondary,
                                 maxLines = 2,
                             )
                         }
                         Pill(
-                            if (already != null) "更新并打开" else "安装并启用",
-                            icons.Add,
-                            white = true,
+                            if (!compat.isCompatible) "需更新应用"
+                            else if (already != null) "更新并打开"
+                            else "安装并启用",
+                            if (compat.isCompatible) icons.Add else icons.Info,
+                            white = compat.isCompatible,
                             compact = true,
                         ) {
-                            if (!busyAction) {
+                            if (!compat.isCompatible) {
+                                statusBanner = compat.message
+                            } else if (!busyAction) {
                                 busyAction = true
                                 statusBanner = "正在安装 ${m.name}…"
                                 l.scope.launch {
