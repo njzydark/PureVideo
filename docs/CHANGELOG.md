@@ -1,7 +1,33 @@
-# PureVideo 完整版本变更归档（`v1.0.0` → `v1.0.56`）
+# PureVideo 完整版本变更归档（`v1.0.0` → `v1.0.57`）
 
-> 本文件完整归档 PureVideo 自 `v1.0.0` 至 `v1.0.56` 的历次正式版功能清单、B3110 真机硬件实证数据、性能基准对比与空间实拍验收矩阵。  
+> 本文件完整归档 PureVideo 自 `v1.0.0` 至 `v1.0.57` 的历次正式版功能清单、B3110 真机硬件实证数据、性能基准对比与空间实拍验收矩阵。  
 > 最新正式版交付概要请见根目录 [REPORT.md](../REPORT.md)。
+
+---
+
+## `v1.0.57` 零配置跳过片头片尾（社区库双源回退与静默预取）、进度条已缓冲轨道与服务端原生缩略图预览（2027-01-01）
+
+<!-- release-notes:start -->
+### 零配置跳过片头 / 前情提要 / 片尾
+- **全源自动识别，零设置负担**：播放 Emby / Jellyfin 剧集或电影时，自动按优先级融合 Jellyfin MediaSegments、Emby `MarkerType` 与 MKV 章节，并在服务端未标注片段时后台匿名回退至社区开源片段库（**IntroDB** 与 **TheIntroDB v2**），命中的片头、前情提要或片尾区间自动在银幕右下角浮现轻盈的「跳过片头 / 跳过前情提要 / 跳过片尾」微胶囊（含彩蛋片尾保护）
+- **渐进融合、弱网自愈与零等待连播**：双社区库渐进式返回（任一源先到先显示、后续互补合并），单源超时或失败绝不污染缓存并在必要时后台自动重试；进入片尾或连播倒计时前自动静默预取下一集片头数据，切集即刻命中；离线已缓存的 Emby / Jellyfin 影片在有网时也会温和补全章节与片头片尾元数据，无网时零阻塞直播
+
+### 进度条已缓冲轨道与服务端原生缩略图预览
+- **三层进度条已缓冲指示**：底部控制栏进度条与银幕横滑 Mini 进度条同步升级为克制的三层视觉轨道（底轨 `20%` → 已缓冲 `46%` → 已播放 `95%`），网络点播实时直观呈现缓冲进度，直播、本地/离线及 3D 蓝光原盘保持纯净单层
+- **服务端原生拖拽缩略图预览**：拖拽进度条或银幕左右滑动调进度时，直接按需加载服务端原生预览图（完整支持 **Jellyfin 10.9+ Trickplay** 雪碧图、**Emby `.bif` HTTP Range** 单帧按需拉取与 **B 站 `/x/player/videoshot`** 10×10 雪碧图），零本机硬解抽帧开销、零起播阻塞；无预览源时自然保持简洁时间胶囊
+- **零跳动锚定与顶部弹幕柔暗叠加**：Mini 进度条四位置统一采用底边中心锚定，异步缩略图淡入时进度条纹丝不动；胶囊位于银幕上方且开启 B 站顶部 3D 弹幕时，自动沿 `+Z` 浮叠并柔和压暗背景弹幕，预览画面始终清晰易读
+<!-- release-notes:end -->
+
+> 正式版 `v1.0.57` (`versionCode = 157`) · 字节数 `55,543,539` B（`52.97 MiB`） · SHA-256 `75c0463edb93387f24bbd36ccdb83fc3c2f8a71816c49d4d379bb71dff571788` · JVM 单测 `378 / 378 PASS`（`CoreTest` 187 + `SpatialScreenGesturesTest` 38 + `UpdatePolicyTest` 28 + `MediaSkipSegmentsTest` 18 + `BiliHighBitrateStreamingTest` 16 + `CinemaMultiWindowTest` 16 + `SeekPreviewTest` 15 + `BiliKeepAliveAndPlaybackStabilityTest` 14 + `EmbyJellyfinCompatTest` 11 + `LanMediaDiscoveryTest` 9 + `MainlineFixesTest` 6 + `SpatialOnboardingTest` 6 + `SmbServerRootTest` 5 + `LanDiscoverySessionTest` 4 + `PlayerControlsAutoHideTest` 4 + `VaultSourceTest` 1） · 全部 15 个 `arm64-v8a` `.so` 通过 16 KiB `PT_LOAD` 对齐校验 · 无私钥 Vibe Lab 三变体合规门禁 0 违规、0 新增权限。
+
+1. **零配置 Emby / Jellyfin 跳过片头/前情提要/片尾与社区库高可用双源回退（`core/source/CommunitySkipDb.kt` · `core/source/Emby.kt` · `ui/OverlayLayout.kt` · `ui/Cinema.kt` · `ui/Library.kt` · `core/model/Models.kt` · `MediaSkipSegmentsTest.kt` · PR [#19](https://github.com/njzydark/PureVideo/pull/19) & PR [#21](https://github.com/njzydark/PureVideo/pull/21)）**
+   - `Emby.kt` 提取 `parseEmbyChapters()` 并在 `Emby.play()` 期间回填 `/Users/{userId}/Items/{itemId}` 章节与剧集级 `ProviderIds`（`Imdb`/`Tmdb`，内存 LRU 缓存且禁止对空 `ProviderIds` 做负缓存），新增低超时无抛错 `fetchSkipMetadataBestEffort()` 为离线缓存覆盖播放补全章节、Jellyfin `skipSegments` 与 `externalIds`。
+   - `CommunitySkipDb.kt` 以独立无 Cookie / 无鉴权短超时客户端（`connect 2.5s / read 3s / call 4s`）并发请求 **IntroDB** 与 **TheIntroDB v2**，实现渐进式双源互补融合（`IntroDB > TheIntroDB v2`）、按单源独立状态隔离缓存杜绝局部超时毒化、单次 12s 后台自愈重试、确认 `404` 负缓存，以及在片尾 / 末尾 30s / 自动连播倒计时期间通过 `deriveNextEpisodeExternalIds()` 静默预取下一集片头区间。
+   - `OverlayLayout.kt` 统一 4 级严格优先级（**Jellyfin MediaSegments > Emby/B 站 `MarkerType` > 有效 MKV 章节名 > 社区库**），放宽长冷开场上限至 `max(6min, min(15min, 35%))`，拦截损坏章节并保留片尾彩蛋保护（`hasPostCredits`）。
+2. **进度条三层已缓冲轨道、服务端原生缩略图预览与零跳动空间叠加（`core/source/SeekPreview.kt` · `ui/SpatialTimeline.kt` · `ui/SpatialGestureHud.kt` · `ui/OverlayLayout.kt` · `ui/Cinema.kt` · `ui/Controls.kt` · `core/source/Emby.kt` · `core/source/bili/*` · `SeekPreviewTest.kt` · PR [#20](https://github.com/njzydark/PureVideo/pull/20)）**
+   - 在线点播源（Emby / Jellyfin / B 站 / WebDAV / SMB / 网络直链）暴露 ExoPlayer `bufferedPosition`，在底控 `SpatialTimelineRail` 与银幕横滑 `SpatialGestureHud` 统一渲染 `20% / 46% / 95%` 三层进度轨（直播、本地/离线与 3D MVC 维持 `0L`）。
+   - `SeekPreview.kt` 实现全协议服务端原生缩略图按需解析（Jellyfin 10.9+ `Item.Trickplay` 优先 `320` 宽同源鉴权网格裁图、Emby 64 字节小端 Roku `.bif` HTTP `Range` 单帧拉取含 `<= 12 MiB` `200 OK` 回退与 404 负缓存、B 站 `/x/player/videoshot` 10×10 雪碧图含首零哨兵与 `Referer`），内置 `4` 张 `RGB_565` 雪碧图 + `24` 帧有界 LRU，并以离散格键去重 + 分离式单飞雪碧图拉取彻底杜绝 60–90 Hz 连续快进饿死下载。
+   - 底栏预览挂载仅在拖拽/点按期存在的非触摸 `Augment`（`168×95 dp` 等比毛玻璃预览卡 + 时间戳/章节名）；`SpatialGestureHud` 4 组锚点全部统一 `BottomCenter` 零跳动固定，并在 `ABOVE_SCREEN` 遇到顶部 B 站 3D 弹幕时沿 `+Z` 浮叠并平滑压暗弹幕至 `25%`。
 
 ---
 
