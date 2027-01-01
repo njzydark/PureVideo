@@ -1,0 +1,856 @@
+package dev.njzy.purevideo.ui
+
+import android.os.SystemClock
+import android.util.Log
+import android.widget.Toast
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import com.pico.spatial.core.container.SpatialViewContent
+import com.pico.spatial.core.ecs.AttachmentPanelComponent
+import com.pico.spatial.core.ecs.Entity
+import com.pico.spatial.core.ecs.TransformComponent
+import com.pico.spatial.core.math.Quat
+import com.pico.spatial.core.math.Vector3
+import com.pico.spatial.tracking.hmd.HMDTrackingProvider
+import com.pico.spatial.ui.foundation.content.AttachmentPanelBuilder
+import com.pico.spatial.ui.foundation.content.SpatialViewAttachments
+import com.pico.spatial.ui.foundation.gesture.SpatialPointerInfo
+import com.pico.spatial.ui.foundation.gesture.TargetEntity
+import com.pico.spatial.ui.foundation.gesture.detectSpatialPointerEvent
+import com.pico.spatial.ui.platform.LengthUnit
+import com.pico.spatial.ui.platform.LocalPhysicalLengthConverter
+import com.pico.spatial.ui.platform.LocalSpatialContainerRecenterManager
+import com.pico.spatial.ui.platform.SpatialContainerRecenterListener
+import dev.njzy.purevideo.core.model.CinemaEnvMode
+import dev.njzy.purevideo.core.model.DanmakuDisplayMode
+import dev.njzy.purevideo.core.model.DanmakuPosition
+import dev.njzy.purevideo.core.model.Kind
+import dev.njzy.purevideo.core.model.Prefs
+import dev.njzy.purevideo.core.scene.ResolvedCinemaSceneState
+import dev.njzy.purevideo.core.scene.StageDanmakuStripLayout
+import dev.njzy.purevideo.core.scene.StageOrigin
+import dev.njzy.purevideo.core.scene.StageScenePresenter
+import dev.njzy.purevideo.core.scene.StageScreenPlacement
+import dev.njzy.purevideo.core.scene.computeStageAboveDanmakuStripLayout
+import dev.njzy.purevideo.core.scene.computeStageCaptionZOffsetMeters
+import dev.njzy.purevideo.core.scene.computeStageOrigin
+import dev.njzy.purevideo.core.scene.projectStagePoseHorizontalMeters
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.sin
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
+
+private const val SCENE_HOST_TAG = "PureVideoSceneHost"
+
+internal class StageHostHandle(
+    val content: SpatialViewContent,
+    val curtain: Entity,
+    val seal: Entity,
+)
+
+internal val Entity.stageTransform: TransformComponent
+    get() = checkNotNull(components[TransformComponent::class.java])
+
+/**
+ * Pure JVM predicate determining whether a requested Stage-owning scene failed to attach after
+ * the Stage transition settled (e.g. denied `openStage` or failed Stage `SpatialView` init).
+ */
+internal fun isMissingSceneStage(
+    ownsScreenGeometry: Boolean,
+    target: CinemaEnvTarget,
+    transitioning: Boolean,
+    attached: Boolean,
+): Boolean =
+    ownsScreenGeometry &&
+        target.mode != CinemaEnvMode.PASSTHROUGH &&
+        !transitioning &&
+        !attached
+
+/**
+ * Resolves active spatial danmaku overlay position for BOTH Bilibili and `Kind.PLUGIN` live chat
+ * sources whenever overlay/both mode is enabled.
+ */
+internal fun resolveDanmakuOverlayPosition(
+    supportsSpatialDanmaku: Boolean,
+    p: Prefs,
+): DanmakuPosition? =
+    if (supportsSpatialDanmaku && p.dm && DanmakuDisplayMode.fromPref(p.dmMode) != DanmakuDisplayMode.SIDEBAR) {
+        DanmakuPosition.fromPref(p.dmPosition)
+    } else null
+
+internal fun danmakuOverlayPosition(kind: Kind, p: Prefs): DanmakuPosition? =
+    resolveDanmakuOverlayPosition(supportsSpatialDanmaku = kind == Kind.BILI, p = p)
+
+/**
+ * Pure JVM pointer-stream adapter translating PICO Stage `SpatialPointerInfo` frames (or synthetic
+ * test frames) into unified [ScreenGestureHandler] calls so `v1.0.56` double-tap pause, long-press
+ * speed boost, and horizontal drag scrubbing work identically on Stage-borrowed cinema screens,
+ * aligned to the room's entry yaw angle.
+ */
+internal class StagePointerGestureDriver(
+    private val density: Float,
+    private val originYawProvider: () -> Float,
+    private val handlerProvider: () -> ScreenGestureHandler?,
+    private val fallbackTapProvider: () -> Unit = {},
+) {
+    private var trackedPointerId: Long = Long.MIN_VALUE
+    private var trackedYawRad: Float = 0f
+    private val coordinateTracker = SpatialPointerCoordinateTracker()
+
+    fun onFrame(
+        pointerId: Long,
+        isDown: Boolean,
+        isUp: Boolean,
+        pressed: Boolean,
+        viewXPx: Float,
+        viewYPx: Float,
+        poseX: Float,
+        poseY: Float,
+        poseZ: Float,
+        nowMs: Long,
+    ): Boolean {
+        val handler = handlerProvider()
+        if (isDown) {
+            if (trackedPointerId != Long.MIN_VALUE && trackedPointerId != pointerId) {
+                return false
+            }
+            trackedPointerId = pointerId
+            trackedYawRad = originYawProvider()
+            coordinateTracker.begin(
+                viewXPx = viewXPx,
+                viewYPx = viewYPx,
+                density = density,
+                preferDevicePose = true,
+                poseX = poseX,
+                poseY = poseY,
+                poseZ = poseZ,
+            )
+            handler?.onDown(pointerId, GestureInputChannel.SPATIAL_ECS, nowMs)
+            return true
+        }
+        if (pointerId != trackedPointerId) return false
+        if (isUp || !pressed) {
+            trackedPointerId = Long.MIN_VALUE
+            coordinateTracker.reset()
+            if (handler != null) {
+                handler.onUp(pointerId, nowMs)
+            } else {
+                fallbackTapProvider()
+            }
+            return true
+        }
+        // Compute screen-local horizontal delta accounting for Stage room yaw when 3D pose is active
+        val rawDelta =
+            coordinateTracker.computeDelta(
+                viewXPx = viewXPx,
+                viewYPx = viewYPx,
+                poseX = poseX,
+                poseY = poseY,
+                poseZ = poseZ,
+            )
+        val dxDp =
+            if (rawDelta.usedDevicePose && poseX.isFinite() && poseZ.isFinite()) {
+                val poseDxMeters = rawDelta.dxDp / GESTURE_DEFAULT_HAND_DP_PER_METER
+                val poseDzMeters = (poseZ - downPoseZ)
+                projectStagePoseHorizontalMeters(poseDxMeters, poseDzMeters, trackedYawRad) *
+                    GESTURE_DEFAULT_HAND_DP_PER_METER
+            } else {
+                rawDelta.dxDp
+            }
+        handler?.onMove(pointerId, nowMs, dxDp, rawDelta.upwardDp)
+        return handler?.shouldConsumeMove() == true || abs(dxDp) >= 6f || abs(rawDelta.upwardDp) >= 6f
+    }
+
+    private var downPoseZ: Float = 0f
+
+    fun onSpatialInfos(infos: List<SpatialPointerInfo>, nowMs: Long = SystemClock.elapsedRealtime()): Boolean {
+        if (infos.isEmpty()) {
+            cancelIfActive(nowMs)
+            return false
+        }
+        val active =
+            if (trackedPointerId != Long.MIN_VALUE) {
+                infos.firstOrNull { it.pointerId.value == trackedPointerId }
+            } else {
+                infos.firstOrNull { it.isDownEvent() }
+            }
+        if (active == null) {
+            if (trackedPointerId != Long.MIN_VALUE && infos.none { it.pressed }) {
+                cancelIfActive(nowMs)
+            }
+            return false
+        }
+        val pose = runCatching { active.inputDevicePose.rawPosition }.getOrNull()
+        val px = pose?.x ?: 0f
+        val py = pose?.y ?: 0f
+        val pz = pose?.z ?: 0f
+        if (active.isDownEvent()) {
+            downPoseZ = if (pz.isFinite()) pz else 0f
+        }
+        return onFrame(
+            pointerId = active.pointerId.value,
+            isDown = active.isDownEvent(),
+            isUp = active.isUpEvent(),
+            pressed = active.pressed,
+            viewXPx = active.x,
+            viewYPx = active.y,
+            poseX = px,
+            poseY = py,
+            poseZ = pz,
+            nowMs = nowMs,
+        )
+    }
+
+    /** Test-friendly helper that also captures `downPoseZ` when `isDown == true`. */
+    internal fun onRawFrame(
+        pointerId: Long,
+        isDown: Boolean,
+        isUp: Boolean,
+        pressed: Boolean,
+        viewXPx: Float,
+        viewYPx: Float,
+        poseX: Float,
+        poseY: Float,
+        poseZ: Float,
+        nowMs: Long,
+    ): Boolean {
+        if (isDown) downPoseZ = if (poseZ.isFinite()) poseZ else 0f
+        return onFrame(pointerId, isDown, isUp, pressed, viewXPx, viewYPx, poseX, poseY, poseZ, nowMs)
+    }
+
+    fun cancelIfActive(nowMs: Long = SystemClock.elapsedRealtime()) {
+        val pid = trackedPointerId
+        if (pid != Long.MIN_VALUE) {
+            trackedPointerId = Long.MIN_VALUE
+            coordinateTracker.reset()
+            handlerProvider()?.onCancel(pid, nowMs, showInterruptToast = false)
+        }
+    }
+}
+
+/**
+ * Reusable Stage video & overlay bridge shared by all Stage-owning [dev.njzy.purevideo.core.scene.CinemaScenePlugin]
+ * implementations (`builtin.grand_cinema` now, external `.pvscene.zip` scenes & director tracks in M3).
+ *
+ * Guarantees:
+ * - Zero rebuild of `videoEntity` / `vignetteEntity` (4K HDR10, Dolby Vision, 3D MVC, AI 3D stay zero-copy).
+ * - Single Mixed Stage reuse (`CINEMA_DIM_STAGE_ID`), restoring dome scales and borrowed entities on exit.
+ * - Safe scenery hot-swap off-screen so toggling dynamic lighting never detaches the movie screen.
+ */
+internal class StageVideoBridge(
+    val stage: StageHostHandle,
+    private val window: SpatialViewContent,
+    val video: Entity,
+    vignette: Entity?,
+    val presenter: StageScenePresenter,
+) {
+    private val panels = listOfNotNull(video, vignette)
+    private val originalParents = mutableMapOf<Entity, Entity>()
+    private val domeScales = mutableMapOf<Entity, Vector3>()
+    private var reference: Entity? = null
+    private var pivot: Entity? = null
+    private var mount: Entity? = null
+    private var scenery: Entity? = null
+    private var sceneryHandle: AutoCloseable? = null
+    private var overhead: Entity? = null
+    private var floorY = 0f
+    private var screenZ = 0f
+    private var closed = false
+    var currentOrigin: StageOrigin = StageOrigin()
+        private set
+
+    // Sample HMD horizontal facing once on entry; never parent the theater to the live head pose.
+    suspend fun sampleEntryOrigin(): StageOrigin {
+        val base = stage.curtain.getParent() ?: return StageOrigin()
+        try {
+            val tracker = HMDTrackingProvider()
+            val origin =
+                try {
+                    tracker.start()
+                    withTimeoutOrNull(150L) {
+                        val pose = tracker.dataFlow.first().hmdPose
+                        val eye = base.convertPositionFrom(pose.position, null)
+                        val forward =
+                            base.convertRotationFrom(pose.rotation, null)
+                                .rotateVector(Vector3(0f, 0f, -1f))
+                        computeStageOrigin(eye.x, eye.z, forward.x, forward.z)
+                    }
+                } finally {
+                    tracker.stop()
+                }
+            if (origin != null) return origin
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (error: Exception) {
+            Log.w(SCENE_HOST_TAG, "HMD entry pose unavailable", error)
+        }
+        Log.i(SCENE_HOST_TAG, "Falling back to window direction for Stage origin")
+        val center = runCatching { video.convertPositionTo(Vector3(0f, 0f, 0f), base) }.getOrNull()
+        return center?.let { computeStageOrigin(0f, 0f, it.x, it.z) } ?: StageOrigin()
+    }
+
+    fun align(origin: StageOrigin) {
+        if (closed) return
+        currentOrigin = origin
+        val half = origin.yaw * 0.5f
+        reference?.stageTransform
+            ?.setPosition(Vector3(origin.x, 0f, origin.z))
+            ?.setQuaternion(Quat(0f, sin(half), 0f, cos(half)))
+    }
+
+    fun enter(placement: StageScreenPlacement, meshWidth: Float, origin: StageOrigin) {
+        check(!closed && video.valid && stage.curtain.scene != null)
+        val frame = Entity()
+        reference = frame
+        stage.content.addEntity(frame)
+        align(origin)
+        val root = Entity()
+        pivot = root
+        check(frame.addChild(root))
+        position(placement.floorY, placement.screenZ)
+
+        // Expand both existing backdrop domes past the furthest room corner while seated.
+        for (dome in listOf(stage.curtain, stage.seal)) {
+            val transform = dome.stageTransform
+            domeScales[dome] = transform.scaleVector
+            val scale = (placement.domeRadius + hypot(origin.x, origin.z)) / 12f
+            transform.setScaleVector(Vector3(scale, scale, scale))
+        }
+
+        val anchor = Entity()
+        mount = anchor
+        check(root.addChild(anchor))
+        anchor.stageTransform.setPosition(Vector3(0f, placement.screenY - placement.floorY, 0f))
+        resize(placement, meshWidth)
+        for (panel in panels) {
+            check(panel.valid && panel in window.entities)
+            val parent = checkNotNull(panel.getParent())
+            check(parent.valid && parent.scene != null)
+            originalParents[panel] = parent
+            panel.enabled = false
+            check(panel.setParent(anchor)) { "Cannot attach video entity to Stage scene" }
+        }
+    }
+
+    fun reveal() {
+        if (!closed) panels.forEach { it.enabled = true }
+    }
+
+    suspend fun swapScenery(
+        placement: StageScreenPlacement,
+        params: Map<String, String>,
+        dynamicLighting: Boolean,
+    ) {
+        if (closed) return
+        val next = Entity()
+        var nextHandle: AutoCloseable? = null
+        try {
+            next.enabled = false
+            check(checkNotNull(pivot).addChild(next))
+            next.stageTransform.setPosition(Vector3(0f, -placement.floorY, -placement.screenZ))
+            nextHandle =
+                presenter.mountScenery(
+                    sceneryParent = next,
+                    placement = placement,
+                    params = params,
+                    dynamicLighting = dynamicLighting,
+                )
+            presenter.onScreenWidthChanged(placement.screenWidth)
+            next.enabled = true
+        } catch (error: Exception) {
+            runCatching { next.destroy() }
+            runCatching { nextHandle?.close() }
+            throw error
+        }
+        val oldEntity = scenery
+        val oldHandle = sceneryHandle
+        scenery = next
+        sceneryHandle = nextHandle
+        // Destroy old ECS entities BEFORE closing their GPU meshes/materials/textures.
+        runCatching { oldEntity?.destroy() }
+        runCatching { oldHandle?.close() }
+    }
+
+    private fun resize(placement: StageScreenPlacement, meshWidth: Float) {
+        val scale = placement.screenWidth / meshWidth
+        check(!closed && scale.isFinite() && scale > 0f)
+        presenter.onScreenWidthChanged(placement.screenWidth)
+        checkNotNull(mount).stageTransform.setScaleVector(Vector3(scale, scale, 1f))
+    }
+
+    private fun position(y: Float, z: Float) {
+        floorY = y
+        screenZ = z
+        checkNotNull(pivot).stageTransform.setPosition(Vector3(0f, y, z))
+    }
+
+    suspend fun moveTo(placement: StageScreenPlacement, meshWidth: Float) {
+        resize(placement, meshWidth)
+        val startY = floorY
+        val startZ = screenZ
+        if (startY == placement.floorY && startZ == placement.screenZ) return
+        val fromPlacement = placement.copy(floorY = startY, screenZ = startZ)
+        val duration = presenter.transitionDurationMs(fromPlacement, placement)
+        val start = SystemClock.elapsedRealtime()
+        while (!closed) {
+            val t = presenter.transitionProgress(SystemClock.elapsedRealtime() - start, duration)
+            if (t >= 1f) {
+                position(placement.floorY, placement.screenZ)
+                break
+            }
+            position(
+                startY + (placement.floorY - startY) * t,
+                startZ + (placement.screenZ - startZ) * t,
+            )
+            delay(11L)
+        }
+    }
+
+    fun isAttached(placement: StageScreenPlacement, meshWidth: Float): Boolean {
+        val anchor = mount ?: return false
+        val root = reference ?: return false
+        if (
+            closed ||
+                anchor.scene == null ||
+                anchor.scene !== stage.curtain.scene ||
+                panels.any { !it.valid || it.getParent() !== anchor || it.scene !== anchor.scene }
+        ) {
+            return false
+        }
+        val center = video.convertPositionTo(Vector3(0f, 0f, 0f), root)
+        val halfHeight = meshWidth * placement.screenHeight / placement.screenWidth * 0.5f
+        val corner = video.convertPositionTo(Vector3(meshWidth * 0.5f, halfHeight, 0f), root)
+        return abs(center.x) < 0.05f &&
+            abs(center.y - placement.screenY) < 0.05f &&
+            abs(center.z - placement.screenZ) < 0.05f &&
+            abs(corner.x - placement.screenWidth * 0.5f) < 0.05f &&
+            abs(corner.y - placement.screenY - placement.screenHeight * 0.5f) < 0.05f
+    }
+
+    fun placeCaptions(panel: Entity, scale: Float, zMeters: Float): Boolean {
+        val anchor = checkNotNull(mount)
+        if (panel.getParent() !== anchor) check(panel.setParent(anchor))
+        panel.stageTransform
+            .setScaleVector(Vector3(scale, scale, 1f))
+            .setPosition(Vector3(0f, 0f, zMeters))
+        return panel.valid && panel.getParent() === anchor && panel.scene === anchor.scene
+    }
+
+    fun placeDanmaku(panel: Entity, scale: Float, strip: StageDanmakuStripLayout): Boolean {
+        val root = checkNotNull(pivot)
+        if (panel.getParent() !== root) check(panel.setParent(root))
+        overhead = panel
+        val half = Math.toRadians(strip.tiltDegrees.toDouble()).toFloat() * 0.5f
+        panel.stageTransform
+            .setScaleVector(Vector3(scale, scale, 1f))
+            .setPosition(Vector3(0f, strip.y, strip.z))
+            .setQuaternion(Quat(sin(half), 0f, 0f, cos(half)))
+        return panel.valid && panel.getParent() === root && panel.scene === root.scene
+    }
+
+    private fun restore(panel: Entity, parent: Entity) {
+        if (!panel.valid || panel.getParent()?.let { it !== mount && it !== parent } == true) return
+        panel.enabled = false
+        val restored = runCatching { parent.valid && panel.setParent(parent) }.getOrDefault(false)
+        if (!restored) {
+            runCatching { window.addEntity(panel) }
+                .onFailure { Log.w(SCENE_HOST_TAG, "Window entity restore failed", it) }
+        }
+    }
+
+    fun close() {
+        if (closed) return
+        closed = true
+        // Never recursively destroy borrowed video/vignette entities during Stage/Screen teardown races.
+        overhead?.let { panel ->
+            runCatching { if (panel.valid && panel.getParent() === pivot) panel.removeFromParent() }
+        }
+        mount?.let { anchor ->
+            for ((panel, parent) in originalParents) {
+                runCatching { restore(panel, parent) }
+                    .onFailure { Log.w(SCENE_HOST_TAG, "Window entity restore failed", it) }
+            }
+            runCatching { anchor.removeFromParent() }
+            runCatching { anchor.destroy(recursively = false) }
+        }
+        reference?.let { root ->
+            runCatching { stage.content.removeEntity(root) }
+            runCatching { root.destroy() }
+        }
+        scenery = null
+        runCatching { sceneryHandle?.close() }
+        sceneryHandle = null
+        runCatching { presenter.closeScenery() }
+        for ((dome, scale) in domeScales) {
+            runCatching { if (dome.valid) dome.stageTransform.setScaleVector(scale) }
+        }
+    }
+}
+
+/**
+ * Unified Stage overlay panel specification mounted inside `CinemaEnvironmentStage`'s `SpatialView`.
+ */
+internal class StageOverlayPanel(
+    val content: AttachmentPanelBuilder.() -> Unit,
+    val place: (SpatialViewAttachments) -> Unit,
+)
+
+/**
+ * Process-wide Stage scene host bridging PureVideo's single Mixed Stage (`CINEMA_DIM_STAGE_ID`),
+ * the transparent player WindowContainer, and whichever Stage-owning [dev.njzy.purevideo.core.scene.CinemaScenePlugin]
+ * is currently active (e.g. `builtin.grand_cinema` or future M3 `.pvscene.zip` plugins).
+ */
+internal object CinemaSceneHost {
+    private data class Layout(
+        val placement: StageScreenPlacement,
+        val meshWidth: Float,
+        val cropTop: Float,
+        val cropBottom: Float,
+    )
+
+    private data class ActivePresentation(
+        val sceneId: String,
+        val bridge: StageVideoBridge,
+        val session: Session,
+        val layout: Layout,
+    )
+
+    private var stage by mutableStateOf<StageHostHandle?>(null)
+    private var activePresentation by mutableStateOf<ActivePresentation?>(null)
+    private var borrowing: StageVideoBridge? = null
+    private var captionFallback by mutableStateOf<StageVideoBridge?>(null)
+    private var danmakuFallback by mutableStateOf<StageVideoBridge?>(null)
+
+    fun isAwaitingStageScene(a: Session?): Boolean =
+        a?.resolvedScene?.ownsScreenGeometry == true && stage != null
+
+    /**
+     * Suppresses near-window captions whenever a Stage-owning scene is mounting or mounted,
+     * falling back automatically to the window ONLY if Stage `AttachmentPanel` attachment fails.
+     */
+    fun useWindowCaptions(a: Session): Boolean =
+        !isAwaitingStageScene(a) ||
+            (captionFallback != null && activePresentation?.bridge === captionFallback)
+
+    fun useWindowDanmaku(a: Session): Boolean =
+        !isAwaitingStageScene(a) ||
+            (danmakuFallback != null && activePresentation?.bridge === danmakuFallback)
+
+    @Composable
+    fun rememberStageHost(stageBackdropReady: Boolean): (SpatialViewContent, Entity, Entity) -> Unit {
+        var host by remember { mutableStateOf<StageHostHandle?>(null) }
+        val ready = host
+        if (ready != null && stageBackdropReady && CinemaEnvironmentState.target.mode != CinemaEnvMode.PASSTHROUGH) {
+            val recenter = LocalSpatialContainerRecenterManager.current
+            DisposableEffect(ready, recenter) {
+                stage = ready
+                val listener =
+                    object : SpatialContainerRecenterListener {
+                        override fun onRecenter() {
+                            val current = activePresentation?.takeIf { it.bridge.stage === ready } ?: return
+                            val reset = StageOrigin()
+                            current.session.stageOrigin = reset
+                            current.bridge.align(reset)
+                        }
+                    }
+                recenter.register(listener)
+                onDispose {
+                    recenter.unregister(listener)
+                    if (stage === ready) stage = null
+                    borrowing?.takeIf { it.stage === ready }?.let { leave(it) }
+                }
+            }
+        }
+        return remember { { content, curtain, seal -> host = StageHostHandle(content, curtain, seal) } }
+    }
+
+    private fun leave(bridge: StageVideoBridge) {
+        if (borrowing === bridge) borrowing = null
+        if (activePresentation?.bridge === bridge) activePresentation = null
+        if (captionFallback === bridge) captionFallback = null
+        if (danmakuFallback === bridge) danmakuFallback = null
+        bridge.close()
+    }
+
+    @Composable
+    fun Present(
+        session: Session,
+        resolvedScene: ResolvedCinemaSceneState,
+        window: SpatialViewContent,
+        video: Entity,
+        vignette: Entity?,
+        width: Float,
+        height: Float,
+        cropTop: Float,
+        cropBottom: Float,
+        aiStereo: Boolean,
+    ) {
+        val host = stage ?: return
+        if (!resolvedScene.ownsScreenGeometry || width <= 0f || height <= 0f) return
+        val presenter =
+            remember(resolvedScene.sceneId) { resolvedScene.plugin.createStagePresenter() } ?: return
+        val context = LocalContext.current
+        val sceneTitle = resolvedScene.plugin.metadata.title
+        val dynamicLighting = resolvedScene.dynamicLightingActive
+        val bridge =
+            remember(host, window, video, vignette, presenter) {
+                StageVideoBridge(host, window, video, vignette, presenter)
+            }
+        val layout by
+            rememberUpdatedState(
+                Layout(
+                    placement = presenter.computePlacement(resolvedScene.params, width / height),
+                    meshWidth = width,
+                    cropTop = cropTop,
+                    cropBottom = cropBottom,
+                )
+            )
+        val latestParams by rememberUpdatedState(resolvedScene.params)
+
+        DisposableEffect(bridge) { onDispose { leave(bridge) } }
+
+        LaunchedEffect(bridge) {
+            try {
+                if (stage !== host || !session.resolvedScene.ownsScreenGeometry) return@LaunchedEffect
+                val initial = layout
+                borrowing = bridge
+                val origin = session.stageOrigin ?: bridge.sampleEntryOrigin().also { session.stageOrigin = it }
+                bridge.enter(initial.placement, initial.meshWidth, origin)
+                for (attempt in 0..6) {
+                    if (borrowing !== bridge) return@LaunchedEffect
+                    if (bridge.isAttached(initial.placement, initial.meshWidth)) break
+                    check(attempt < 6) { "Stage did not receive video at the requested size" }
+                    delay(16L)
+                }
+                bridge.reveal()
+                snapshotFlow { layout }.collectLatest { next ->
+                    activePresentation = ActivePresentation(resolvedScene.sceneId, bridge, session, next)
+                    bridge.moveTo(next.placement, next.meshWidth)
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                Log.w(SCENE_HOST_TAG, "Stage scene setup failed for ${resolvedScene.sceneId}", error)
+                leave(bridge)
+                session.sceneSceneryUnavailable = true
+                Toast.makeText(context, "无法打开${sceneTitle}，已恢复普通银幕", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        if (activePresentation?.bridge !== bridge) return
+
+        LaunchedEffect(bridge, dynamicLighting, session.t.session, aiStereo) {
+            try {
+                bridge.swapScenery(
+                    placement = layout.placement,
+                    params = latestParams,
+                    dynamicLighting = dynamicLighting,
+                )
+                if (dynamicLighting && activePresentation?.bridge === bridge) {
+                    presenter.runDynamicLightingLoop(
+                        ambientFieldProvider = { session.ambientField.get() },
+                        isPlayingProvider = { session.playing },
+                        aiStereoActive = aiStereo,
+                        videoSessionKey = session.t,
+                    )
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                Log.w(SCENE_HOST_TAG, "Stage scenery/lighting failed for ${resolvedScene.sceneId}", error)
+                if (dynamicLighting) {
+                    session.sceneDynamicLightUnavailable = true
+                    session.flashShortcutHud("已恢复静态光影")
+                } else {
+                    session.sceneSceneryUnavailable = true
+                    Toast.makeText(context, "无法打开${sceneTitle}，已恢复普通银幕", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    /**
+     * Bridges Stage `videoEntity` pointer interactions directly into `v1.0.56` [ScreenGestureHandler]
+     * (single-tap controls toggle, double-tap play/pause, long-press speed, horizontal drag scrub).
+     */
+    @Composable
+    fun stageGestureModifier(): Modifier {
+        val current = activePresentation ?: return Modifier
+        val context = LocalContext.current
+        val density = LocalDensity.current.density
+        val latestSession by rememberUpdatedState(current.session)
+        val driver =
+            remember(current.bridge, density) {
+                StagePointerGestureDriver(
+                    density = density,
+                    originYawProvider = { current.bridge.currentOrigin.yaw },
+                    handlerProvider = { latestSession.screenGestureHandler },
+                    fallbackTapProvider = { latestSession.onScreenTap() },
+                )
+            }
+        DisposableEffect(driver) {
+            onDispose { driver.cancelIfActive() }
+        }
+        return Modifier.pointerInput(context, current.bridge, driver) {
+            detectSpatialPointerEvent(
+                context = context,
+                targetedToEntity = TargetEntity.hit(current.bridge.video),
+            ) { infos ->
+                driver.onSpatialInfos(infos)
+            }
+        }
+    }
+
+    /**
+     * Mounts anti-Z-fighting Stage subtitles and ceiling-bounded overhead danmaku strips via
+     * `AttachmentPanelComponent` so both travel smoothly with the Stage screen and honor `v1.0.56`
+     * screen gestures and `v1.0.58` Z-fighting floors.
+     */
+    @Composable
+    fun stageOverlayPanel(): StageOverlayPanel? {
+        val current = activePresentation ?: return null
+        val (_, bridge, a, layout) = current
+        val dm = resolveDanmakuOverlayPosition(a.supportsSpatialDanmaku, a.p)
+        var hasSubtitles by remember(bridge) { mutableStateOf(false) }
+        val subtitles = hasSubtitles || a.cue.isNotEmpty() || a.assActive
+        if (!hasSubtitles && subtitles) SideEffect { hasSubtitles = true }
+        val captions = subtitles || dm == DanmakuPosition.ON_SCREEN
+        if (!captions && dm == null) return null
+
+        val g = layout.placement
+        val ratio = (g.screenWidth / g.screenHeight).coerceIn(0.4f, 4f)
+        val w = minOf(1280f, 1280f * ratio).dp
+        val h = w / ratio
+        val density = LocalDensity.current
+        val size = with(density) { IntSize(w.roundToPx(), h.roundToPx()) }
+        val meters = LocalPhysicalLengthConverter.current.dpToLength(w, LengthUnit.Meters)
+        val metersPerDp = (g.screenHeight / h.value.coerceAtLeast(1f)).coerceAtLeast(1e-4f)
+        val isStereo3d = a.isMvc3d || a.p.mode != "2D"
+        val captionZMeters =
+            computeStageCaptionZOffsetMeters(
+                metersPerDp = metersPerDp,
+                isStereo3d = isStereo3d,
+                userDepthDp = a.p.depth,
+            )
+
+        val key = remember(bridge, size, captions) { Any() }
+        val strip =
+            if (dm == DanmakuPosition.ABOVE_SCREEN) {
+                computeStageAboveDanmakuStripLayout(g, h.value, a.p)
+            } else null
+        val stripSize =
+            strip?.takeIf { it.heightDp >= 12f }?.let {
+                IntSize(size.width, with(density) { it.heightDp.dp.roundToPx().coerceAtLeast(1) })
+            }
+        val stripKey = remember(bridge, stripSize) { Any() }
+
+        val ctx = LocalContext.current
+        val gestureHandlerState = rememberUpdatedState<ScreenGestureHandler?>(a.screenGestureHandler)
+        val screenTapState = rememberUpdatedState { a.onScreenTap() }
+
+        return StageOverlayPanel(
+            content = {
+                if (captions) {
+                    AttachmentPanel(key, size) {
+                        Box(
+                            Modifier.fillMaxSize()
+                                .spatialScreenGestures(
+                                    key1 = ctx,
+                                    key2 = bridge,
+                                    channel = GestureInputChannel.FALLBACK_2D,
+                                    gestureHandlerState = gestureHandlerState,
+                                    screenTapState = screenTapState,
+                                )
+                        ) {
+                            Captions(
+                                a = a,
+                                videoW = w,
+                                videoH = h,
+                                cropTopFrac = layout.cropTop,
+                                cropBottomFrac = layout.cropBottom,
+                                inStagePanel = true,
+                            )
+                        }
+                    }
+                }
+                if (stripSize != null) {
+                    AttachmentPanel(stripKey, stripSize, AttachmentPanelComponent.Alignment.BOTTOM_CENTER) {
+                        Box(Modifier.fillMaxSize().graphicsLayer { alpha = 1f }) {
+                            AboveScreenDanmaku(a, h.value)
+                        }
+                    }
+                }
+            },
+            place = { attachments ->
+                if (activePresentation === current && captions) {
+                    val attached =
+                        runCatching {
+                            val panel = checkNotNull(attachments.entity(key))
+                            bridge.placeCaptions(panel, layout.meshWidth / meters, captionZMeters)
+                        }.getOrElse {
+                            Log.w(SCENE_HOST_TAG, "Stage caption AttachmentPanel failed; using window captions", it)
+                            false
+                        }
+                    captionFallback = if (attached) null else bridge
+                }
+                if (activePresentation === current && strip != null && stripSize != null) {
+                    val attached =
+                        runCatching {
+                            val panel = checkNotNull(attachments.entity(stripKey))
+                            bridge.placeDanmaku(panel, g.screenWidth / meters, strip)
+                        }.getOrElse {
+                            Log.w(SCENE_HOST_TAG, "Stage danmaku AttachmentPanel failed; using window danmaku", it)
+                            false
+                        }
+                    danmakuFallback = if (attached) null else bridge
+                }
+            },
+        )
+    }
+}
+
+/**
+ * Watches for a Stage-owning scene whose Stage failed to open or initialize (e.g. denied
+ * `openStage` or failed Stage `SpatialView`), safely falling back to Passthrough while preserving
+ * the user's saved scene preference for retry.
+ */
+@Composable
+internal fun WatchCinemaSceneStage(a: Session) {
+    fun missing() =
+        isMissingSceneStage(
+            ownsScreenGeometry = a.resolvedScene.ownsScreenGeometry,
+            target = CinemaEnvironmentState.target,
+            transitioning = CinemaEnvironmentState.transitioning,
+            attached = CinemaSceneHost.isAwaitingStageScene(a),
+        )
+    if (!missing()) return
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val sceneTitle = a.resolvedScene.plugin.metadata.title
+    LaunchedEffect(a, lifecycle, a.resolvedScene.sceneId) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            delay(1_000L) // Allow a late Stage composition after the curtain settles.
+            if (missing()) {
+                Log.w(SCENE_HOST_TAG, "Stage unavailable for ${a.resolvedScene.sceneId}, falling back to passthrough")
+                a.stageOrigin = null
+                a.sceneStageUnavailable = true
+                a.flashShortcutHud("无法打开${sceneTitle}，已恢复透视")
+            }
+        }
+    }
+}

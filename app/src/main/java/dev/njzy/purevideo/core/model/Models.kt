@@ -1143,6 +1143,9 @@ data class Prefs(
     val pureBlack: Boolean = false,
     // Stored as hide-flag (default false = hands VISIBLE) so Gson deserializing legacy prefs defaults to visible hands
     val pureBlackHideHands: Boolean = false,
+    // Unified CinemaScenePlugin SPI persistence (replaces per-theater hardcoded flags; "" derives from legacy pureBlack/envDim)
+    val activeSceneId: String = "",
+    val sceneParams: Map<String, Map<String, String>> = emptyMap(),
     val corner: Int = 0,
     // Auto-advance to the next TV episode after a short countdown when current episode finishes
     val autoPlayNext: Boolean = true,
@@ -1307,6 +1310,7 @@ fun resolveEffectivePlaybackSpeed(baseSpeed: Float, tempBoostSpeed: Float?): Flo
 }
 
 const val DEFAULT_COLOR_MAP_PREF = 2 // ColorMappingMode.PASSTHROUGH.prefValue
+const val SQUARE_CORNER_LEVEL = 3 // 0–2 are the existing rounded presets; 3 is explicit 90° square screen.
 const val DEFAULT_AUTO_CROP_PREF = 1 // 1 = OFF (guarantees default 100% zero-copy P010 HDR passthrough)
 const val DEFAULT_MVC_AUTO_CROP_PREF = 0 // 0 = ON (crops baked-in 2.39:1 Blu-ray bars for 3D MVC)
 const val DEFAULT_SUBTITLE_SIZE_SP = 34f // Crisp cinema subtitle size matching PICO OS 6 system cinema
@@ -1580,6 +1584,8 @@ data class GlobalCinemaPrefs(
     val envTint: Boolean = true,
     val pureBlack: Boolean = false,
     val pureBlackHideHands: Boolean = false,
+    val activeSceneId: String = "",
+    val sceneParams: Map<String, Map<String, String>> = emptyMap(),
     val corner: Int = 0,
     val dmMode: Int = 0,
     val dmPosition: Int = 0,
@@ -1648,11 +1654,101 @@ fun parseGlobalCinemaPrefsJson(
                 DEFAULT_SUBTITLE_SIZE_SP
             else -> parsed.size
         }
+    val rawSceneParams =
+        runCatching {
+            val spObj = jsonObj.get("sceneParams")?.takeIf { it.isJsonObject }?.asJsonObject
+            if (spObj != null) {
+                val out = LinkedHashMap<String, Map<String, String>>()
+                for ((sceneKey, sceneEl) in spObj.entrySet()) {
+                    val innerObj = sceneEl?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                    val innerMap = LinkedHashMap<String, String>()
+                    for ((k, v) in innerObj.entrySet()) {
+                        if (v != null && !v.isJsonNull) {
+                            runCatching { v.asString }.getOrNull()?.let { innerMap[k] = it }
+                        }
+                    }
+                    if (innerMap.isNotEmpty()) {
+                        out[dev.njzy.purevideo.core.scene.normalizeSceneId(sceneKey)] = innerMap
+                    }
+                }
+                out
+            } else emptyMap()
+        }.getOrDefault(emptyMap())
+    val hasExplicitActiveScene =
+        jsonObj.has("activeSceneId") &&
+            !jsonObj.get("activeSceneId").isJsonNull &&
+            runCatching { jsonObj.get("activeSceneId").asString.isNotBlank() }.getOrDefault(false)
+    val migratedSceneParams = LinkedHashMap(rawSceneParams)
+    val resolvedActiveSceneId =
+        if (hasExplicitActiveScene) {
+            dev.njzy.purevideo.core.scene.normalizeSceneId(jsonObj.get("activeSceneId").asString)
+        } else {
+            // Backward compatibility for legacy JSON saved before CinemaScenePlugin SPI:
+            // never promote legacy pureBlack-only prefs into a Stage theater; map legacy fields losslessly.
+            val legacyGrandCinema =
+                parsed.pureBlack &&
+                    jsonObj.has("grandCinema") &&
+                    !jsonObj.get("grandCinema").isJsonNull &&
+                    runCatching { jsonObj.get("grandCinema").asBoolean }.getOrDefault(false)
+            if (legacyGrandCinema) {
+                val rowIdx =
+                    if (jsonObj.has("cinemaRow") && !jsonObj.get("cinemaRow").isJsonNull)
+                        runCatching { jsonObj.get("cinemaRow").asInt }.getOrDefault(1)
+                    else 1
+                val balcony =
+                    jsonObj.has("cinemaBalcony") &&
+                        !jsonObj.get("cinemaBalcony").isJsonNull &&
+                        runCatching { jsonObj.get("cinemaBalcony").asBoolean }.getOrDefault(false)
+                val dynLight =
+                    if (jsonObj.has("dynamicCinemaLight") && !jsonObj.get("dynamicCinemaLight").isJsonNull)
+                        runCatching { jsonObj.get("dynamicCinemaLight").asBoolean }.getOrDefault(true)
+                    else true
+                val rowValue = when (rowIdx) { 0 -> "front"; 2 -> "back"; else -> "middle" }
+                migratedSceneParams.putIfAbsent(
+                    dev.njzy.purevideo.core.scene.SCENE_ID_GRAND_CINEMA,
+                    mapOf(
+                        "row" to rowValue,
+                        "level" to if (balcony) "balcony" else "floor",
+                        "dynamic_light" to dynLight.toString(),
+                        dev.njzy.purevideo.core.scene.PARAM_SHOW_HANDS to (!parsed.pureBlackHideHands).toString(),
+                    ),
+                )
+                dev.njzy.purevideo.core.scene.SCENE_ID_GRAND_CINEMA
+            } else {
+                when (resolveCinemaEnvMode(parsed.pureBlack, parsed.envDim)) {
+                    CinemaEnvMode.PURE_BLACK -> {
+                        migratedSceneParams.putIfAbsent(
+                            dev.njzy.purevideo.core.scene.SCENE_ID_PURE_BLACK,
+                            mapOf(dev.njzy.purevideo.core.scene.PARAM_SHOW_HANDS to (!parsed.pureBlackHideHands).toString()),
+                        )
+                        dev.njzy.purevideo.core.scene.SCENE_ID_PURE_BLACK
+                    }
+                    CinemaEnvMode.DIMMED -> {
+                        val safeDim = clampFinite(parsed.envDim, 0.60f, 0.05f, 0.90f)
+                        val safeTint =
+                            if (jsonObj.has("envTint") && !jsonObj.get("envTint").isJsonNull)
+                                parsed.envTint
+                            else true
+                        migratedSceneParams.putIfAbsent(
+                            dev.njzy.purevideo.core.scene.SCENE_ID_DIMMED,
+                            mapOf(
+                                dev.njzy.purevideo.core.scene.PARAM_DIM_LEVEL to String.format(java.util.Locale.US, "%.4f", safeDim).trimEnd('0').trimEnd('.'),
+                                dev.njzy.purevideo.core.scene.PARAM_DIM_TINT to safeTint.toString(),
+                            ),
+                        )
+                        dev.njzy.purevideo.core.scene.SCENE_ID_DIMMED
+                    }
+                    CinemaEnvMode.PASSTHROUGH -> dev.njzy.purevideo.core.scene.SCENE_ID_PASSTHROUGH
+                }
+            }
+        }
     val resolved =
         parsed.copy(
             size = upgradedSize,
             dim = upgradedDim,
             subtitleStyleVersion = CURRENT_SUBTITLE_STYLE_VERSION,
+            activeSceneId = resolvedActiveSceneId,
+            sceneParams = migratedSceneParams,
             dmAlpha =
                 if (jsonObj.has("dmAlpha") && !jsonObj.get("dmAlpha").isJsonNull)
                     parsed.dmAlpha
@@ -1761,7 +1857,15 @@ fun sanitizeGlobalCinemaPrefs(g: GlobalCinemaPrefs): GlobalCinemaPrefs =
         envTint = g.envTint,
         pureBlack = g.pureBlack,
         pureBlackHideHands = g.pureBlackHideHands,
-        corner = g.corner.coerceIn(0, 2),
+        activeSceneId =
+            if (g.activeSceneId.isNotBlank()) dev.njzy.purevideo.core.scene.normalizeSceneId(g.activeSceneId)
+            else when (resolveCinemaEnvMode(g.pureBlack, g.envDim)) {
+                CinemaEnvMode.PURE_BLACK -> dev.njzy.purevideo.core.scene.SCENE_ID_PURE_BLACK
+                CinemaEnvMode.DIMMED -> dev.njzy.purevideo.core.scene.SCENE_ID_DIMMED
+                CinemaEnvMode.PASSTHROUGH -> dev.njzy.purevideo.core.scene.SCENE_ID_PASSTHROUGH
+            },
+        sceneParams = dev.njzy.purevideo.core.scene.sanitizeRawSceneParamsMap(g.sceneParams),
+        corner = g.corner.coerceIn(0, SQUARE_CORNER_LEVEL),
         dmMode = g.dmMode.coerceIn(0, 2),
         dmPosition = g.dmPosition.coerceIn(0, 1),
         dmDepth = clampFinite(g.dmDepth, 0f, 0f, 24f),
@@ -1822,6 +1926,8 @@ fun extractGlobalCinemaPrefs(
             envTint = p.envTint,
             pureBlack = p.pureBlack,
             pureBlackHideHands = p.pureBlackHideHands,
+            activeSceneId = dev.njzy.purevideo.core.scene.resolveRequestedSceneId(p),
+            sceneParams = dev.njzy.purevideo.core.scene.sanitizeRawSceneParamsMap(p.sceneParams),
             corner = p.corner,
             dmMode = p.dmMode,
             dmPosition = p.dmPosition,
@@ -1865,8 +1971,15 @@ fun applyGlobalCinemaPrefs(
     isBili: Boolean = false,
     detectedStereo: StereoAutoDetect? = null,
     isPlugin: Boolean = false,
+    sceneRegistry: dev.njzy.purevideo.core.scene.CinemaSceneRegistry = dev.njzy.purevideo.core.scene.CinemaSceneRegistry.default,
 ): Prefs {
     val g = sanitizeGlobalCinemaPrefs(global)
+    val resolvedPlugin = sceneRegistry.resolveOrFallback(g.activeSceneId, nativeSurface = false)
+    val unknownPersistedScene =
+        g.activeSceneId.isNotBlank() && sceneRegistry.find(g.activeSceneId) == null
+    val effectiveSceneId = resolvedPlugin.id
+    val effectivePureBlack = if (unknownPersistedScene) false else g.pureBlack
+    val effectiveEnvDim = if (unknownPersistedScene) 0f else g.envDim
     return Prefs(
         // Tier 2: per-video persisted state
         pos = base.pos.coerceAtLeast(0L),
@@ -1910,10 +2023,12 @@ fun applyGlobalCinemaPrefs(
         feather = g.feather,
         glow = g.glow,
         glowEnabled = g.glowEnabled,
-        envDim = g.envDim,
+        envDim = effectiveEnvDim,
         envTint = g.envTint,
-        pureBlack = g.pureBlack,
+        pureBlack = effectivePureBlack,
         pureBlackHideHands = g.pureBlackHideHands,
+        activeSceneId = effectiveSceneId,
+        sceneParams = g.sceneParams,
         corner = g.corner,
         autoPlayNext = g.autoPlayNext,
         autoPauseOnDoff = g.autoPauseOnDoff,

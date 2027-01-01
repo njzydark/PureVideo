@@ -43,7 +43,11 @@ import com.pico.spatial.ui.platform.containers.StageStyle
 import com.pico.spatial.ui.platform.containers.closeStage as closeSpatialStage
 import dev.njzy.purevideo.core.model.CinemaEnvMode
 import dev.njzy.purevideo.core.model.Prefs
+import dev.njzy.purevideo.core.model.SQUARE_CORNER_LEVEL
 import dev.njzy.purevideo.core.model.resolveCinemaEnvMode
+import dev.njzy.purevideo.core.scene.CinemaSceneRegistry
+import dev.njzy.purevideo.core.scene.ResolvedCinemaSceneState
+import dev.njzy.purevideo.core.scene.resolveEffectiveSceneState
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -762,11 +766,20 @@ fun featherNormForLevel(level: Int): Float =
     }
 
 fun cornerNormForLevel(level: Int): Float =
-    when (level.coerceIn(0, 2)) {
+    when (level.coerceIn(0, SQUARE_CORNER_LEVEL)) {
         1 -> 0.028f // 紧致
         2 -> 0.068f // 大圆角
+        SQUARE_CORNER_LEVEL -> 0f // 直角
         else -> 0.046f // 标准
     }
+
+/** PureMvc.aar forces a nonzero corner radius whenever its feather pass is active. */
+internal fun mvcFeatherNorm(p: Prefs): Float =
+    if (p.corner == SQUARE_CORNER_LEVEL) 0f else featherNormForLevel(p.feather)
+
+/** Keeps 3D panel mesh, zero-copy vignette, external PhotonGlow, and GLES edge feather profiles aligned. */
+internal fun featheredCornerNorm(cornerNorm: Float, featherNorm: Float): Float =
+    if (cornerNorm == 0f) 0f else max(cornerNorm, featherNorm * 1.15f).coerceIn(0f, 0.34f)
 
 /**
  * High-resolution 2D spatial ambient color field (24x14 = 336 independent local color cells,
@@ -998,7 +1011,7 @@ fun computePhotonGlowRoundedOutDist(
     val posY = vRaw - 0.5f
     val effectiveCorner =
         if (featherNorm > 0.0005f) {
-            max(cornerNorm, featherNorm * 1.15f).coerceIn(0f, 0.34f)
+            featheredCornerNorm(cornerNorm, featherNorm)
         } else {
             cornerNorm.coerceIn(0f, 0.20f)
         }
@@ -1482,20 +1495,20 @@ enum class ActiveStageKind {
     FULL,
 }
 
-/** Formats concise diagnostic text for the Diagnostics tab reflecting active Stage & hand state. */
-fun formatCinemaEnvDiag(p: Prefs, activeStage: ActiveStageKind): String =
-    when (resolveCinemaEnvMode(p.pureBlack, p.envDim)) {
-        CinemaEnvMode.PURE_BLACK -> {
-            val handLabel = if (p.pureBlackHideHands) "手部隐藏" else "手部显示"
-            val stageTag = if (activeStage == ActiveStageKind.FULL) "无光幕布" else "过渡中"
-            "纯黑影院 ($stageTag · $handLabel) · 底标自动隐藏"
-        }
-        CinemaEnvMode.DIMMED -> {
-            val pct = (p.envDim.coerceIn(0f, 0.90f) * 100f + 0.5f).toInt()
-            "柔暗压暗 $pct% (Mixed) · 底标自动隐藏"
-        }
-        CinemaEnvMode.PASSTHROUGH -> "透视 (共享空间) · 底标自动隐藏"
-    }
+/** Formats concise diagnostic text for the Diagnostics tab reflecting active scene plugin & Stage state. */
+fun formatCinemaEnvDiag(
+    p: Prefs,
+    activeStage: ActiveStageKind,
+    resolvedScene: ResolvedCinemaSceneState? = null,
+    registry: CinemaSceneRegistry = CinemaSceneRegistry.default,
+): String {
+    val scene = resolvedScene ?: resolveEffectiveSceneState(p, registry = registry)
+    return scene.plugin.formatDiagnosticSummary(
+        params = scene.params,
+        stageSettled = activeStage == ActiveStageKind.FULL,
+        dynamicLightFallback = scene.dynamicLightFallback,
+    )
+}
 
 /** Pure-JVM helper determining whether the opaque #000000 zero-light seal should engage. */
 fun shouldSealPureBlackVoidDome(
@@ -1625,6 +1638,8 @@ fun CinemaEnvironmentStage() {
     val texOptHolder = remember { arrayOfNulls<TextureCreateOption>(1) }
 
     val sealPureBlack = shouldSealPureBlackVoidDome(active, dim, pureBlackBlend, sweepProgress)
+    val attachSceneHost = CinemaSceneHost.rememberStageHost(sealPureBlack)
+    val stageOverlay = CinemaSceneHost.stageOverlayPanel()
 
     LaunchedEffect(hideHands) {
         val mode = if (hideHands) UpperLimbRenderMode.Hidden else UpperLimbRenderMode.Visible
@@ -1721,6 +1736,8 @@ fun CinemaEnvironmentStage() {
     }
 
     SpatialView(
+        modifier = CinemaSceneHost.stageGestureModifier(),
+        attachments = stageOverlay?.content,
         initial = { content, _ ->
             runCatching {
                 val sampler =
@@ -1869,11 +1886,12 @@ fun CinemaEnvironmentStage() {
                 content.addEntity(opaqueEntity)
                 content.addEntity(entity)
                 CinemaEnvironmentState.domeReadyEpoch++
+                attachSceneHost(content, entity, opaqueEntity)
             }.onFailure { err ->
                 Log.w("PureVideoEnv", "CinemaEnvironmentStage initial setup failed", err)
             }
         },
-        update = { _, _ -> },
+        update = { _, attachments -> stageOverlay?.place(attachments) },
     )
 }
 
