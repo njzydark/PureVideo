@@ -67,7 +67,7 @@ B3110 真机实证表明，`WindowContainer` 会将 `SpatialView` 内部的 3D �
 ### 5.3 透明视频深度排序与物理圆角根修（严禁回退）
 PICO SDK `6.3.4` 的 `VideoMaterial(BlendingMode.TRANSPARENT)` 默认开启 `depthWrite = true`！若不显式禁用深度写入或错误设置 `distanceBias`，`videoEntity` 会将透明四角写入深度缓冲，直接把屏后 `Augment` 柔光挖出 90° 矩形空洞。PureVideo 强制执行三项铁律：
 1. 创建透明视频材质时显式执行 `material.setDepthTest(true); material.setDepthWrite(false)`；
-2. 严格前中后分层顺序：**① 屏后 Photon 柔光 `Augment`（`z = -36 dp`）→ ② `videoEntity`（`SortAsUIElementComponent(distanceBias = -0.008f)`）→ ③ 纯黑零拷贝前遮罩 `vignetteEntity`（`z = +0.0015 m`, `distanceBias = -0.004f`）→ ④ 字幕与 2D 控条（`0`）**；
+2. 严格前中后分层顺序：**① 屏后 Photon 柔光 `Augment`（`z = -36 dp`）→ ② `videoEntity`（`SortAsUIElementComponent(distanceBias = -0.008f)`）→ ③ 纯黑零拷贝前遮罩 `vignetteEntity`（`z = +0.0015 m`, `distanceBias = -0.004f`）→ ④ 银幕内弹幕（`z >= 2.5 dp` 抗 Z-fighting 下限）→ ⑤ 字幕（2D 固定 `z = 3.0 dp` / 3D `3.0..48 dp` 抗 Z-fighting 下限）与 2D 控条**；
 3. **永不将 3D 物理银幕圆角清零**：`computeVideoPanelCornerRadiusMeter()` 在开启羽化时保留真实网格圆角并安全钳位至 `<= 0.92 * max(cornerNorm, featherNorm * 1.15) * heightMeter`（纯黑前遮罩同源），数学保证零裁切半透明羽化边缘，同时物理几何永不暴露 90° 直角。
 
 ---

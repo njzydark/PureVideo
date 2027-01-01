@@ -26,6 +26,7 @@ import dev.njzy.purevideo.core.source.same
 import dev.njzy.purevideo.core.source.sanitizeMediaUrl
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import okhttp3.Request
 
@@ -66,6 +67,17 @@ internal object AssNativeBridge {
 }
 
 /**
+ * Canonical parsed representation of a Media3 Matroska `SSA_PREFIX` dialogue line prior to
+ * assigning a monotonically increasing `ReadOrder`, preserving any original MKV `ReadOrder`
+ * alongside the `Layer,Style,...` body for exact cross-seek deduplication.
+ */
+data class CanonicalMkvAssEvent(
+    val durationMs: Long,
+    val originalReadOrder: Int?,
+    val canonicalBody: String,
+)
+
+/**
  * Pure parser helper converting a Media3 Matroska `SSA_PREFIX` dialogue line
  * (`Dialogue: H:MM:SS.cc,H:MM:SS.cc,Layer,Style,...` or `Dialogue: 0:00:00.00,0:00:03.50,Style,...`)
  * into the `(durationMs, libassChunkBytes)` pair expected by `ass_process_chunk`.
@@ -91,11 +103,11 @@ object AssDialogueConverter {
     }
 
     /**
-     * Converts Media3 MatroskaExtractor's synthetic `Dialogue: start,end,rest...` buffer into
-     * Matroska ASS chunk format (`ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text`)
-     * required by `ass_process_chunk`.
+     * Parses Media3 MatroskaExtractor's synthetic `Dialogue: start,end,rest...` buffer into a
+     * canonical `(durationMs, originalReadOrder, canonicalBody)` tuple where `canonicalBody`
+     * always begins with `Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text`.
      */
-    fun convertMedia3MkvDialogue(raw: ByteArray, readOrder: Int): ParsedMkvAssEvent? {
+    fun parseMedia3MkvDialogue(raw: ByteArray): CanonicalMkvAssEvent? {
         val line = String(raw, Charsets.UTF_8).trimEnd('\r', '\n', '\u0000')
         if (!line.startsWith("Dialogue:", ignoreCase = true)) return null
         val body = line.substringAfter(':').trimStart()
@@ -132,22 +144,38 @@ object AssDialogueConverter {
             restAfterTimes = body.substring(thirdComma + 1)
         }
         val fields = restAfterTimes.split(',', limit = 10)
+        val rawReadOrder = fields.getOrNull(0)?.trim().orEmpty()
+        val rawLayer = fields.getOrNull(1)?.trim().orEmpty()
         val alreadyHasReadOrderAndLayer =
             fields.size >= 9 &&
-                fields[0].trim().isNotEmpty() &&
-                fields[0].trim().all { it.isDigit() } &&
-                fields[1].trim().isNotEmpty() &&
-                fields[1].trim().all { it.isDigit() }
-        val chunk =
-            if (alreadyHasReadOrderAndLayer) {
-                val afterFirst = restAfterTimes.substringAfter(',')
-                "$readOrder,$afterFirst"
-            } else {
-                "$readOrder,$layer,$restAfterTimes"
-            }
+                rawReadOrder.isNotEmpty() &&
+                rawReadOrder.all { it.isDigit() } &&
+                rawLayer.toIntOrNull() != null
+        return if (alreadyHasReadOrderAndLayer) {
+            CanonicalMkvAssEvent(
+                durationMs = durationMs,
+                originalReadOrder = rawReadOrder.toIntOrNull(),
+                canonicalBody = restAfterTimes.substringAfter(','),
+            )
+        } else {
+            CanonicalMkvAssEvent(
+                durationMs = durationMs,
+                originalReadOrder = null,
+                canonicalBody = "$layer,$restAfterTimes",
+            )
+        }
+    }
+
+    /**
+     * Converts Media3 MatroskaExtractor's synthetic `Dialogue: start,end,rest...` buffer into
+     * Matroska ASS chunk format (`ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text`)
+     * required by `ass_process_chunk`.
+     */
+    fun convertMedia3MkvDialogue(raw: ByteArray, readOrder: Int): ParsedMkvAssEvent? {
+        val parsed = parseMedia3MkvDialogue(raw) ?: return null
         return ParsedMkvAssEvent(
-            durationMs = durationMs,
-            chunkBytes = chunk.toByteArray(Charsets.UTF_8),
+            durationMs = parsed.durationMs,
+            chunkBytes = "$readOrder,${parsed.canonicalBody}".toByteArray(Charsets.UTF_8),
         )
     }
 }
@@ -160,6 +188,13 @@ class AssSubtitleSession(
     initialWidth: Int = 1920,
     initialHeight: Int = 1080,
 ) : AutoCloseable {
+    private data class ChunkDedupKey(
+        val startMs: Long,
+        val durationMs: Long,
+        val originalReadOrder: Int?,
+        val canonicalBody: String,
+    )
+
     private data class ChunkEntry(
         val startMs: Long,
         val durationMs: Long,
@@ -170,7 +205,7 @@ class AssSubtitleSession(
         val key: String,
         val header: ByteArray,
         val chunks: MutableList<ChunkEntry> = ArrayList(),
-        val dedupKeys: HashSet<Long> = HashSet(),
+        val dedupKeys: HashSet<ChunkDedupKey> = HashSet(),
         var readOrderSeq: Int = 0,
     )
 
@@ -224,18 +259,32 @@ class AssSubtitleSession(
         synchronized(lock) {
             if (closed) return
             val state = embeddedTracks[key] ?: return
-            val parsed = AssDialogueConverter.convertMedia3MkvDialogue(rawSample, ++state.readOrderSeq)
-                ?: return
-            // Deduplicate identical (startMs, payloadHash) across seeks
-            val sig = (startMs shl 20) xor (parsed.chunkBytes.contentHashCode().toLong() and 0xFFFFFL)
-            if (!state.dedupKeys.add(sig)) return
-            state.chunks.add(ChunkEntry(startMs, parsed.durationMs, parsed.chunkBytes))
+            val parsed = AssDialogueConverter.parseMedia3MkvDialogue(rawSample) ?: return
+            // Exact structural deduplication across seeks BEFORE assigning a synthetic ReadOrder
+            val dedupKey =
+                ChunkDedupKey(
+                    startMs = startMs,
+                    durationMs = parsed.durationMs,
+                    originalReadOrder = parsed.originalReadOrder,
+                    canonicalBody = parsed.canonicalBody,
+                )
+            if (!state.dedupKeys.add(dedupKey)) return
+            val assignedReadOrder = ++state.readOrderSeq
+            val chunkBytes = "$assignedReadOrder,${parsed.canonicalBody}".toByteArray(Charsets.UTF_8)
+            state.chunks.add(ChunkEntry(startMs, parsed.durationMs, chunkBytes))
             if (activeEmbeddedKey == key && !activeIsExternal && handle != 0L) {
-                AssNativeBridge.nativeFeedChunk(handle, parsed.chunkBytes, startMs, parsed.durationMs)
+                AssNativeBridge.nativeFeedChunk(handle, chunkBytes, startMs, parsed.durationMs)
                 needsForceRedraw = true
             }
         }
     }
+
+    internal fun embeddedChunkStringsForTest(formatId: String? = null): List<String> =
+        synchronized(lock) {
+            val key = formatId?.takeIf { it.isNotBlank() } ?: "ass_0"
+            val state = embeddedTracks[key] ?: return emptyList()
+            state.chunks.map { String(it.data, Charsets.UTF_8) }
+        }
 
     fun registerExternalScript(key: String, utf8ScriptBytes: ByteArray) {
         if (utf8ScriptBytes.isEmpty()) return
@@ -410,27 +459,54 @@ private class AssCapturingExtractor(
     private val inner: Extractor,
     private val session: AssSubtitleSession,
 ) : Extractor {
+    @Volatile private var capturingOutput: AssCapturingExtractorOutput? = null
+
     override fun sniff(input: ExtractorInput): Boolean = inner.sniff(input)
 
     override fun init(output: ExtractorOutput) {
-        inner.init(AssCapturingExtractorOutput(output, session))
+        val wrapped = AssCapturingExtractorOutput(output, session)
+        capturingOutput = wrapped
+        inner.init(wrapped)
     }
 
     override fun read(input: ExtractorInput, seekPosition: PositionHolder): Int =
         inner.read(input, seekPosition)
 
-    override fun seek(position: Long, timeUs: Long) = inner.seek(position, timeUs)
+    override fun seek(position: Long, timeUs: Long) {
+        capturingOutput?.resetSampleBuffers()
+        try {
+            inner.seek(position, timeUs)
+        } finally {
+            capturingOutput?.resetSampleBuffers()
+        }
+    }
 
-    override fun release() = inner.release()
+    override fun release() {
+        capturingOutput?.resetSampleBuffers()
+        capturingOutput = null
+        inner.release()
+    }
 }
 
 private class AssCapturingExtractorOutput(
     private val inner: ExtractorOutput,
     private val session: AssSubtitleSession,
 ) : ExtractorOutput {
+    private val trackOutputs = CopyOnWriteArrayList<AssCapturingTrackOutput>()
+
     override fun track(id: Int, type: Int): TrackOutput {
         val base = inner.track(id, type)
-        return if (type == C.TRACK_TYPE_TEXT) AssCapturingTrackOutput(base, session) else base
+        return if (type == C.TRACK_TYPE_TEXT) {
+            AssCapturingTrackOutput(base, session).also { trackOutputs.add(it) }
+        } else {
+            base
+        }
+    }
+
+    fun resetSampleBuffers() {
+        for (track in trackOutputs) {
+            track.resetSampleBuffer()
+        }
     }
 
     override fun endTracks() = inner.endTracks()
@@ -444,7 +520,14 @@ private class AssCapturingTrackOutput(
 ) : TrackOutput {
     private var isAssTrack = false
     private var formatId: String? = null
+    private val bufLock = Any()
     private val sampleBuf = ByteArrayOutputStream(1024)
+
+    fun resetSampleBuffer() {
+        synchronized(bufLock) {
+            sampleBuf.reset()
+        }
+    }
 
     override fun format(format: Format) {
         inner.format(format)
@@ -467,7 +550,9 @@ private class AssCapturingTrackOutput(
         val tmp = ByteArray(length)
         val n = input.read(tmp, 0, length)
         if (n > 0) {
-            if (sampleBuf.size() + n <= 256 * 1024) sampleBuf.write(tmp, 0, n)
+            synchronized(bufLock) {
+                if (sampleBuf.size() + n <= 256 * 1024) sampleBuf.write(tmp, 0, n)
+            }
             inner.sampleData(ParsableByteArray(tmp, n), n, sampleDataPart)
         }
         return n
@@ -476,8 +561,10 @@ private class AssCapturingTrackOutput(
     override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) {
         if (isAssTrack && length > 0) {
             val pos = data.position
-            if (sampleBuf.size() + length <= 256 * 1024) {
-                sampleBuf.write(data.data, pos, length)
+            synchronized(bufLock) {
+                if (sampleBuf.size() + length <= 256 * 1024) {
+                    sampleBuf.write(data.data, pos, length)
+                }
             }
         }
         inner.sampleData(data, length, sampleDataPart)
@@ -490,12 +577,21 @@ private class AssCapturingTrackOutput(
         offset: Int,
         cryptoData: TrackOutput.CryptoData?,
     ) {
-        if (isAssTrack && sampleBuf.size() > 0) {
-            val bytes = sampleBuf.toByteArray()
-            sampleBuf.reset()
+        val bytes: ByteArray? =
+            if (isAssTrack) {
+                synchronized(bufLock) {
+                    if (sampleBuf.size() > 0) {
+                        sampleBuf.toByteArray().also { sampleBuf.reset() }
+                    } else {
+                        sampleBuf.reset()
+                        null
+                    }
+                }
+            } else {
+                null
+            }
+        if (bytes != null) {
             session.onEmbeddedSample(formatId, timeUs, bytes)
-        } else if (isAssTrack) {
-            sampleBuf.reset()
         }
         inner.sampleMetadata(timeUs, flags, size, offset, cryptoData)
     }
