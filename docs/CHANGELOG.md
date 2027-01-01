@@ -1,7 +1,27 @@
-# PureVideo 完整版本变更归档（`v1.0.0` → `v1.0.57`）
+# PureVideo 完整版本变更归档（`v1.0.0` → `v1.0.58`）
 
-> 本文件完整归档 PureVideo 自 `v1.0.0` 至 `v1.0.57` 的历次正式版功能清单、B3110 真机硬件实证数据、性能基准对比与空间实拍验收矩阵。  
+> 本文件完整归档 PureVideo 自 `v1.0.0` 至 `v1.0.58` 的历次正式版功能清单、B3110 真机硬件实证数据、性能基准对比与空间实拍验收矩阵。  
 > 最新正式版交付概要请见根目录 [REPORT.md](../REPORT.md)。
+
+---
+
+## `v1.0.58` 修复 PICO OS 6.4 字幕共面闪烁/缺字与 MKV 内嵌 ASS 跳转后双行重复（2027-01-01）
+
+<!-- release-notes:start -->
+### 字幕显示与 ASS 特效排版修复
+- **修复 PICO OS 6.4 字幕闪烁与竖条缺字**：为 2D/3D 字幕层与银幕内弹幕加入肉眼无浮动感的物理 Z 轴前移保底（字幕 `+3.0 dp`、银幕内弹幕 `+2.5 dp`），彻底消除与不透明视频平面共面时的深度缓冲冲突（Z-fighting），画面静止与播放时字幕始终稳定完整
+- **修复 MKV 内嵌 ASS 字幕前进/后退后重复叠成两行**：修正 `libass` 内嵌字幕跨 Seek 去重逻辑，改为在分配内部序号前先按规范台词载荷精确去重，并在跳转时复位未读完的半包缓冲，前进/后退反复拖拽后每条字幕始终只显示一次
+
+### 致谢
+- 感谢 [@qimji](https://github.com/qimji) 提交详尽的真机复现信息、精准定位线索并协助在 PICO OS 6.4.0 公测版完成验证（[#22](https://github.com/njzydark/PureVideo/issues/22) / PR [#23](https://github.com/njzydark/PureVideo/pull/23)）
+<!-- release-notes:end -->
+
+> 正式版 `v1.0.58` (`versionCode = 158`) · 字节数 `55,543,539` B（`52.97 MiB`） · SHA-256 `ea000e49df506b3bc965d86b9ba14b3bb6949c91c062689167ea6f5ce6328c0b` · JVM 单测 `383 / 383 PASS`（`CoreTest` 192 + `SpatialScreenGesturesTest` 38 + `UpdatePolicyTest` 28 + `MediaSkipSegmentsTest` 18 + `BiliHighBitrateStreamingTest` 16 + `CinemaMultiWindowTest` 16 + `SeekPreviewTest` 15 + `BiliKeepAliveAndPlaybackStabilityTest` 14 + `EmbyJellyfinCompatTest` 11 + `LanMediaDiscoveryTest` 9 + `MainlineFixesTest` 6 + `SpatialOnboardingTest` 6 + `SmbServerRootTest` 5 + `LanDiscoverySessionTest` 4 + `PlayerControlsAutoHideTest` 4 + `VaultSourceTest` 1） · 全部 15 个 `arm64-v8a` `.so` 通过 16 KiB `PT_LOAD` 对齐校验 · 无私钥 Vibe Lab 三变体合规门禁 0 违规、0 新增权限。
+
+1. **抗共面 Z-fighting 物理分层保底（`core/model/Models.kt` · `ui/DanmakuEngine.kt` · `docs/SPATIAL_UI_AND_OPTICS.md` · PR [#23](https://github.com/njzydark/PureVideo/pull/23) / Fixes [#22](https://github.com/njzydark/PureVideo/issues/22)）**
+   - `Models.kt` 新增 `CAPTION_ANTI_Z_FIGHT_FLOOR_DP = 3f`（约 `2.4 mm`，清晰越过 `videoEntity (0 mm)` 与纯黑零拷贝羽化遮罩 `vignetteEntity (+1.5 mm)`，2 m 观影距离下 `< 0.0006 D` 零浮动感）与 `ON_SCREEN_DANMAKU_ANTI_Z_FIGHT_FLOOR_DP = 2.5f`；`resolveCaptionZOffsetDp()` 在 2D 模式下固定返回 `3f`（继续忽略 3D 景深滑块）、在 3D 模式下钳制至 `[3f, 48f]`；新增 `resolveOnScreenDanmakuZOffsetDp()` 保护银幕内弹幕，同时保持 `resolveDanmakuZOffsetDp()`（`0f..24f`）用于银幕上方独立 `Augment` 与手势避让。
+2. **MKV 内嵌 ASS 跨 Seek 精确去重与半包缓冲复位（`player/AssSubtitleEngine.kt` · `CoreTest.kt`）**
+   - `AssDialogueConverter` 拆分 `parseMedia3MkvDialogue()` 提取 `(durationMs, originalReadOrder, canonicalBody)`，支持负 `Layer` 并保持 `convertMedia3MkvDialogue()` 向后兼容；`AssSubtitleSession` 以结构化 `ChunkDedupKey(startMs, durationMs, originalReadOrder, canonicalBody)` 替代原 20-bit 哈希，先去重再自增 `readOrderSeq` 喂给 `libass`（既 100% 拦住 Seek 重读重复块，又不误杀特效双行或全 `ReadOrder=0` 的劣质 MKV）；`AssCapturingExtractor` 在 `seek()` 与 `release()` 时同步清空全部文本轨的 `sampleBuf`。
 
 ---
 
