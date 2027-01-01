@@ -156,6 +156,7 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
             a.volumePopoverOpen = false
             a.hasBottomPopoverOpen = false
             a.timelineTapPreviewActive = false
+            a.timelineTapPreviewMs = null
         }
     }
 
@@ -167,6 +168,7 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
     var tapPreviewCenterXDp by remember { mutableStateOf<Dp?>(null) }
     LaunchedEffect(tapPreviewMs) {
         a.timelineTapPreviewActive = (tapPreviewMs != null)
+        a.timelineTapPreviewMs = tapPreviewMs
     }
     // Safety auto-reset so the library hover tooltip can NEVER stick or block auto-hide if OS drops Exit
     LaunchedEffect(libraryButtonHovered, a.visible, a.barIdle, a.locked, activePopover) {
@@ -563,6 +565,7 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                         durationMs = a.duration,
                         positionMs = a.time,
                         scrubMs = a.candidate,
+                        bufferedMs = a.bufferedMs,
                         onDragPreview = { ms ->
                             a.timeline.hold(ms)
                             a.skip = 0
@@ -572,6 +575,8 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                         onTapPreviewChange = { ms, cxDp ->
                             tapPreviewMs = ms
                             tapPreviewCenterXDp = cxDp
+                            a.timelineTapPreviewActive = (ms != null)
+                            a.timelineTapPreviewMs = ms
                             if (ms != null) a.touch()
                         },
                         onCommitSeek = { ms ->
@@ -579,6 +584,8 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                             a.candidate = null
                             tapPreviewMs = null
                             tapPreviewCenterXDp = null
+                            a.timelineTapPreviewActive = false
+                            a.timelineTapPreviewMs = null
                             a.seek(ms)
                         },
                         onCancelScrub = {
@@ -586,6 +593,8 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                             a.candidate = null
                             tapPreviewMs = null
                             tapPreviewCenterXDp = null
+                            a.timelineTapPreviewActive = false
+                            a.timelineTapPreviewMs = null
                         },
                         modifier = Modifier.weight(1f),
                     )
@@ -873,7 +882,7 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
         }
     }
 
-    // Active scrub/tap time preview pill mounted ONLY during scrub/tap (zero resting hitbox above bar)
+    // Active scrub/tap preview lane mounted ONLY during scrub/tap (zero resting hitbox above bar)
     if (!a.locked && activePopover == BottomPopover.NONE && (a.candidate != null || tapPreviewMs != null)) {
         Augment(
             anchor = NormalizedPoint3D(0.5f, 1f, 0f),
@@ -891,6 +900,8 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                 activeScrubMs = a.candidate,
                 activeTapPreviewMs = tapPreviewMs,
                 activeTapCenterXDp = tapPreviewCenterXDp,
+                previewFrame = a.seekPreviewFrame,
+                chapters = a.t.title?.chapters ?: a.t.item.chapters,
             )
         }
     }

@@ -298,6 +298,40 @@ data class ExternalMediaIds(
     val episode: Int? = null,
 )
 
+/**
+ * Unified server-side seekbar thumbnail preview specification (zero on-device video decoding):
+ * - [SpriteGrid]: Jellyfin 10.9+ Trickplay (fixed interval + URL template) or Bilibili `videoshot`
+ *   (variable frame timestamps + concrete sprite sheet URLs).
+ * - [EmbyBif]: Emby Roku BIF binary archive loaded on demand via HTTP `Range` requests.
+ * - [BiliVideoshot]: Lightweight handle resolved asynchronously after playback start into [SpriteGrid].
+ */
+sealed class SeekPreviewSpec {
+    data class SpriteGrid(
+        val tileWidth: Int,
+        val tileHeight: Int,
+        val cellWidth: Int,
+        val cellHeight: Int,
+        val intervalMs: Long = 0L,
+        val thumbnailCount: Int = 0,
+        val frameTimestampsMs: List<Long> = emptyList(),
+        val sheetUrls: List<String> = emptyList(),
+        val sheetUrlTemplate: String = "",
+        val headers: Map<String, String> = emptyMap(),
+    ) : SeekPreviewSpec()
+
+    data class EmbyBif(
+        val bifUrl: String,
+        val headers: Map<String, String> = emptyMap(),
+        val aspectRatio: Float? = null,
+    ) : SeekPreviewSpec()
+
+    data class BiliVideoshot(
+        val bvid: String = "",
+        val aid: Long = 0L,
+        val cid: Long = 0L,
+    ) : SeekPreviewSpec()
+}
+
 data class CastMember(
     val id: String,
     val name: String,
@@ -815,6 +849,7 @@ class PlaybackTarget(
     val liveRoomId: Long = 0L,
     val skipSegments: List<MediaSkipSegment> = emptyList(),
     val externalIds: ExternalMediaIds? = null,
+    val seekPreview: SeekPreviewSpec? = null,
 ) {
     val key
         get() =
@@ -877,6 +912,7 @@ class PlaybackTarget(
             liveRoomId = liveRoomId,
             skipSegments = skipSegments,
             externalIds = externalIds,
+            seekPreview = seekPreview,
         )
 }
 

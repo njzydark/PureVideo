@@ -2,15 +2,20 @@ package dev.njzy.purevideo.ui
 
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.absoluteOffset
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -21,15 +26,19 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.AbsoluteAlignment
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.contentDescription
@@ -39,6 +48,7 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -49,6 +59,9 @@ import com.pico.spatial.ui.foundation.hover.SpatialHoverEffectGroup
 import com.pico.spatial.ui.foundation.hover.spatialHoverEffect
 import com.pico.spatial.ui.foundation.hover.spatialHoverEffectGroup
 import com.pico.spatial.ui.foundation.hover.tween
+import dev.njzy.purevideo.core.model.Chapter
+import dev.njzy.purevideo.core.model.Kind
+import dev.njzy.purevideo.core.source.SeekPreviewFrame
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -59,6 +72,128 @@ internal val TIMELINE_PREVIEW_GAP = 6.dp
 private val TIMELINE_END_PAD = 12.dp
 private val TIMELINE_THUMB_GRAB_RADIUS = 28.dp
 private val TIMELINE_GAZE_CELL_STEP = 10.dp
+
+const val BUFFERED_POSITION_QUANTIZE_MS = 500L
+const val TIMELINE_THUMB_CARD_WIDTH_DP = 168f
+const val TIMELINE_THUMB_CARD_MIN_HEIGHT_DP = 70f
+const val TIMELINE_THUMB_CARD_MAX_HEIGHT_DP = 112f
+const val TIMELINE_THUMB_CARD_DEFAULT_HEIGHT_DP = 95f
+
+private val GENERIC_CHAPTER_NAME_REGEX =
+    Regex("""^(?:第\s*\d+\s*章|Chapter\s*\d+)$""", RegexOption.IGNORE_CASE)
+
+/** Returns true for local files or offline cached media where a buffered-progress rail is suppressed. */
+fun isLocalOrOfflinePlaybackUrl(kind: Kind, url: String): Boolean =
+    kind == Kind.LOCAL ||
+        kind == Kind.OFFLINE ||
+        url.startsWith("content:", ignoreCase = true) ||
+        url.startsWith("file:", ignoreCase = true) ||
+        url.startsWith("/")
+
+/**
+ * Pure JVM resolver for ExoPlayer buffered position display:
+ * - Returns `0L` for live streams, local/offline files, 3D MVC discs, or non-positive durations.
+ * - Clamps to `[0, durationMs]` and quantizes to [quantizeStepMs] (`500 ms` default) to prevent
+ *   high-frequency Compose recompositions, while snapping cleanly to `durationMs` when 100% buffered.
+ */
+fun resolveBufferedPositionMs(
+    rawBufferedMs: Long,
+    durationMs: Long,
+    isLive: Boolean,
+    isLocalPlayback: Boolean,
+    isMvc: Boolean,
+    quantizeStepMs: Long = BUFFERED_POSITION_QUANTIZE_MS,
+): Long {
+    if (isLive || isLocalPlayback || isMvc || durationMs <= 0L || rawBufferedMs <= 0L) return 0L
+    val clamped = rawBufferedMs.coerceIn(0L, durationMs)
+    if (clamped >= durationMs) return durationMs
+    if (quantizeStepMs <= 1L) return clamped
+    return (clamped / quantizeStepMs) * quantizeStepMs
+}
+
+fun computeBufferedTrackFraction(bufferedMs: Long, durationMs: Long): Float {
+    if (durationMs <= 0L || bufferedMs <= 0L) return 0f
+    return (bufferedMs.coerceIn(0L, durationMs).toDouble() / durationMs.toDouble())
+        .toFloat()
+        .coerceIn(0f, 1f)
+}
+
+data class SeekPreviewCardSize(
+    val widthDp: Float,
+    val heightDp: Float,
+)
+
+/**
+ * Computes the frosted timeline thumbnail card size (`168 dp` wide, height matched to the decoded
+ * thumbnail aspect ratio clamped within `[70, 112] dp`, defaulting to `95 dp`).
+ */
+fun computeTimelinePreviewCardSize(
+    imageWidthPx: Int,
+    imageHeightPx: Int,
+    cardWidthDp: Float = TIMELINE_THUMB_CARD_WIDTH_DP,
+    minHeightDp: Float = TIMELINE_THUMB_CARD_MIN_HEIGHT_DP,
+    maxHeightDp: Float = TIMELINE_THUMB_CARD_MAX_HEIGHT_DP,
+    defaultHeightDp: Float = TIMELINE_THUMB_CARD_DEFAULT_HEIGHT_DP,
+): SeekPreviewCardSize {
+    val safeW =
+        if (cardWidthDp.isFinite() && cardWidthDp > 0f) cardWidthDp else TIMELINE_THUMB_CARD_WIDTH_DP
+    val safeMin = minHeightDp.coerceAtLeast(1f)
+    val safeMax = maxHeightDp.coerceAtLeast(safeMin)
+    val safeDefault = defaultHeightDp.coerceIn(safeMin, safeMax)
+    if (imageWidthPx <= 0 || imageHeightPx <= 0) {
+        return SeekPreviewCardSize(safeW, safeDefault)
+    }
+    val aspect = imageWidthPx.toFloat() / imageHeightPx.toFloat()
+    if (!aspect.isFinite() || aspect <= 0.05f) {
+        return SeekPreviewCardSize(safeW, safeDefault)
+    }
+    return SeekPreviewCardSize(
+        widthDp = safeW,
+        heightDp = (safeW / aspect).coerceIn(safeMin, safeMax),
+    )
+}
+
+/**
+ * Strict fallback guard: renders a thumbnail preview card ONLY when a decoded bitmap is available
+ * for a valid non-live VOD duration; otherwise falls back seamlessly to the clean time pill.
+ */
+fun shouldRenderSeekPreviewThumbnail(
+    hasPreviewImage: Boolean,
+    isLive: Boolean,
+    durationMs: Long,
+): Boolean = hasPreviewImage && !isLive && durationMs > 0L
+
+fun computePreviewCardLeftPx(
+    centerXPx: Float,
+    cardWidthPx: Int,
+    containerWidthPx: Int,
+    marginPx: Int = 8,
+): Int {
+    val safeMargin = marginPx.coerceAtLeast(0)
+    val safeContainer = containerWidthPx.coerceAtLeast(1)
+    val clampedCardW = cardWidthPx.coerceIn(1, safeContainer)
+    val maxLeft = (safeContainer - clampedCardW - safeMargin).coerceAtLeast(safeMargin)
+    val minLeft = safeMargin.coerceAtMost(maxLeft)
+    if (!centerXPx.isFinite()) return minLeft
+    return (centerXPx - clampedCardW * 0.5f).roundToInt().coerceIn(minLeft, maxLeft)
+}
+
+/** Resolves the active named chapter at [positionMs], omitting blank or generic numbered placeholders. */
+fun resolvePreviewChapterTitle(
+    positionMs: Long,
+    chapters: List<Chapter>,
+): String? {
+    if (positionMs < 0L || chapters.isEmpty()) return null
+    val matched =
+        chapters
+            .asSequence()
+            .filter { it.at <= positionMs }
+            .maxByOrNull { it.at }
+            ?: return null
+    val title = matched.name.trim()
+    if (title.isEmpty() || GENERIC_CHAPTER_NAME_REGEX.matches(title)) return null
+    return title
+}
 
 /**
  * Pure pixel-exact geometry shared 1:1 between PICO compositor gaze-hover cells and pinch hit-testing.
@@ -189,8 +324,10 @@ fun resolveControlBarFadeSpec(idle: Boolean, gazeActive: Boolean): ControlBarFad
     }
 
 /**
- * Clean floating time preview lane rendered above the bottom capsule ONLY while actively
+ * Clean floating scrub/tap preview lane rendered above the bottom capsule ONLY while actively
  * dragging the thumb or pressing a tap point on the timeline rail (zero 84-cell hover clutter).
+ * Displays a frosted rounded thumbnail card when [previewFrame] is ready, and seamlessly falls
+ * back to the clean `34 dp` time pill otherwise (never showing empty or loading placeholder boxes).
  */
 @Composable
 fun SpatialTimelinePreviewLane(
@@ -201,6 +338,8 @@ fun SpatialTimelinePreviewLane(
     activeScrubMs: Long?,
     activeTapPreviewMs: Long?,
     activeTapCenterXDp: Dp?,
+    previewFrame: SeekPreviewFrame? = null,
+    chapters: List<Chapter> = emptyList(),
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
@@ -226,8 +365,21 @@ fun SpatialTimelinePreviewLane(
             fontFeatureSettings = "tnum",
         )
     val measurer = rememberTextMeasurer(cacheSize = 8)
+    val showThumbCard =
+        shouldRenderSeekPreviewThumbnail(
+            hasPreviewImage = previewFrame != null,
+            isLive = false,
+            durationMs = durationMs,
+        )
+    val cardSize =
+        if (showThumbCard && previewFrame != null) {
+            computeTimelinePreviewCardSize(previewFrame.pixelWidth, previewFrame.pixelHeight)
+        } else {
+            null
+        }
+    val laneHeight = cardSize?.heightDp?.dp ?: TIMELINE_PREVIEW_LANE_HEIGHT
 
-    Box(modifier.width(barWidth).height(TIMELINE_PREVIEW_LANE_HEIGHT)) {
+    Box(modifier.width(barWidth).height(laneHeight)) {
         if (durationMs <= 0L) return@Box
         val activeMs = activeScrubMs ?: activeTapPreviewMs ?: return@Box
         val centerX =
@@ -240,14 +392,101 @@ fun SpatialTimelinePreviewLane(
             } else {
                 trackStartPx + with(density) { (activeTapCenterXDp ?: 0.dp).toPx() }
             }
-        val layout =
-            remember(activeMs, measurer, textStyle) {
-                measurer.measure(clock(activeMs), textStyle, maxLines = 1)
+        if (showThumbCard && previewFrame != null && cardSize != null) {
+            val cardWidthPx = with(density) { cardSize.widthDp.dp.roundToPx() }
+            val leftPx = computePreviewCardLeftPx(centerX, cardWidthPx, barWidthPx, marginPx = 8)
+            val chapterTitle =
+                remember(activeMs, chapters) { resolvePreviewChapterTitle(activeMs, chapters) }
+            TimelineThumbnailPreviewCard(
+                frame = previewFrame,
+                timestampMs = activeMs,
+                chapterTitle = chapterTitle,
+                cardSize = cardSize,
+                leftPx = leftPx,
+            )
+        } else {
+            val layout =
+                remember(activeMs, measurer, textStyle) {
+                    measurer.measure(clock(activeMs), textStyle, maxLines = 1)
+                }
+            TimePreviewPillCanvas(
+                textLayout = layout,
+                centerXPx = centerX,
+                containerWidthPx = barWidthPx,
+            )
+        }
+    }
+}
+
+@Composable
+private fun TimelineThumbnailPreviewCard(
+    frame: SeekPreviewFrame,
+    timestampMs: Long,
+    chapterTitle: String?,
+    cardSize: SeekPreviewCardSize,
+    leftPx: Int,
+) {
+    val shape = RoundedCornerShape(12.dp)
+    Box(
+        Modifier.absoluteOffset { IntOffset(leftPx, 0) }
+            .size(cardSize.widthDp.dp, cardSize.heightDp.dp)
+            .clip(shape)
+            .background(Color(0xEB0A0C10))
+    ) {
+        Image(
+            bitmap = frame.image,
+            contentDescription = null,
+            contentScale = if (frame.aspectRatio >= 1f) ContentScale.Crop else ContentScale.Fit,
+            modifier = Modifier.fillMaxSize(),
+        )
+        Box(
+            Modifier.align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .height(if (chapterTitle != null) 46.dp else 32.dp)
+                .background(
+                    Brush.verticalGradient(
+                        0f to Color.Transparent,
+                        0.38f to Color(0x52000000),
+                        1f to Color(0xE0040508),
+                    )
+                )
+        )
+        Column(
+            Modifier.align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 5.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
+            if (!chapterTitle.isNullOrBlank()) {
+                PVText(
+                    text = chapterTitle,
+                    style =
+                        PicoTheme.typography.labelMedium.copy(
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                    color = Color.White.copy(alpha = 0.78f),
+                    maxLines = 1,
+                    textAlign = TextAlign.Center,
+                )
             }
-        TimePreviewPillCanvas(
-            textLayout = layout,
-            centerXPx = centerX,
-            containerWidthPx = barWidthPx,
+            PVText(
+                text = clock(timestampMs),
+                style =
+                    PicoTheme.typography.titleSmall.copy(
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFeatureSettings = "tnum",
+                    ),
+                color = Color.White,
+                maxLines = 1,
+                textAlign = TextAlign.Center,
+            )
+        }
+        Box(
+            Modifier.matchParentSize()
+                .border(0.75.dp, Color.White.copy(alpha = 0.22f), shape)
         )
     }
 }
@@ -303,12 +542,14 @@ fun SpatialTimelineRail(
     onCommitSeek: (Long) -> Unit,
     onCancelScrub: () -> Unit,
     modifier: Modifier = Modifier,
+    bufferedMs: Long = 0L,
 ) {
     val density = LocalDensity.current
     val liveDuration by rememberUpdatedState(durationMs)
     val displayMs = scrubMs ?: positionMs
     val fraction =
         if (durationMs > 0L) (displayMs.toDouble() / durationMs).toFloat().coerceIn(0f, 1f) else 0f
+    val bufferedFraction = computeBufferedTrackFraction(bufferedMs, durationMs)
     val liveFraction by rememberUpdatedState(fraction)
     val cbDragPreview by rememberUpdatedState(onDragPreview)
     val cbTapPreview by rememberUpdatedState(onTapPreviewChange)
@@ -421,19 +662,43 @@ fun SpatialTimelineRail(
                     }
                 }
         ) {
-            // Static slim cinema track (subtly brightens & thickens on hover/scrub)
+            // 3-layer cinema track: base (0.20f) -> buffered (0.46f) -> played (0.95f)
             Canvas(Modifier.matchParentSize()) {
                 val y = center.y
                 val trackH = if (scrubMs != null) 5.2.dp.toPx() else 3.8.dp.toPx()
                 val startX = geometry.padPx
                 val endX = geometry.padPx + geometry.spanPx
                 drawLine(
-                    color = Color.White.copy(alpha = 0.22f),
+                    color = Color.White.copy(alpha = 0.20f),
                     start = Offset(startX, y),
                     end = Offset(endX, y),
                     strokeWidth = trackH,
                     cap = StrokeCap.Round,
                 )
+                if (bufferedFraction > fraction && durationMs > 0L) {
+                    val bufferedX = geometry.fractionToX(bufferedFraction).coerceIn(startX, endX)
+                    if (bufferedX > startX + 0.5f) {
+                        if (fraction > 0f && thumbX > startX + 0.5f) {
+                            clipRect(left = thumbX) {
+                                drawLine(
+                                    color = Color.White.copy(alpha = 0.46f),
+                                    start = Offset(startX, y),
+                                    end = Offset(bufferedX, y),
+                                    strokeWidth = trackH,
+                                    cap = StrokeCap.Round,
+                                )
+                            }
+                        } else {
+                            drawLine(
+                                color = Color.White.copy(alpha = 0.46f),
+                                start = Offset(startX, y),
+                                end = Offset(bufferedX, y),
+                                strokeWidth = trackH,
+                                cap = StrokeCap.Round,
+                            )
+                        }
+                    }
+                }
                 if (fraction > 0f) {
                     drawLine(
                         color = Color.White.copy(alpha = 0.95f),

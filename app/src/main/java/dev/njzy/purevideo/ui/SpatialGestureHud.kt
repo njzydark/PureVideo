@@ -11,6 +11,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween as composeTween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -29,10 +30,13 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pico.spatial.ui.design.PicoTheme
@@ -40,7 +44,29 @@ import com.pico.spatial.ui.foundation.geometry.DpOffset3D
 import com.pico.spatial.ui.foundation.geometry.NormalizedPoint3D
 import com.pico.spatial.ui.foundation.window.Augment
 import com.pico.spatial.ui.foundation.window.AugmentContentAlignment
+import dev.njzy.purevideo.core.source.SeekPreviewFrame
 import kotlinx.coroutines.delay
+
+/** Total height (dp) of the 54 dp Mini scrub capsule plus 6 dp top + 6 dp bottom container padding. */
+internal const val GESTURE_MINI_SCRUB_TOTAL_HEIGHT_DP = 66f
+
+/**
+ * Computes the `BottomCenter`-pinned vertical offset (dp) for [SpatialGestureHudOverlay] across all
+ * 4 spatial anchors so the Mini progress bar's vertical position stays 100% stationary (zero jump)
+ * when a `160×90 dp` preview thumbnail asynchronously fades in directly above it mid-scrub.
+ */
+fun resolveGestureHudBottomPinnedOffsetYDp(placement: GestureHudPlacement): Float =
+    when (placement.anchor) {
+        // Previously TopCenter at bottomBarOffsetY; pinning BottomCenter at +66 dp places the 54 dp
+        // Mini bar at the exact same resting Y while letting the thumbnail grow smoothly upward.
+        GestureHudAnchor.BELOW_SCREEN -> placement.offsetYDp + GESTURE_MINI_SCRUB_TOTAL_HEIGHT_DP
+        // Already BottomCenter directly above the bottom control bar or top screen bezel.
+        GestureHudAnchor.ABOVE_BOTTOM_BAR,
+        GestureHudAnchor.ABOVE_SCREEN -> placement.offsetYDp
+        // Previously Center at 0 dp; pinning BottomCenter at +33 dp keeps the 54 dp Mini bar dead
+        // centered vertically while letting the thumbnail appear above it with zero downward shift.
+        GestureHudAnchor.CENTER_SCREEN -> placement.offsetYDp + GESTURE_MINI_SCRUB_TOTAL_HEIGHT_DP * 0.5f
+    }
 
 /**
  * Unified non-touchable Morphing Mini Feedback Capsule for spatial screen shortcut gestures:
@@ -54,10 +80,15 @@ import kotlinx.coroutines.delay
 fun SpatialGestureHudOverlay(
     hudState: SpatialGestureHudState,
     placement: GestureHudPlacement,
+    bufferedMsProvider: () -> Long = { 0L },
+    previewFrameProvider: () -> SeekPreviewFrame? = { null },
 ) {
     val isVisible = hudState !is SpatialGestureHudState.Hidden
     var retainedState by remember { mutableStateOf<SpatialGestureHudState?>(null) }
     var retainedPlacement by remember { mutableStateOf(placement) }
+    var retainedPreviewFrame by remember { mutableStateOf<SeekPreviewFrame?>(null) }
+    val livePreviewFrame =
+        if (hudState is SpatialGestureHudState.HorizontalScrub) previewFrameProvider() else null
 
     LaunchedEffect(hudState) {
         if (hudState !is SpatialGestureHudState.Hidden) {
@@ -65,6 +96,7 @@ fun SpatialGestureHudOverlay(
         } else if (retainedState != null) {
             delay(175L)
             retainedState = null
+            retainedPreviewFrame = null
         }
     }
 
@@ -73,11 +105,19 @@ fun SpatialGestureHudOverlay(
     SideEffect {
         if (isVisible) {
             retainedPlacement = placement
+            retainedPreviewFrame =
+                if (hudState is SpatialGestureHudState.HorizontalScrub) livePreviewFrame else null
         }
     }
 
     val renderState = if (isVisible) hudState else retainedState ?: return
     val renderPlacement = if (isVisible) placement else retainedPlacement
+    val renderPreviewFrame =
+        if (renderState is SpatialGestureHudState.HorizontalScrub) {
+            if (isVisible) livePreviewFrame else retainedPreviewFrame
+        } else {
+            null
+        }
 
     val alpha by
         animateFloatAsState(
@@ -112,24 +152,27 @@ fun SpatialGestureHudOverlay(
             GestureHudAnchor.ABOVE_SCREEN -> NormalizedPoint3D(0.5f, 0f, 0f)
             GestureHudAnchor.CENTER_SCREEN -> NormalizedPoint3D(0.5f, 0.5f, 0f)
         }
-    val augmentAlignment =
-        when (renderPlacement.anchor) {
-            GestureHudAnchor.BELOW_SCREEN -> AugmentContentAlignment.TopCenter
-            GestureHudAnchor.ABOVE_BOTTOM_BAR,
-            GestureHudAnchor.ABOVE_SCREEN -> AugmentContentAlignment.BottomCenter
-            GestureHudAnchor.CENTER_SCREEN -> AugmentContentAlignment.Center
-        }
+    // Pin ALL 4 anchors via BottomCenter at the Mini bar's exact resting bottom edge so async
+    // thumbnail appearance above the Mini bar NEVER shifts the progress bar by even 1 pixel.
+    val bottomPinnedOffsetYDp = resolveGestureHudBottomPinnedOffsetYDp(renderPlacement)
 
     key(renderPlacement.anchor) {
         Augment(
             anchor = anchorPoint,
-            alignment = augmentAlignment,
-            offset = DpOffset3D(0.dp, renderPlacement.offsetYDp.dp, renderPlacement.zOffsetDp.dp),
+            alignment = AugmentContentAlignment.BottomCenter,
+            offset = DpOffset3D(0.dp, bottomPinnedOffsetYDp.dp, renderPlacement.zOffsetDp.dp),
             cornerRadius = 0.dp,
             enableMaterialBackground = false,
             focusable = false,
         ) {
             MakeAugmentNonTouchable("SpatialGestureHud")
+            val showGestureThumb =
+                renderState is SpatialGestureHudState.HorizontalScrub &&
+                    shouldRenderSeekPreviewThumbnail(
+                        hasPreviewImage = renderPreviewFrame != null,
+                        isLive = false,
+                        durationMs = renderState.durationMs,
+                    )
             Box(
                 Modifier.widthIn(max = 360.dp)
                     .padding(6.dp)
@@ -139,14 +182,80 @@ fun SpatialGestureHudOverlay(
                         scaleY = popScale
                     }
             ) {
-                MorphingGestureCapsuleContent(renderState)
+                if (showGestureThumb && renderPreviewFrame != null) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        GestureScrubThumbnailCard(
+                            frame = renderPreviewFrame,
+                            isCancelZone = renderState.isCancelZone,
+                        )
+                        MorphingGestureCapsuleContent(
+                            state = renderState,
+                            bufferedMsProvider = bufferedMsProvider,
+                        )
+                    }
+                } else {
+                    MorphingGestureCapsuleContent(
+                        state = renderState,
+                        bufferedMsProvider = bufferedMsProvider,
+                    )
+                }
             }
         }
     }
 }
 
 @Composable
-private fun MorphingGestureCapsuleContent(state: SpatialGestureHudState) {
+private fun GestureScrubThumbnailCard(
+    frame: SeekPreviewFrame,
+    isCancelZone: Boolean,
+    cardWidth: Dp = 160.dp,
+    cardHeight: Dp = 90.dp,
+) {
+    val shape = RoundedCornerShape(12.dp)
+    var entered by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { entered = true }
+    val cardAlpha by
+        animateFloatAsState(
+            targetValue =
+                when {
+                    !entered -> 0f
+                    isCancelZone -> 0.45f
+                    else -> 1f
+                },
+            animationSpec = composeTween(durationMillis = 120, easing = FastOutSlowInEasing),
+            label = "gestureThumbAlpha",
+        )
+    Box(
+        Modifier.size(width = cardWidth, height = cardHeight)
+            .graphicsLayer { alpha = cardAlpha }
+            .clip(shape)
+            .background(Color(0xEB0A0C10))
+    ) {
+        Image(
+            bitmap = frame.image,
+            contentDescription = null,
+            contentScale = if (frame.aspectRatio >= 1f) ContentScale.Crop else ContentScale.Fit,
+            modifier = Modifier.fillMaxSize(),
+        )
+        Box(
+            Modifier.matchParentSize()
+                .border(
+                    0.75.dp,
+                    Color.White.copy(alpha = if (isCancelZone) 0.16f else 0.22f),
+                    shape,
+                )
+        )
+    }
+}
+
+@Composable
+private fun MorphingGestureCapsuleContent(
+    state: SpatialGestureHudState,
+    bufferedMsProvider: () -> Long,
+) {
     val isSpeedActive = state is SpatialGestureHudState.TempSpeed
     val isCancelVisual =
         state is SpatialGestureHudState.Interrupted ||
@@ -299,7 +408,10 @@ private fun MorphingGestureCapsuleContent(state: SpatialGestureHudState) {
             }
 
             is SpatialGestureHudState.HorizontalScrub -> {
-                HorizontalScrubCapsuleBody(state)
+                HorizontalScrubCapsuleBody(
+                    state = state,
+                    bufferedMs = bufferedMsProvider(),
+                )
             }
 
             is SpatialGestureHudState.Interrupted -> {
@@ -385,10 +497,14 @@ private fun ArmingCapsuleBody(targetSpeed: Float, progress: Float) {
 }
 
 @Composable
-private fun HorizontalScrubCapsuleBody(state: SpatialGestureHudState.HorizontalScrub) {
+private fun HorizontalScrubCapsuleBody(
+    state: SpatialGestureHudState.HorizontalScrub,
+    bufferedMs: Long = 0L,
+) {
     val dur = state.durationMs.coerceAtLeast(1L).toFloat()
     val originFrac = (state.originMs / dur).coerceIn(0f, 1f)
     val targetFrac = (state.targetMs / dur).coerceIn(0f, 1f)
+    val bufferedFrac = computeBufferedTrackFraction(bufferedMs, state.durationMs)
     val isCancel = state.isCancelZone
 
     Column(
@@ -471,7 +587,34 @@ private fun HorizontalScrubCapsuleBody(state: SpatialGestureHudState.HorizontalS
                 cap = StrokeCap.Round,
             )
 
-            // 2. Preview fill bar from start to target
+            // 2. Soft buffered progress layer between base and preview/played track
+            if (bufferedFrac > targetFrac && state.durationMs > 0L) {
+                val bufferedX = (startX + span * bufferedFrac).coerceIn(startX, endX)
+                if (bufferedX > startX + 0.5f) {
+                    val bufColor = Color.White.copy(alpha = if (isCancel) 0.24f else 0.46f)
+                    if (targetX > startX + 0.5f) {
+                        clipRect(left = targetX) {
+                            drawLine(
+                                color = bufColor,
+                                start = Offset(startX, cy),
+                                end = Offset(bufferedX, cy),
+                                strokeWidth = trackH,
+                                cap = StrokeCap.Round,
+                            )
+                        }
+                    } else {
+                        drawLine(
+                            color = bufColor,
+                            start = Offset(startX, cy),
+                            end = Offset(bufferedX, cy),
+                            strokeWidth = trackH,
+                            cap = StrokeCap.Round,
+                        )
+                    }
+                }
+            }
+
+            // 3. Preview fill bar from start to target
             if (targetX > startX + 0.5f) {
                 drawLine(
                     color = Color.White.copy(alpha = if (isCancel) 0.34f else 0.92f),

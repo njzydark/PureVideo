@@ -3,6 +3,7 @@ package dev.njzy.purevideo.core.source.bili
 import androidx.media3.common.C
 import dev.njzy.purevideo.core.model.*
 import dev.njzy.purevideo.core.source.Failure
+import dev.njzy.purevideo.core.source.buildBiliVideoshotSpec
 import dev.njzy.purevideo.core.source.child
 import dev.njzy.purevideo.core.source.rows
 import java.util.Locale
@@ -623,6 +624,12 @@ class BiliPlayUrl(
                 colorHint = sel.colorHint ?: resolved.colorHint,
                 chapters = sel.chapters.ifEmpty { resolved.chapters },
             )
+        val seekPreview =
+            buildBiliVideoshotSpec(
+                bvid = resolved.id,
+                aid = resolved.aid.toLongOrNull() ?: 0L,
+                cid = resolved.version.toLongOrNull() ?: 0L,
+            )
         return PlaybackTarget(
             source = client.source,
             item = finalItem,
@@ -640,6 +647,7 @@ class BiliPlayUrl(
             chunkedRange = true,
             isPreview = effectivePreview,
             previewNotice = effectiveNotice,
+            seekPreview = seekPreview,
         )
     }
 }

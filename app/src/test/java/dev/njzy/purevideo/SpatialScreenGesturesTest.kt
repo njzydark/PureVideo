@@ -1378,11 +1378,12 @@ class SpatialScreenGesturesTest {
         assertEquals(GestureHudAnchor.ABOVE_SCREEN, aboveClean.anchor)
         assertEquals(offsets.topDanmakuOffsetY, aboveClean.offsetYDp, 0.01f)
 
-        // 2b. ABOVE_SCREEN with above-screen danmaku & bottom bar hidden -> stays ABOVE_SCREEN (NEVER drops below!)
+        // 2b. ABOVE_SCREEN with above-screen danmaku & bottom bar hidden -> hugs top screen edge
+        // directly in front of dimmed overhead 3D danmaku (NEVER floats onto ceiling or drops below!)
         val stripH = 180f
         val dmDepth = 10f
         val dmTilt = 25f
-        val expectedZ = dmDepth + (stripH * sin(dmTilt * PI / 180.0)).toFloat() + 12f
+        val expectedZ = maxOf(24f, dmDepth + (stripH * sin(dmTilt * PI / 180.0)).toFloat() + 14f)
         val aboveLiftedBarHidden =
             resolveGestureHudPlacement(
                 preferredPosition = GestureHudPosition.ABOVE_SCREEN,
@@ -1394,7 +1395,7 @@ class SpatialScreenGesturesTest {
                 dmTiltDeg = dmTilt,
             )
         assertEquals(GestureHudAnchor.ABOVE_SCREEN, aboveLiftedBarHidden.anchor)
-        assertEquals(offsets.topDanmakuOffsetY - stripH - 12f, aboveLiftedBarHidden.offsetYDp, 0.01f)
+        assertEquals(offsets.topDanmakuOffsetY, aboveLiftedBarHidden.offsetYDp, 0.01f)
         assertEquals(expectedZ, aboveLiftedBarHidden.zOffsetDp, 0.05f)
         assertEquals(GestureHudAvoidance.LIFTED_OVER_ABOVE_DANMAKU, aboveLiftedBarHidden.avoidance)
 
@@ -1981,7 +1982,8 @@ class SpatialScreenGesturesTest {
                     dmTiltDeg = 15f,
                 )
             assertEquals(GestureHudAnchor.ABOVE_SCREEN, overDanmaku.anchor)
-            assertEquals(offsets.topDanmakuOffsetY - 198f - 12f, overDanmaku.offsetYDp, 0.01f)
+            assertEquals(offsets.topDanmakuOffsetY, overDanmaku.offsetYDp, 0.01f)
+            assertTrue(overDanmaku.zOffsetDp >= 24f)
             assertEquals(GestureHudAvoidance.LIFTED_OVER_ABOVE_DANMAKU, overDanmaku.avoidance)
         }
     }

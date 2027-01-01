@@ -445,6 +445,9 @@ fun selectNextDecodeFallback(
                     chunkedRange = current.chunkedRange,
                     isPreview = current.isPreview,
                     previewNotice = current.previewNotice,
+                    skipSegments = current.skipSegments,
+                    externalIds = current.externalIds,
+                    seekPreview = current.seekPreview,
                 )
             return DecodeFallbackResult(
                 target = nextTarget,

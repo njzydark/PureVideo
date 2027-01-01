@@ -358,6 +358,7 @@ data class GestureHudPlacement(
 )
 
 const val GESTURE_CENTER_ON_SCREEN_DANMAKU_DIM_ALPHA = 0.35f
+const val GESTURE_ABOVE_DANMAKU_DIM_ALPHA = 0.25f
 
 fun resolveGestureHudPlacement(
     preferredPosition: dev.njzy.purevideo.core.model.GestureHudPosition,
@@ -409,14 +410,15 @@ fun resolveGestureHudPlacement(
                     avoidance = GestureHudAvoidance.NONE,
                 )
             } else {
-                // Honor user's ABOVE_SCREEN preference regardless of bottomBarVisible:
-                // always lift above the top danmaku strip with forward Z tilt clearance.
+                // Hug the top screen edge directly in front of the overhead 3D danmaku strip
+                // (with forward +Z tilt clearance and smooth danmaku dimming) instead of pushing
+                // the HUD 180+ dp up onto the ceiling.
                 val tiltForwardZ =
                     (safeStripH * sin(safeTiltDeg.toDouble() * PI / 180.0)).toFloat().coerceAtLeast(0f)
-                val clearedZ = safeDmDepth + tiltForwardZ + 12f
+                val clearedZ = max(24f, safeDmDepth + tiltForwardZ + 14f)
                 GestureHudPlacement(
                     anchor = GestureHudAnchor.ABOVE_SCREEN,
-                    offsetYDp = augmentOffsets.topDanmakuOffsetY - safeStripH - 12f,
+                    offsetYDp = augmentOffsets.topDanmakuOffsetY,
                     zOffsetDp = clearedZ,
                     avoidance = GestureHudAvoidance.LIFTED_OVER_ABOVE_DANMAKU,
                 )
@@ -454,6 +456,21 @@ fun resolveOnScreenDanmakuAlphaMultiplier(
         SpatialGesturePhase.HORIZONTAL_SCRUB -> GESTURE_CENTER_ON_SCREEN_DANMAKU_DIM_ALPHA
         else -> 1f
     }
+}
+
+/**
+ * Computes the target opacity multiplier for overhead (`ABOVE_SCREEN`) Bilibili 3D danmaku when
+ * the gesture HUD overlays it directly above the cinema screen's top edge, keeping both the Mini
+ * progress bar and preview thumbnail crisp while restoring full danmaku opacity on release.
+ */
+fun resolveAboveScreenDanmakuAlphaMultiplier(
+    preferredPosition: dev.njzy.purevideo.core.model.GestureHudPosition,
+    hudVisible: Boolean,
+    aboveScreenDanmakuActive: Boolean,
+): Float {
+    if (!aboveScreenDanmakuActive || !hudVisible) return 1f
+    if (preferredPosition != dev.njzy.purevideo.core.model.GestureHudPosition.ABOVE_SCREEN) return 1f
+    return GESTURE_ABOVE_DANMAKU_DIM_ALPHA
 }
 
 /** Target Spatial WindowContainer size (dp) adapted to video aspect ratio and optional glow margin. */

@@ -2,6 +2,7 @@ package dev.njzy.purevideo.core.source.bili
 
 import dev.njzy.purevideo.core.model.*
 import dev.njzy.purevideo.core.source.Failure
+import dev.njzy.purevideo.core.source.buildBiliVideoshotSpec
 import dev.njzy.purevideo.core.source.child
 import dev.njzy.purevideo.core.source.rows
 import java.util.concurrent.ConcurrentHashMap
@@ -409,6 +410,13 @@ class BiliPgc(private val client: BiliClient) {
                 referer = ref,
             )
 
+        val seekPreview =
+            buildBiliVideoshotSpec(
+                bvid = "",
+                aid = aid.toLongOrNull() ?: 0L,
+                cid = cid.toLongOrNull() ?: 0L,
+            )
+
         return PlaybackTarget(
             source = client.source,
             item = resolvedItem,
@@ -429,6 +437,7 @@ class BiliPgc(private val client: BiliClient) {
             chunkedRange = true,
             isPreview = sel.isPreview,
             previewNotice = sel.previewNotice,
+            seekPreview = seekPreview,
         )
     }
 

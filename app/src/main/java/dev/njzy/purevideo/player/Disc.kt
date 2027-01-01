@@ -499,6 +499,7 @@ internal fun resolveDiscInternal(
         prewarmToken = prewarmToken,
         skipSegments = t.skipSegments,
         externalIds = t.externalIds,
+        seekPreview = t.seekPreview,
     )
 }
 

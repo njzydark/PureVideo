@@ -1810,6 +1810,7 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
                         liveRoomId = t.liveRoomId,
                         skipSegments = t.skipSegments,
                         externalIds = t.externalIds,
+                        seekPreview = t.seekPreview,
                     )
             target = resolvedTarget
             if (useSeparate) {
@@ -1855,6 +1856,7 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
                 selectedSeasonId = t.selectedSeasonId,
                 skipSegments = t.skipSegments,
                 externalIds = t.externalIds,
+                seekPreview = t.seekPreview,
             )
         if (activePlaybackUsesSeparateWindow && preservedStart == null && isSamePlaybackTarget(target, selectedTarget)) {
             if (handoffToken.isNotBlank() && handoffToken != target?.prewarmToken) {
