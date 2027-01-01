@@ -73,10 +73,12 @@ flowchart LR
 
 ## 4. PureVideo Plugin API v1 契约与生命周期管理
 
-### 4.1 `manifest.json` 规范与完整性校验
-核心字段：`id`、`name`、`version`、`apiVersion`、`description`、`author`、`accentColor`、`icon`、`allowedDomains`、`capabilities`（`tabs`/`search`/`auth`/`authMethods`/`progressSync`/`live`/`interactions`/`comments`/`liveChat`，新增能力字段均默认 `false` 保持向后兼容）、`updateUrl`、`sha256`、`entry`。
+### 4.1 `manifest.json` 规范、版本兼容门禁与完整性校验
+核心字段：`id`、`name`、`version`、`apiVersion`、`minAppVersion`（可选，向后兼容 v1 清单）、`maxAppVersion`（可选）、`requiredHostCapabilities`（可选，如 `quickjs`/`sabr`/`stage_scene`/`native_light_sampler`/`dual_wings`/`spatial_gestures`）、`description`、`author`、`accentColor`、`icon`、`allowedDomains`、`capabilities`（`tabs`/`search`/`auth`/`authMethods`/`progressSync`/`live`/`interactions`/`comments`/`liveChat`，新增能力字段均默认 `false` 保持向后兼容）、`updateUrl`、`sha256`、`entry`。
 
-- [core/plugin/PluginManager.kt](../app/src/main/java/dev/njzy/purevideo/core/plugin/PluginManager.kt) 支持：
+- [core/plugin/PluginCompatibility.kt](../app/src/main/java/dev/njzy/purevideo/core/plugin/PluginCompatibility.kt) 提供严格 SemVer 2.0.0 比较器（容忍 `v` 前缀、两段版本号与预发布后缀）及 `evaluatePluginCompatibility(manifest, currentAppVersion, hostCapabilities)` 纯函数评估。
+- [core/plugin/PluginManager.kt](../app/src/main/java/dev/njzy/purevideo/core/plugin/PluginManager.kt) 在内置目录安装、URL 安装、本地文件导入及 `checkForUpdate` / `applyHotUpdate` 全链路强制执行版本与能力门禁：
+  - 当远端新版要求的 `minAppVersion` 高于当前应用版本或缺失所需宿主能力时，**绝不覆盖已安装的可用旧版插件**，返回「需要 PureVideo vX.Y.Z 及以上版本，请先更新应用」等清晰中文提示并在目录/更新 UI 透传展示；
   - **三种安装来源**：内置目录一键导入（动态扫描 `assets/plugin_catalog/*.pvplugin.json`，零硬编码插件 ID）、HTTP(S) URL 安装、本机文件导入（`.pvplugin.json` / `.js`）；
   - **完整性与热更新**：安装与热更新均强制校验 `sha256`；原地覆盖热更新保留 `Vault` 内已登录凭据，自动重载 JS 运行时并刷新顶栏 Tab 缓存（`Library.invalidatePluginShelves()`，无需重启即可显示新增频道）；
   - **权限透明与彻底卸载**：插件管理面板支持展开查看 `allowedDomains` 权限域名，两步确认彻底卸载清理脚本、Vault 命名空间与 WebView 会话。
