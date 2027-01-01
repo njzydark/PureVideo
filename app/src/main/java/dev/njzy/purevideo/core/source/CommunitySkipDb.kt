@@ -1,5 +1,6 @@
 package dev.njzy.purevideo.core.source
 
+import dev.njzy.purevideo.core.model.Entry
 import dev.njzy.purevideo.core.model.ExternalMediaIds
 import dev.njzy.purevideo.core.model.MediaSkipSegment
 import dev.njzy.purevideo.core.model.OPEN_ENDED_SKIP_SEGMENT_END_MS
@@ -13,7 +14,10 @@ import kotlin.math.round
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
@@ -34,25 +38,27 @@ private const val MAX_COMMUNITY_CACHE_ENTRIES = 128
 
 private val IMDB_ID_REGEX = Regex("""^tt\d+$""", RegexOption.IGNORE_CASE)
 private val TMDB_ID_REGEX = Regex("""^\d+$""")
+private val SEASON_EPISODE_CODE_REGEX = Regex("""(?i)\bS(\d{1,3})E(\d{1,4})\b""")
 
 /**
  * Isolated read-only OkHttpClient strictly for anonymous public community skip-segment lookups
  * (IntroDB / TheIntroDB v2):
  * - No shared CookieJar, no auth interceptors, no Emby/Jellyfin headers, no filenames or URLs.
- * - Tight short timeouts so community fallback is always zero-blocking and cancels cleanly.
+ * - Tolerant timeouts for single-origin IntroDB latency under Wi-Fi jitter while remaining cleanly
+ *   cancellable on episode switch or player exit.
  */
 private val communitySkipHttpClient: OkHttpClient by lazy {
     OkHttpClient.Builder()
-        .connectTimeout(2500, TimeUnit.MILLISECONDS)
-        .readTimeout(3000, TimeUnit.MILLISECONDS)
-        .callTimeout(4000, TimeUnit.MILLISECONDS)
+        .connectTimeout(5000, TimeUnit.MILLISECONDS)
+        .readTimeout(6000, TimeUnit.MILLISECONDS)
+        .callTimeout(8000, TimeUnit.MILLISECONDS)
         .cookieJar(CookieJar.NO_COOKIES)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
 }
 
-private val communitySkipCache: MutableMap<String, List<MediaSkipSegment>> =
+private fun newBoundedCommunitySkipCache(): MutableMap<String, List<MediaSkipSegment>> =
     Collections.synchronizedMap(
         object : LinkedHashMap<String, List<MediaSkipSegment>>(64, 0.75f, true) {
             override fun removeEldestEntry(
@@ -61,8 +67,15 @@ private val communitySkipCache: MutableMap<String, List<MediaSkipSegment>> =
         }
     )
 
+private val introDbSkipCache: MutableMap<String, List<MediaSkipSegment>> =
+    newBoundedCommunitySkipCache()
+
+private val theIntroDbSkipCache: MutableMap<String, List<MediaSkipSegment>> =
+    newBoundedCommunitySkipCache()
+
 internal fun clearCommunitySkipDbCache() {
-    communitySkipCache.clear()
+    introDbSkipCache.clear()
+    theIntroDbSkipCache.clear()
 }
 
 fun normalizeImdbId(raw: String): String {
@@ -111,12 +124,89 @@ fun buildTheIntroDbV2RequestUrl(
     }
 }
 
-private fun communityCacheKey(externalIds: ExternalMediaIds): String {
+private fun communityScopeKey(externalIds: ExternalMediaIds): String =
+    if (externalIds.isEpisode) "ep:${externalIds.season}:${externalIds.episode}" else "mv"
+
+private fun introDbCacheKey(externalIds: ExternalMediaIds): String? {
     val imdb = normalizeImdbId(externalIds.imdbId)
+    if (imdb.isEmpty()) return null
+    if (externalIds.isEpisode) {
+        val season = externalIds.season ?: return null
+        val episode = externalIds.episode ?: return null
+        if (season < 0 || episode <= 0) return null
+    }
+    return "$imdb|${communityScopeKey(externalIds)}"
+}
+
+private fun theIntroDbCacheKey(externalIds: ExternalMediaIds): String? {
     val tmdb = normalizeTmdbId(externalIds.tmdbId)
-    val scope =
-        if (externalIds.isEpisode) "ep:${externalIds.season}:${externalIds.episode}" else "mv"
-    return "$imdb|$tmdb|$scope"
+    if (tmdb.isEmpty()) return null
+    if (externalIds.isEpisode) {
+        val season = externalIds.season ?: return null
+        val episode = externalIds.episode ?: return null
+        if (season < 0 || episode <= 0) return null
+    }
+    return "$tmdb|${communityScopeKey(externalIds)}"
+}
+
+/**
+ * Pure JVM helper deriving the next episode's [ExternalMediaIds] from the current episode's
+ * catalog IDs and the upcoming queue [Entry] so community skip segments can be silently prefetched
+ * before auto-next switches episodes.
+ */
+fun deriveNextEpisodeExternalIds(
+    currentIds: ExternalMediaIds?,
+    currentEntry: Entry,
+    nextEntry: Entry?,
+): ExternalMediaIds? {
+    if (
+        currentIds == null ||
+            !currentIds.isEpisode ||
+            nextEntry == null ||
+            nextEntry.id.isBlank() ||
+            nextEntry.id == currentEntry.id
+    ) {
+        return null
+    }
+    if (
+        normalizeImdbId(currentIds.imdbId).isEmpty() &&
+            normalizeTmdbId(currentIds.tmdbId).isEmpty()
+    ) {
+        return null
+    }
+    if (
+        currentEntry.seriesId.isNotBlank() &&
+            nextEntry.seriesId.isNotBlank() &&
+            currentEntry.seriesId != nextEntry.seriesId
+    ) {
+        return null
+    }
+
+    fun parseSeasonEpisode(text: String): Pair<Int, Int>? {
+        if (text.isBlank()) return null
+        val match = SEASON_EPISODE_CODE_REGEX.find(text) ?: return null
+        val season = match.groupValues[1].toIntOrNull() ?: return null
+        val episode = match.groupValues[2].toIntOrNull() ?: return null
+        return if (season >= 0 && episode > 0) season to episode else null
+    }
+
+    val parsed = parseSeasonEpisode(nextEntry.subtitle) ?: parseSeasonEpisode(nextEntry.name)
+    if (parsed != null) {
+        return currentIds.copy(
+            isEpisode = true,
+            season = parsed.first,
+            episode = parsed.second,
+        )
+    }
+
+    val curSeason = currentIds.season ?: return null
+    val curEpisode = currentIds.episode ?: return null
+    if (curSeason < 0 || curEpisode < 0) return null
+    return currentIds.copy(
+        isEpisode = true,
+        season = curSeason,
+        episode = curEpisode + 1,
+    )
 }
 
 private fun optKeyIgnoreCase(obj: JSONObject, vararg candidates: String): String? {
@@ -377,16 +467,36 @@ fun mergeCommunitySkipSegments(
     return merged.sortedBy { it.startMs }
 }
 
+data class CommunitySkipFetchResult(
+    val segments: List<MediaSkipSegment>,
+    val allSourcesCompleted: Boolean,
+)
+
 private data class CommunityHttpOutcome(
     val body: String?,
     val completed: Boolean,
+    val statusCode: Int,
+    val elapsedMs: Long,
 )
+
+private data class CommunitySourceFetchOutcome(
+    val segments: List<MediaSkipSegment>,
+    val completed: Boolean,
+    val fromCache: Boolean,
+    val statusCode: Int,
+    val elapsedMs: Long,
+    val attempts: Int,
+)
+
+private fun isTerminalCommunityHttpStatus(code: Int): Boolean =
+    code in 200..299 || code == 400 || code == 404 || code == 410 || code == 422
 
 private suspend fun fetchOptionalCommunityJson(
     httpClient: OkHttpClient,
     url: String,
 ): CommunityHttpOutcome =
     suspendCancellableCoroutine { cont ->
+        val startedNs = System.nanoTime()
         val req =
             runCatching {
                 Request.Builder()
@@ -397,7 +507,16 @@ private suspend fun fetchOptionalCommunityJson(
                     .build()
             }.getOrNull()
         if (req == null) {
-            if (cont.isActive) cont.resume(CommunityHttpOutcome(body = null, completed = true))
+            if (cont.isActive) {
+                cont.resume(
+                    CommunityHttpOutcome(
+                        body = null,
+                        completed = true,
+                        statusCode = -1,
+                        elapsedMs = 0L,
+                    )
+                )
+            }
             return@suspendCancellableCoroutine
         }
         val call = httpClient.newCall(req)
@@ -405,25 +524,143 @@ private suspend fun fetchOptionalCommunityJson(
         call.enqueue(
             object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
+                    val elapsedMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(0L)
                     if (cont.isActive) {
-                        cont.resume(CommunityHttpOutcome(body = null, completed = false))
+                        cont.resume(
+                            CommunityHttpOutcome(
+                                body = null,
+                                completed = false,
+                                statusCode = -1,
+                                elapsedMs = elapsedMs,
+                            )
+                        )
                     }
                 }
 
                 override fun onResponse(call: Call, response: Response) {
-                    val body =
-                        runCatching {
-                            response.use { r ->
-                                if (r.isSuccessful) r.body?.string()?.takeIf { it.isNotBlank() } else null
+                    val code = response.code
+                    var body: String? = null
+                    var readFailed = false
+                    try {
+                        response.use { r ->
+                            if (r.isSuccessful) {
+                                body = r.body?.string()?.takeIf { it.isNotBlank() }
                             }
-                        }.getOrNull()
+                        }
+                    } catch (_: IOException) {
+                        readFailed = true
+                    } catch (_: Throwable) {
+                        readFailed = true
+                    }
+                    val elapsedMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(0L)
+                    val completed = !readFailed && isTerminalCommunityHttpStatus(code)
                     if (cont.isActive) {
-                        cont.resume(CommunityHttpOutcome(body = body, completed = true))
+                        cont.resume(
+                            CommunityHttpOutcome(
+                                body = if (completed) body else null,
+                                completed = completed,
+                                statusCode = code,
+                                elapsedMs = elapsedMs,
+                            )
+                        )
                     }
                 }
             }
         )
     }
+
+private suspend fun fetchSingleSourceWithRetry(
+    url: String,
+    cacheKey: String?,
+    cache: MutableMap<String, List<MediaSkipSegment>>,
+    httpClient: OkHttpClient,
+    useCache: Boolean,
+    retryDelayMs: Long,
+    parser: (String) -> List<MediaSkipSegment>,
+): CommunitySourceFetchOutcome {
+    if (useCache && cacheKey != null) {
+        cache[cacheKey]?.let { cached ->
+            return CommunitySourceFetchOutcome(
+                segments = cached,
+                completed = true,
+                fromCache = true,
+                statusCode = 200,
+                elapsedMs = 0L,
+                attempts = 0,
+            )
+        }
+    }
+
+    var lastOutcome = fetchOptionalCommunityJson(httpClient, url)
+    var totalElapsedMs = lastOutcome.elapsedMs
+    var attempts = 1
+
+    if (!lastOutcome.completed) {
+        if (retryDelayMs > 0L) {
+            delay(retryDelayMs)
+        }
+        lastOutcome = fetchOptionalCommunityJson(httpClient, url)
+        totalElapsedMs += lastOutcome.elapsedMs
+        attempts = 2
+    }
+
+    val parsed =
+        if (lastOutcome.completed) {
+            lastOutcome.body?.let(parser).orEmpty()
+        } else {
+            emptyList()
+        }
+    if (useCache && cacheKey != null && lastOutcome.completed) {
+        cache[cacheKey] = parsed
+    }
+    return CommunitySourceFetchOutcome(
+        segments = parsed,
+        completed = lastOutcome.completed,
+        fromCache = false,
+        statusCode = lastOutcome.statusCode,
+        elapsedMs = totalElapsedMs,
+        attempts = attempts,
+    )
+}
+
+private fun formatCommunitySourceDiag(
+    label: String,
+    outcome: CommunitySourceFetchOutcome?,
+): String {
+    if (outcome == null) return "$label=skip"
+    if (outcome.fromCache) return "$label=cache(${outcome.segments.size})"
+    val status = if (outcome.statusCode >= 0) "http${outcome.statusCode}" else "netErr"
+    return "$label=$status/${outcome.elapsedMs}ms/a${outcome.attempts}(${outcome.segments.size})"
+}
+
+private fun logCommunitySkipSummary(
+    externalIds: ExternalMediaIds,
+    introOutcome: CommunitySourceFetchOutcome?,
+    theIntroOutcome: CommunitySourceFetchOutcome?,
+    merged: List<MediaSkipSegment>,
+    allCompleted: Boolean,
+) {
+    runCatching {
+        val imdb = normalizeImdbId(externalIds.imdbId).ifEmpty { "-" }
+        val tmdb = normalizeTmdbId(externalIds.tmdbId).ifEmpty { "-" }
+        val scope =
+            if (externalIds.isEpisode) {
+                "s=${externalIds.season ?: -1} e=${externalIds.episode ?: -1}"
+            } else {
+                "movie"
+            }
+        val kinds =
+            if (merged.isEmpty()) "none"
+            else merged.joinToString(",") { it.kind.name }
+        android.util.Log.i(
+            "PureVideoSkip",
+            "imdb=$imdb tmdb=$tmdb $scope " +
+                "${formatCommunitySourceDiag("introdb", introOutcome)} " +
+                "${formatCommunitySourceDiag("theintrodb", theIntroOutcome)} " +
+                "merged=${merged.size}[$kinds] complete=$allCompleted",
+        )
+    }
+}
 
 private fun materializeOpenEndedSegments(
     segments: List<MediaSkipSegment>,
@@ -447,8 +684,208 @@ private fun materializeOpenEndedSegments(
 
 /**
  * Asynchronously fetches public crowd-sourced skip segments from `IntroDB` and `TheIntroDB v2`
- * using only public catalog IDs (`imdb_id` / `tmdb_id` + `season` + `episode`), cancelling cleanly
- * on episode switch or player exit and caching results in memory by `ExternalMediaIds`.
+ * using only public catalog IDs (`imdb_id` / `tmdb_id` + `season` + `episode`):
+ * - Uses per-source bounded LRU caches so partial transient failures never poison cached results.
+ * - Retries transiently-failed sources once with backoff (`retryDelayMs`).
+ * - Progressively emits partial/merged non-empty segments via [onProgress] as soon as either
+ *   source finishes, then re-merges with strict `IntroDB > TheIntroDB v2` precedence when the
+ *   slower source arrives.
+ */
+suspend fun fetchCommunitySkipSegmentsDetailed(
+    externalIds: ExternalMediaIds?,
+    durationMs: Long = 0L,
+    introDbBaseUrl: String = INTRODB_BASE_URL,
+    theIntroDbV2BaseUrl: String = THEINTRODB_V2_BASE_URL,
+    httpClient: OkHttpClient = communitySkipHttpClient,
+    useCache: Boolean = true,
+    retryDelayMs: Long = 1_200L,
+    onProgress: ((List<MediaSkipSegment>) -> Unit)? = null,
+): CommunitySkipFetchResult {
+    if (externalIds == null) {
+        return CommunitySkipFetchResult(emptyList(), allSourcesCompleted = true)
+    }
+    val introUrl = buildIntroDbRequestUrl(externalIds, introDbBaseUrl)
+    val theIntroUrl = buildTheIntroDbV2RequestUrl(externalIds, theIntroDbV2BaseUrl)
+    if (introUrl == null && theIntroUrl == null) {
+        return CommunitySkipFetchResult(emptyList(), allSourcesCompleted = true)
+    }
+
+    val introKey = introUrl?.let { introDbCacheKey(externalIds) }
+    val theIntroKey = theIntroUrl?.let { theIntroDbCacheKey(externalIds) }
+    val introCached = if (useCache && introKey != null) introDbSkipCache[introKey] else null
+    val theIntroCached = if (useCache && theIntroKey != null) theIntroDbSkipCache[theIntroKey] else null
+
+    val introNeedsNet = introUrl != null && introCached == null
+    val theIntroNeedsNet = theIntroUrl != null && theIntroCached == null
+
+    // Fast-path when every applicable source is already warm in its per-source cache.
+    if (!introNeedsNet && !theIntroNeedsNet) {
+        val introOutcome =
+            introUrl?.let {
+                CommunitySourceFetchOutcome(
+                    segments = introCached.orEmpty(),
+                    completed = true,
+                    fromCache = true,
+                    statusCode = 200,
+                    elapsedMs = 0L,
+                    attempts = 0,
+                )
+            }
+        val theIntroOutcome =
+            theIntroUrl?.let {
+                CommunitySourceFetchOutcome(
+                    segments = theIntroCached.orEmpty(),
+                    completed = true,
+                    fromCache = true,
+                    statusCode = 200,
+                    elapsedMs = 0L,
+                    attempts = 0,
+                )
+            }
+        val merged = mergeCommunitySkipSegments(introCached.orEmpty(), theIntroCached.orEmpty())
+        val materialized = materializeOpenEndedSegments(merged, durationMs)
+        logCommunitySkipSummary(
+            externalIds = externalIds,
+            introOutcome = introOutcome,
+            theIntroOutcome = theIntroOutcome,
+            merged = materialized,
+            allCompleted = true,
+        )
+        if (materialized.isNotEmpty()) {
+            onProgress?.invoke(materialized)
+        }
+        return CommunitySkipFetchResult(
+            segments = materialized,
+            allSourcesCompleted = true,
+        )
+    }
+
+    return withContext(Dispatchers.IO) {
+        coroutineScope {
+            val progressMutex = Mutex()
+            var latestIntro: List<MediaSkipSegment> = introCached.orEmpty()
+            var latestTheIntro: List<MediaSkipSegment> = theIntroCached.orEmpty()
+            var lastEmitted: List<MediaSkipSegment> = emptyList()
+
+            suspend fun emitLocked() {
+                val merged = mergeCommunitySkipSegments(latestIntro, latestTheIntro)
+                val materialized = materializeOpenEndedSegments(merged, durationMs)
+                if (materialized.isNotEmpty() && materialized != lastEmitted) {
+                    lastEmitted = materialized
+                    onProgress?.invoke(materialized)
+                }
+            }
+
+            // If one source is already cached with segments, emit it immediately before waiting on network.
+            if (latestIntro.isNotEmpty() || latestTheIntro.isNotEmpty()) {
+                progressMutex.withLock { emitLocked() }
+            }
+
+            // Parse duration-agnostically (durationMs = 0L) so open-ended outros stay cached as
+            // OPEN_ENDED_SKIP_SEGMENT_END_MS (-1L) and materialize accurately for any durationMs.
+            val introDeferred =
+                if (introNeedsNet) {
+                    async {
+                        val outcome =
+                            fetchSingleSourceWithRetry(
+                                url = introUrl,
+                                cacheKey = introKey,
+                                cache = introDbSkipCache,
+                                httpClient = httpClient,
+                                useCache = useCache,
+                                retryDelayMs = retryDelayMs,
+                                parser = { parseIntroDbSegments(it, durationMs = 0L) },
+                            )
+                        if (outcome.segments.isNotEmpty()) {
+                            progressMutex.withLock {
+                                latestIntro = outcome.segments
+                                emitLocked()
+                            }
+                        }
+                        outcome
+                    }
+                } else {
+                    null
+                }
+
+            val theIntroDeferred =
+                if (theIntroNeedsNet) {
+                    async {
+                        val outcome =
+                            fetchSingleSourceWithRetry(
+                                url = theIntroUrl,
+                                cacheKey = theIntroKey,
+                                cache = theIntroDbSkipCache,
+                                httpClient = httpClient,
+                                useCache = useCache,
+                                retryDelayMs = retryDelayMs,
+                                parser = { parseTheIntroDbV2Segments(it, durationMs = 0L) },
+                            )
+                        if (outcome.segments.isNotEmpty()) {
+                            progressMutex.withLock {
+                                latestTheIntro = outcome.segments
+                                emitLocked()
+                            }
+                        }
+                        outcome
+                    }
+                } else {
+                    null
+                }
+
+            val introOutcome =
+                introDeferred?.await()
+                    ?: introUrl?.let {
+                        CommunitySourceFetchOutcome(
+                            segments = introCached.orEmpty(),
+                            completed = true,
+                            fromCache = true,
+                            statusCode = 200,
+                            elapsedMs = 0L,
+                            attempts = 0,
+                        )
+                    }
+            val theIntroOutcome =
+                theIntroDeferred?.await()
+                    ?: theIntroUrl?.let {
+                        CommunitySourceFetchOutcome(
+                            segments = theIntroCached.orEmpty(),
+                            completed = true,
+                            fromCache = true,
+                            statusCode = 200,
+                            elapsedMs = 0L,
+                            attempts = 0,
+                        )
+                    }
+
+            val merged =
+                mergeCommunitySkipSegments(
+                    introOutcome?.segments.orEmpty(),
+                    theIntroOutcome?.segments.orEmpty(),
+                )
+            val materialized = materializeOpenEndedSegments(merged, durationMs)
+            val allCompleted =
+                (introOutcome == null || introOutcome.completed) &&
+                    (theIntroOutcome == null || theIntroOutcome.completed)
+
+            logCommunitySkipSummary(
+                externalIds = externalIds,
+                introOutcome = introOutcome,
+                theIntroOutcome = theIntroOutcome,
+                merged = materialized,
+                allCompleted = allCompleted,
+            )
+
+            CommunitySkipFetchResult(
+                segments = materialized,
+                allSourcesCompleted = allCompleted,
+            )
+        }
+    }
+}
+
+/**
+ * Backward-compatible helper returning only the final merged [MediaSkipSegment] list.
  */
 suspend fun fetchCommunitySkipSegments(
     externalIds: ExternalMediaIds?,
@@ -457,47 +894,16 @@ suspend fun fetchCommunitySkipSegments(
     theIntroDbV2BaseUrl: String = THEINTRODB_V2_BASE_URL,
     httpClient: OkHttpClient = communitySkipHttpClient,
     useCache: Boolean = true,
-): List<MediaSkipSegment> {
-    if (externalIds == null) return emptyList()
-    val introUrl = buildIntroDbRequestUrl(externalIds, introDbBaseUrl)
-    val theIntroUrl = buildTheIntroDbV2RequestUrl(externalIds, theIntroDbV2BaseUrl)
-    if (introUrl == null && theIntroUrl == null) return emptyList()
-
-    val cacheKey = communityCacheKey(externalIds)
-    if (useCache) {
-        communitySkipCache[cacheKey]?.let { cached ->
-            return materializeOpenEndedSegments(cached, durationMs)
-        }
-    }
-
-    return withContext(Dispatchers.IO) {
-        coroutineScope {
-            val introDeferred =
-                introUrl?.let { url ->
-                    async { fetchOptionalCommunityJson(httpClient, url) }
-                }
-            val theIntroDeferred =
-                theIntroUrl?.let { url ->
-                    async { fetchOptionalCommunityJson(httpClient, url) }
-                }
-            val introOutcome = introDeferred?.await()
-            val theIntroOutcome = theIntroDeferred?.await()
-
-            // Parse duration-agnostically (durationMs = 0L) so open-ended outros stay cached as
-            // OPEN_ENDED_SKIP_SEGMENT_END_MS (-1L) and materialize accurately for any durationMs.
-            val introSegments =
-                introOutcome?.body?.let { parseIntroDbSegments(it, durationMs = 0L) }.orEmpty()
-            val theIntroSegments =
-                theIntroOutcome?.body?.let { parseTheIntroDbV2Segments(it, durationMs = 0L) }.orEmpty()
-            val merged = mergeCommunitySkipSegments(introSegments, theIntroSegments)
-
-            val allCompleted =
-                (introOutcome == null || introOutcome.completed) &&
-                    (theIntroOutcome == null || theIntroOutcome.completed)
-            if (useCache && (merged.isNotEmpty() || allCompleted)) {
-                communitySkipCache[cacheKey] = merged
-            }
-            materializeOpenEndedSegments(merged, durationMs)
-        }
-    }
-}
+    retryDelayMs: Long = 1_200L,
+    onProgress: ((List<MediaSkipSegment>) -> Unit)? = null,
+): List<MediaSkipSegment> =
+    fetchCommunitySkipSegmentsDetailed(
+        externalIds = externalIds,
+        durationMs = durationMs,
+        introDbBaseUrl = introDbBaseUrl,
+        theIntroDbV2BaseUrl = theIntroDbV2BaseUrl,
+        httpClient = httpClient,
+        useCache = useCache,
+        retryDelayMs = retryDelayMs,
+        onProgress = onProgress,
+    ).segments

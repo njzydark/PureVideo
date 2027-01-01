@@ -2394,8 +2394,10 @@ class Emby(val s: SourceInstance) {
         val j = seriesObj ?: get("$u/Items/$seriesId")
         if (seriesId.isNotBlank()) {
             runCatching {
-                embySeriesProviderIdsCache[seriesProviderCacheKey(s.id, seriesId)] =
-                    parseEmbyProviderImdbAndTmdb(j)
+                val parsed = parseEmbyProviderImdbAndTmdb(j)
+                if (parsed.first.isNotBlank() || parsed.second.isNotBlank()) {
+                    embySeriesProviderIdsCache[seriesProviderCacheKey(s.id, seriesId)] = parsed
+                }
             }
         }
         val seasonRows =
@@ -2563,19 +2565,24 @@ class Emby(val s: SourceInstance) {
         return null
     }
 
-    private fun getOptionalSkipSegmentResponse(path: String): Pair<Int, String>? {
-        val req =
-            Request.Builder()
-                .url(safe(path))
-                .apply { s.auth().forEach { (k, v) -> header(k, v) } }
-                .get()
-                .build()
-        return runCatching {
+    private fun getOptionalSkipSegmentResponse(path: String): Pair<Int, String>? =
+        runCatching {
+            val req =
+                Request.Builder()
+                    .url(safe(path))
+                    .apply { s.auth().forEach { (k, v) -> header(k, v) } }
+                    .get()
+                    .build()
             jellyfinSkipSegmentsClient.newCall(req).execute().use { r ->
                 val body = if (r.isSuccessful) r.body?.string().orEmpty() else ""
                 r.code to body
             }
         }.getOrNull()
+
+    private fun getOptionalJsonFast(path: String): JSONObject? {
+        val resp = getOptionalSkipSegmentResponse(path) ?: return null
+        if (resp.first !in 200..299 || resp.second.isBlank()) return null
+        return runCatching { JSONObject(resp.second) }.getOrNull()
     }
 
     private fun fetchJellyfinSkipSegments(itemId: String): List<MediaSkipSegment> {
@@ -2601,6 +2608,9 @@ class Emby(val s: SourceInstance) {
         full: JSONObject,
         itemType: String,
         seriesId: String,
+        fetchSeriesJson: (String) -> JSONObject? = { id ->
+            runCatching { get("$u/Items/$id") }.getOrNull()
+        },
     ): ExternalMediaIds? =
         runCatching {
             when {
@@ -2614,12 +2624,14 @@ class Emby(val s: SourceInstance) {
                     val cacheKey = seriesProviderCacheKey(s.id, cleanSeriesId)
                     val (imdb, tmdb) =
                         embySeriesProviderIdsCache[cacheKey]
-                            ?: runCatching {
-                                val seriesObj = get("$u/Items/$cleanSeriesId")
+                            ?.takeIf { it.first.isNotBlank() || it.second.isNotBlank() }
+                            ?: fetchSeriesJson(cleanSeriesId)?.let { seriesObj ->
                                 parseEmbyProviderImdbAndTmdb(seriesObj).also { parsed ->
-                                    embySeriesProviderIdsCache[cacheKey] = parsed
+                                    if (parsed.first.isNotBlank() || parsed.second.isNotBlank()) {
+                                        embySeriesProviderIdsCache[cacheKey] = parsed
+                                    }
                                 }
-                            }.getOrNull()
+                            }
                             ?: return@runCatching null
                     if (imdb.isBlank() && tmdb.isBlank()) null
                     else
@@ -2644,6 +2656,51 @@ class Emby(val s: SourceInstance) {
                 else -> null
             }
         }.getOrNull()
+
+    /**
+     * Best-effort short-timeout skip metadata lookup for locally cached Emby/Jellyfin playback so
+     * offline-override targets preserve chapters, Jellyfin MediaSegments, and external catalog IDs
+     * when the server is reachable, and fail fast without throwing when truly offline.
+     */
+    fun fetchSkipMetadataBestEffort(
+        e: Entry,
+    ): Triple<List<Chapter>, List<MediaSkipSegment>, ExternalMediaIds?> =
+        runCatching {
+            val cleanId = e.id.trim()
+            if (cleanId.isBlank() || !s.isMediaServer) {
+                return@runCatching Triple(e.chapters, emptyList(), null)
+            }
+            val full = getOptionalJsonFast("$u/Items/$cleanId")
+            val itemType = full?.optString("Type").orEmpty().ifBlank { e.itemType }
+            val isLiveItem =
+                itemType.equals("TvChannel", ignoreCase = true) ||
+                    itemType.equals("LiveTvChannel", ignoreCase = true) ||
+                    full?.rows("MediaSources")?.firstOrNull()?.optBoolean("IsInfiniteStream", false) == true
+            if (isLiveItem) {
+                return@runCatching Triple(e.chapters, emptyList(), null)
+            }
+            val chapters =
+                full?.let { parseEmbyChapters(b, cleanId, it) }.orEmpty().ifEmpty { e.chapters }
+            val skipSegments =
+                if (s.kind == Kind.JELLYFIN && full != null) {
+                    fetchJellyfinSkipSegments(cleanId)
+                } else {
+                    emptyList()
+                }
+            val seriesId = full?.optString("SeriesId").orEmpty().ifBlank { e.seriesId }
+            val externalIds =
+                full?.let {
+                    resolveExternalMediaIds(
+                        full = it,
+                        itemType = itemType,
+                        seriesId = seriesId,
+                        fetchSeriesJson = { sid -> getOptionalJsonFast("$u/Items/$sid") },
+                    )
+                }
+            Triple(chapters, skipSegments, externalIds)
+        }.getOrElse {
+            Triple(e.chapters, emptyList(), null)
+        }
 
     fun play(e: Entry, knownQueue: List<Entry> = emptyList()): PlaybackTarget {
         val full = get("$u/Items/${e.id}")
