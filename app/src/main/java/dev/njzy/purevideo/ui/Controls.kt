@@ -1219,6 +1219,7 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
             }
 
             BottomPopover.SCENE -> {
+                a.l.sceneRegistryRevision
                 val scenes = CinemaSceneRegistry.default.listForSurface(a.p.native)
                 val popoverWidth = if (scenes.size >= 4) 388.dp else 348.dp
                 Augment(
@@ -1315,6 +1316,32 @@ fun Controls(a: Session, windowWidth: Dp, offsets: PlayerAugmentOffsets) {
                             resolved = currentScene,
                             inPopover = true,
                         )
+                        val activeDir = a.activeDirectorMatch
+                        if (activeDir != null) {
+                            HairlineHorizontalDivider()
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                PVText(
+                                    if (a.directorUserOverrode) "导演轨已暂停（手动接管）"
+                                    else if (a.p.sceneDirectorEnabled) "导演轨 · ${activeDir.spec.name}"
+                                    else "导演轨已关闭",
+                                    style = PicoTheme.typography.labelMedium.copy(fontSize = 11.5.sp),
+                                    color =
+                                        if (a.p.sceneDirectorEnabled && !a.directorUserOverrode) PVColors.accent
+                                        else PVColors.textTertiary,
+                                    maxLines = 1,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (a.directorUserOverrode && a.p.sceneDirectorEnabled) {
+                                    Pill("恢复自动", compact = true) {
+                                        a.resumeSceneDirectorAuto()
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1793,15 +1820,22 @@ fun Adjust(a: Session, offsets: PlayerAugmentOffsets) {
                             // 4. Screen Optical Effects & Corner Radius
                             val activeScene = a.resolvedScene
                             ObsidianSectionHeader("银幕光效与圆角")
-                            ObsidianSegmentedControl(
-                                options = listOf("虚化关闭", "轻微虚化", "柔和虚化"),
-                                selectedIndex = p.feather.coerceIn(0, 2),
-                                onSelect = { i ->
-                                    a.p = a.p.copy(feather = i)
-                                    a.touch()
-                                },
-                            )
-                            if (!activeScene.ownsScreenGeometry) {
+                            if (activeScene.ownsScreenGeometry) {
+                                PVText(
+                                    "影厅模式下已自动锁定直角无羽化银幕，退出影厅后自动恢复原设置",
+                                    style = PicoTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                                    color = PVColors.textTertiary,
+                                    maxLines = 2,
+                                )
+                            } else {
+                                ObsidianSegmentedControl(
+                                    options = listOf("虚化关闭", "轻微虚化", "柔和虚化"),
+                                    selectedIndex = p.feather.coerceIn(0, 2),
+                                    onSelect = { i ->
+                                        a.p = a.p.copy(feather = i)
+                                        a.touch()
+                                    },
+                                )
                                 SettingToggleRow(
                                     title = "动态外沿柔光",
                                     subtitle = "随画面四边主色泛出璀璨空间流光",
@@ -1822,21 +1856,21 @@ fun Adjust(a: Session, offsets: PlayerAugmentOffsets) {
                                         a.p.copy(glow = it)
                                     }
                                 }
-                            }
-                            ObsidianSegmentedControl(
-                                options = listOf("标准圆角", "紧致圆角", "大圆角", "直角"),
-                                selectedIndex = p.corner.coerceIn(0, SQUARE_CORNER_LEVEL),
-                                onSelect = { i ->
-                                    a.p = a.p.copy(corner = i)
-                                    a.touch()
-                                },
-                            )
-                            if (a.isMvc3d && p.corner == SQUARE_CORNER_LEVEL && p.feather > 0) {
-                                PVText(
-                                    "3D MVC 直角模式暂时关闭边缘虚化，切回圆角后恢复",
-                                    style = PicoTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
-                                    color = PVColors.textTertiary,
+                                ObsidianSegmentedControl(
+                                    options = listOf("标准圆角", "紧致圆角", "大圆角", "直角"),
+                                    selectedIndex = p.corner.coerceIn(0, SQUARE_CORNER_LEVEL),
+                                    onSelect = { i ->
+                                        a.p = a.p.copy(corner = i)
+                                        a.touch()
+                                    },
                                 )
+                                if (a.isMvc3d && p.corner == SQUARE_CORNER_LEVEL && p.feather > 0) {
+                                    PVText(
+                                        "3D MVC 直角模式暂时关闭边缘虚化，切回圆角后恢复",
+                                        style = PicoTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
+                                        color = PVColors.textTertiary,
+                                    )
+                                }
                             }
 
                             HairlineHorizontalDivider()
@@ -1847,6 +1881,7 @@ fun Adjust(a: Session, offsets: PlayerAugmentOffsets) {
                                 mutableFloatStateOf(if (p.envDim > 0.05f) p.envDim else 0.60f)
                             }
                             if (p.envDim > 0.05f) rememberedDim = p.envDim.coerceIn(0.10f, 0.90f)
+                            a.l.sceneRegistryRevision
                             val scenes = CinemaSceneRegistry.default.listForSurface(p.native)
                             if (scenes.size <= 4) {
                                 ObsidianSegmentedControl(
@@ -1879,6 +1914,28 @@ fun Adjust(a: Session, offsets: PlayerAugmentOffsets) {
                                 resolved = activeScene,
                                 inPopover = false,
                             )
+                            val matchedDirector = a.activeDirectorMatch
+                            SettingToggleRow(
+                                title = "随片动态切换影厅",
+                                subtitle =
+                                    when {
+                                        matchedDirector != null && a.directorUserOverrode ->
+                                            "已匹配「${matchedDirector.spec.name}」· 当前会话已手动接管"
+                                        matchedDirector != null && p.sceneDirectorEnabled ->
+                                            "已启用导演轨：${matchedDirector.spec.name}（${matchedDirector.matchedBy}）"
+                                        a.l.installedDirectors.isNotEmpty() ->
+                                            "已装 ${a.l.installedDirectors.size} 条导演轨，按影片与时间轴自动切厅"
+                                        else -> "在「插件管理 → 导演轨」导入 .pvdirector.json 后生效"
+                                    },
+                                checked = p.sceneDirectorEnabled,
+                            ) { enabled ->
+                                a.setSceneDirectorEnabled(enabled)
+                            }
+                            if (matchedDirector != null && a.directorUserOverrode && p.sceneDirectorEnabled) {
+                                Pill("恢复本片导演轨自动切厅", icons.Refresh, compact = true) {
+                                    a.resumeSceneDirectorAuto()
+                                }
+                            }
 
                             if (!activeScene.ownsScreenGeometry) {
                                 HairlineHorizontalDivider()

@@ -4416,24 +4416,59 @@ fun WindowContainerScope.HomePage() {
                     val res =
                         withContext(Dispatchers.IO) {
                             runCatching {
-                                val raw =
+                                val bytes =
                                     ctx.contentResolver
                                         .openInputStream(uri)
-                                        ?.bufferedReader(Charsets.UTF_8)
-                                        ?.use { it.readText() }
-                                        ?: throw Failure("无法读取所选插件文件")
-                                l.installPluginFromRawText(raw, sourceUrl = uri.toString())
+                                        ?.use { it.readBytes() }
+                                        ?: throw Failure("无法读取所选扩展文件")
+                                val uriStr = uri.toString()
+                                val isZip =
+                                    (bytes.size >= 4 &&
+                                        bytes[0] == 0x50.toByte() &&
+                                        bytes[1] == 0x4B.toByte() &&
+                                        bytes[2] == 0x03.toByte() &&
+                                        bytes[3] == 0x04.toByte()) ||
+                                        uriStr.endsWith(".zip", ignoreCase = true)
+                                if (isZip) {
+                                    l.importSceneFromZipBytes(bytes, sourceUrl = uriStr)
+                                } else {
+                                    val raw = String(bytes, Charsets.UTF_8)
+                                    val parsedType =
+                                        runCatching {
+                                            com.google.gson.JsonParser.parseString(raw)
+                                                .takeIf { it.isJsonObject }
+                                                ?.asJsonObject
+                                                ?.get("type")
+                                                ?.takeIf { !it.isJsonNull }
+                                                ?.asString
+                                                ?.trim()
+                                                ?.lowercase()
+                                        }.getOrNull()
+                                    if (parsedType == "director") {
+                                        l.importDirectorFromRawJson(raw, sourceUrl = uriStr)
+                                    } else {
+                                        l.installPluginFromRawText(raw, sourceUrl = uriStr)
+                                    }
+                                }
                             }
                         }
                     res.onFailure { err ->
-                        l.error = (err as? Failure)?.label ?: "导入插件失败：${err.message}"
+                        l.error = (err as? Failure)?.label ?: "导入扩展包失败：${err.message}"
                     }
                 }
             }
         }
     val pickPluginFile: () -> Unit = {
         pluginFilePicker.launch(
-            arrayOf("application/json", "text/javascript", "application/javascript", "text/plain", "*/*")
+            arrayOf(
+                "application/zip",
+                "application/octet-stream",
+                "application/json",
+                "text/javascript",
+                "application/javascript",
+                "text/plain",
+                "*/*",
+            )
         )
     }
 

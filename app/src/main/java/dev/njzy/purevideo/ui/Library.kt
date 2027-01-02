@@ -7,6 +7,14 @@ import dev.njzy.purevideo.core.model.*
 import dev.njzy.purevideo.core.offline.OfflineDownloadManager
 import dev.njzy.purevideo.core.offline.OfflineTask
 import dev.njzy.purevideo.core.plugin.*
+import dev.njzy.purevideo.core.scene.CinemaSceneRegistry
+import dev.njzy.purevideo.core.scene.SCENE_ID_PASSTHROUGH
+import dev.njzy.purevideo.core.scene.director.InstalledDirectorRecord
+import dev.njzy.purevideo.core.scene.director.SceneDirectorManager
+import dev.njzy.purevideo.core.scene.external.InstalledSceneRecord
+import dev.njzy.purevideo.core.scene.external.SceneCatalogItem
+import dev.njzy.purevideo.core.scene.external.ScenePackageManager
+import dev.njzy.purevideo.core.scene.normalizeSceneId
 import dev.njzy.purevideo.core.source.*
 import dev.njzy.purevideo.core.storage.Vault
 import dev.njzy.purevideo.core.update.AppUpdateManager
@@ -310,11 +318,30 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
     val offline = OfflineDownloadManager.get(ctx)
     val updateManager = AppUpdateManager.get(ctx)
     val plugins = PluginManager.get(ctx)
+    val scenePackages = ScenePackageManager.get(ctx)
+    val sceneDirectors = SceneDirectorManager.get(ctx)
     var installedPlugins by mutableStateOf(plugins.listInstalled())
         private set
     var catalogPlugins by mutableStateOf(plugins.listCatalog())
         private set
+    var installedScenes by mutableStateOf(scenePackages.listInstalled())
+        private set
+    var catalogScenes by mutableStateOf(scenePackages.listCatalog())
+        private set
+    var installedDirectors by mutableStateOf(sceneDirectors.listInstalled())
+        private set
+    var sceneRegistryRevision by mutableLongStateOf(CinemaSceneRegistry.default.revision)
+        private set
+    var pluginManagerBanner by mutableStateOf("")
     var activePluginAuthSourceId by mutableStateOf("")
+
+    init {
+        CinemaSceneRegistry.default.addChangeListener {
+            scope.launch(Dispatchers.Main) {
+                sceneRegistryRevision = CinemaSceneRegistry.default.revision
+            }
+        }
+    }
     val guest = SourceInstance(Kind.BILI, "B 站", id = "public")
     val offlineSource = SourceInstance(Kind.OFFLINE, "离线缓存", id = "offline")
     val sources =
@@ -417,6 +444,8 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
     var searchHistory by mutableStateOf(parseSearchHistoryPref(vault.get("search_history")))
         private set
     var autoPauseOnDoff by mutableStateOf(vault.readGlobalCinemaPrefs()?.autoPauseOnDoff ?: true)
+        private set
+    var sceneDirectorEnabled by mutableStateOf(vault.readGlobalCinemaPrefs()?.sceneDirectorEnabled ?: true)
         private set
     var aiStereoFeatureEnabled by mutableStateOf(vault.readGlobalCinemaPrefs()?.aiStereoFeatureEnabled ?: false)
         private set
@@ -684,6 +713,13 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
         autoPauseOnDoff = enabled
         val existing = vault.readGlobalCinemaPrefs() ?: GlobalCinemaPrefs()
         vault.writeGlobalCinemaPrefs(existing.copy(autoPauseOnDoff = enabled))
+    }
+
+    fun updateSceneDirectorEnabled(enabled: Boolean) {
+        if (sceneDirectorEnabled == enabled) return
+        sceneDirectorEnabled = enabled
+        val existing = vault.readGlobalCinemaPrefs() ?: GlobalCinemaPrefs()
+        vault.writeGlobalCinemaPrefs(existing.copy(sceneDirectorEnabled = enabled))
     }
 
     fun updateAiStereoFeatureEnabled(enabled: Boolean) {
@@ -1401,6 +1437,73 @@ class Library(val ctx: Context, val scope: CoroutineScope) {
     fun reloadPluginLists() {
         installedPlugins = plugins.listInstalled()
         catalogPlugins = plugins.listCatalog()
+        reloadSceneAndDirectorLists()
+    }
+
+    fun reloadSceneAndDirectorLists() {
+        installedScenes = scenePackages.listInstalled()
+        catalogScenes = scenePackages.listCatalog()
+        installedDirectors = sceneDirectors.listInstalled()
+        sceneRegistryRevision = CinemaSceneRegistry.default.revision
+    }
+
+    fun importSceneFromUrl(url: String): InstalledSceneRecord {
+        val rec = scenePackages.importFromUrl(url)
+        scope.launch(Dispatchers.Main) { reloadSceneAndDirectorLists() }
+        return rec
+    }
+
+    fun importSceneFromZipBytes(bytes: ByteArray, sourceUrl: String = ""): InstalledSceneRecord {
+        val rec = scenePackages.importFromZipBytes(bytes, installSource = "local", sourceUrl = sourceUrl)
+        scope.launch(Dispatchers.Main) {
+            reloadSceneAndDirectorLists()
+            pluginManagerBanner = "已导入 3D 影厅：${rec.manifest.name} v${rec.manifest.version}（${rec.triangleCount} 面）"
+        }
+        return rec
+    }
+
+    fun importCatalogScene(item: SceneCatalogItem): InstalledSceneRecord {
+        val rec = scenePackages.importFromCatalogItem(item)
+        scope.launch(Dispatchers.Main) { reloadSceneAndDirectorLists() }
+        return rec
+    }
+
+    fun uninstallScene(sceneId: String): Boolean {
+        val canonical = normalizeSceneId(sceneId)
+        val removed = scenePackages.uninstall(canonical)
+        val existing = vault.readGlobalCinemaPrefs()
+        if (existing != null && normalizeSceneId(existing.activeSceneId) == canonical) {
+            vault.writeGlobalCinemaPrefs(
+                existing.copy(
+                    activeSceneId = SCENE_ID_PASSTHROUGH,
+                    pureBlack = false,
+                    envDim = 0f,
+                )
+            )
+        }
+        reloadSceneAndDirectorLists()
+        return removed
+    }
+
+    fun importDirectorFromUrl(url: String): InstalledDirectorRecord {
+        val rec = sceneDirectors.importFromUrl(url)
+        scope.launch(Dispatchers.Main) { reloadSceneAndDirectorLists() }
+        return rec
+    }
+
+    fun importDirectorFromRawJson(rawJson: String, sourceUrl: String = ""): InstalledDirectorRecord {
+        val rec = sceneDirectors.importFromRawJson(rawJson, installSource = "local", sourceUrl = sourceUrl)
+        scope.launch(Dispatchers.Main) {
+            reloadSceneAndDirectorLists()
+            pluginManagerBanner = "已导入导演轨：${rec.spec.name}（${rec.spec.cues.size} 个切厅节点）"
+        }
+        return rec
+    }
+
+    fun uninstallDirector(id: String): Boolean {
+        val removed = sceneDirectors.uninstall(id)
+        reloadSceneAndDirectorLists()
+        return removed
     }
 
     fun openPluginSource(pluginId: String) {

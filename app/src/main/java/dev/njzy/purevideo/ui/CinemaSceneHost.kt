@@ -11,6 +11,9 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -47,6 +50,8 @@ import dev.njzy.purevideo.core.scene.computeStageAboveDanmakuStripLayout
 import dev.njzy.purevideo.core.scene.computeStageCaptionZOffsetMeters
 import dev.njzy.purevideo.core.scene.computeStageOrigin
 import dev.njzy.purevideo.core.scene.computeWindowAlignedStageOriginSample
+import dev.njzy.purevideo.core.scene.external.DeclarativeGlbScenePlugin
+import dev.njzy.purevideo.core.scene.external.GlbStageScenePresenter
 import dev.njzy.purevideo.core.scene.projectStagePoseHorizontalMeters
 import dev.njzy.purevideo.core.scene.shouldSyncStageOrigin
 import java.util.Locale
@@ -102,6 +107,18 @@ internal fun resolveDanmakuOverlayPosition(
 
 internal fun danmakuOverlayPosition(kind: Kind, p: Prefs): DanmakuPosition? =
     resolveDanmakuOverlayPosition(supportsSpatialDanmaku = kind == Kind.BILI, p = p)
+
+/**
+ * Pure JVM predicate deciding whether the 1:1 Stage `AttachmentPanel` over the giant screen must
+ * be mounted. Activates whenever subtitles, on-screen danmaku, OR any screen-interior HUD overlay
+ * (`DO VISION | DO ATMOS`, skip intro/outro pill, buffering capsule, seek/shortcut toast, auto-next
+ * countdown) is visible so HUD overlays never drift off the giant screen in 3D Stage theaters.
+ */
+internal fun shouldMountStageScreenOverlayPanel(
+    hasSubtitles: Boolean,
+    onScreenDanmaku: Boolean,
+    hasVisibleScreenHud: Boolean,
+): Boolean = hasSubtitles || onScreenDanmaku || hasVisibleScreenHud
 
 /**
  * Pure JVM pointer-stream adapter translating PICO Stage `SpatialPointerInfo` frames (or synthetic
@@ -264,8 +281,10 @@ internal class StageVideoBridge(
     private val window: SpatialViewContent,
     val video: Entity,
     vignette: Entity?,
-    val presenter: StageScenePresenter,
+    initialPresenter: StageScenePresenter,
 ) {
+    @Volatile var presenter: StageScenePresenter = initialPresenter
+        private set
     internal data class AlignmentObservation(
         val source: String,
         val origin: StageOrigin,
@@ -507,11 +526,16 @@ internal class StageVideoBridge(
     }
 
     suspend fun swapScenery(
+        nextPresenter: StageScenePresenter,
         placement: StageScreenPlacement,
         params: Map<String, String>,
         dynamicLighting: Boolean,
     ) {
         if (closed) return
+        if (placement.domeRadius > currentDomeRadius) {
+            currentDomeRadius = placement.domeRadius
+            align(currentOrigin)
+        }
         val next = Entity()
         var nextHandle: AutoCloseable? = null
         try {
@@ -519,13 +543,13 @@ internal class StageVideoBridge(
             check(checkNotNull(pivot).addChild(next))
             next.stageTransform.setPosition(Vector3(0f, -placement.floorY, -placement.screenZ))
             nextHandle =
-                presenter.mountScenery(
+                nextPresenter.mountScenery(
                     sceneryParent = next,
                     placement = placement,
                     params = params,
                     dynamicLighting = dynamicLighting,
                 )
-            presenter.onScreenWidthChanged(placement.screenWidth)
+            nextPresenter.onScreenWidthChanged(placement.screenWidth)
             next.enabled = true
         } catch (error: Exception) {
             runCatching { next.destroy() }
@@ -534,11 +558,16 @@ internal class StageVideoBridge(
         }
         val oldEntity = scenery
         val oldHandle = sceneryHandle
+        val oldPresenter = presenter
+        presenter = nextPresenter
         scenery = next
         sceneryHandle = nextHandle
         // Destroy old ECS entities BEFORE closing their GPU meshes/materials/textures.
         runCatching { oldEntity?.destroy() }
         runCatching { oldHandle?.close() }
+        if (oldPresenter !== nextPresenter) {
+            runCatching { oldPresenter.closeScenery() }
+        }
     }
 
     private fun resize(placement: StageScreenPlacement, meshWidth: Float) {
@@ -764,12 +793,26 @@ internal object CinemaSceneHost {
         val host = stage ?: return
         if (!resolvedScene.ownsScreenGeometry || width <= 0f || height <= 0f) return
         val presenter =
-            remember(resolvedScene.sceneId) { resolvedScene.plugin.createStagePresenter() } ?: return
+            remember(resolvedScene.sceneId, resolvedScene.plugin) {
+                val plugin = resolvedScene.plugin
+                if (plugin is DeclarativeGlbScenePlugin) {
+                    GlbStageScenePresenter(
+                        manifest = plugin.manifest,
+                        modelSource = plugin.modelSource,
+                        lightingOverrideProvider = { session.directorLightingOverride },
+                    )
+                } else {
+                    plugin.createStagePresenter()
+                }
+            } ?: return
         val context = LocalContext.current
         val sceneTitle = resolvedScene.plugin.metadata.title
         val dynamicLighting = resolvedScene.dynamicLightingActive
+        // Key StageVideoBridge on (host, window, video, vignette) — NOT presenter — so switching
+        // between two 3D Stage theaters (including Director cues) keeps videoEntity mounted in Stage
+        // with zero black screen, zero audio interruption, and zero StageOrigin reset!
         val bridge =
-            remember(host, window, video, vignette, presenter) {
+            remember(host, window, video, vignette) {
                 StageVideoBridge(host, window, video, vignette, presenter)
             }
         val layout by
@@ -782,6 +825,7 @@ internal object CinemaSceneHost {
                 )
             )
         val latestParams by rememberUpdatedState(resolvedScene.params)
+        val latestSceneId by rememberUpdatedState(resolvedScene.sceneId)
         val windowRecenter = LocalSpatialContainerRecenterManager.current
 
         DisposableEffect(bridge) { onDispose { leave(bridge) } }
@@ -814,7 +858,7 @@ internal object CinemaSceneHost {
                 }
                 bridge.reveal()
                 snapshotFlow { layout }.collectLatest { next ->
-                    activePresentation = ActivePresentation(resolvedScene.sceneId, bridge, session, next)
+                    activePresentation = ActivePresentation(latestSceneId, bridge, session, next)
                     bridge.moveTo(next.placement, next.meshWidth)
                 }
             } catch (cancel: CancellationException) {
@@ -878,9 +922,10 @@ internal object CinemaSceneHost {
             }
         }
 
-        LaunchedEffect(bridge, dynamicLighting, session.t.session, aiStereo) {
+        LaunchedEffect(bridge, presenter, dynamicLighting, session.t.session, aiStereo) {
             try {
                 bridge.swapScenery(
+                    nextPresenter = presenter,
                     placement = layout.placement,
                     params = latestParams,
                     dynamicLighting = dynamicLighting,
@@ -930,31 +975,50 @@ internal object CinemaSceneHost {
         DisposableEffect(driver) {
             onDispose { driver.cancelIfActive() }
         }
-        return Modifier.pointerInput(context, current.bridge, driver) {
-            detectSpatialPointerEvent(
-                context = context,
-                targetedToEntity = TargetEntity.hit(current.bridge.video),
-            ) { infos ->
-                driver.onSpatialInfos(infos)
+        return Modifier
+            .semantics {
+                contentDescription = "银幕 · 显示或隐藏控制条"
+                onClick(label = "显示或隐藏控制条") {
+                    latestSession.screenGestureHandler?.onAccessibilityTap()
+                        ?: latestSession.onScreenTap()
+                    true
+                }
             }
-        }
+            .pointerInput(context, current.bridge, driver) {
+                detectSpatialPointerEvent(
+                    context = context,
+                    targetedToEntity = TargetEntity.hit(current.bridge.video),
+                ) { infos ->
+                    driver.onSpatialInfos(infos)
+                }
+            }
     }
 
     /**
-     * Mounts anti-Z-fighting Stage subtitles and ceiling-bounded overhead danmaku strips via
-     * `AttachmentPanelComponent` so both travel smoothly with the Stage screen and honor `v1.0.56`
-     * screen gestures and `v1.0.58` Z-fighting floors.
+     * Mounts anti-Z-fighting Stage subtitles, screen-interior HUD overlays (`DO VISION | DO ATMOS`,
+     * skip intro/outro pill, buffering/shortcut capsules, auto-next countdown), and ceiling-bounded
+     * overhead danmaku strips via `AttachmentPanelComponent` so everything tracks the giant Stage
+     * screen 1:1 across all 6 seats and honors `v1.0.56` gestures and `v1.0.58` Z-fighting floors.
      */
     @Composable
     fun stageOverlayPanel(): StageOverlayPanel? {
         val current = activePresentation ?: return null
         val (_, bridge, a, layout) = current
         val dm = resolveDanmakuOverlayPosition(a.supportsSpatialDanmaku, a.p)
+        val hudState = a.screenOverlayHudState
         var hasSubtitles by remember(bridge) { mutableStateOf(false) }
         val subtitles = hasSubtitles || a.cue.isNotEmpty() || a.assActive
         if (!hasSubtitles && subtitles) SideEffect { hasSubtitles = true }
-        val captions = subtitles || dm == DanmakuPosition.ON_SCREEN
-        if (!captions && dm == null) return null
+        var hasStageOverlay by remember(bridge) { mutableStateOf(false) }
+        val screenOverlay =
+            hasStageOverlay ||
+                shouldMountStageScreenOverlayPanel(
+                    hasSubtitles = subtitles,
+                    onScreenDanmaku = dm == DanmakuPosition.ON_SCREEN,
+                    hasVisibleScreenHud = hudState.hasAnyVisibleOverlay,
+                )
+        if (!hasStageOverlay && screenOverlay) SideEffect { hasStageOverlay = true }
+        if (!screenOverlay && dm == null) return null
 
         val g = layout.placement
         val ratio = (g.screenWidth / g.screenHeight).coerceIn(0.4f, 4f)
@@ -972,7 +1036,7 @@ internal object CinemaSceneHost {
                 userDepthDp = a.p.depth,
             )
 
-        val key = remember(bridge, size, captions) { Any() }
+        val key = remember(bridge, size, screenOverlay) { Any() }
         val strip =
             if (dm == DanmakuPosition.ABOVE_SCREEN) {
                 computeStageAboveDanmakuStripLayout(g, h.value, a.p)
@@ -989,7 +1053,7 @@ internal object CinemaSceneHost {
 
         return StageOverlayPanel(
             content = {
-                if (captions) {
+                if (screenOverlay) {
                     AttachmentPanel(key, size) {
                         Box(
                             Modifier.fillMaxSize()
@@ -1007,6 +1071,12 @@ internal object CinemaSceneHost {
                                 videoH = h,
                                 cropTopFrac = layout.cropTop,
                                 cropBottomFrac = layout.cropBottom,
+                                danmakuAlphaMultiplier = hudState.onScreenDanmakuAlphaMult,
+                                inStagePanel = true,
+                            )
+                            ScreenInteriorHudOverlays(
+                                a = a,
+                                state = hudState,
                                 inStagePanel = true,
                             )
                         }
@@ -1021,13 +1091,13 @@ internal object CinemaSceneHost {
                 }
             },
             place = { attachments ->
-                if (activePresentation === current && captions) {
+                if (activePresentation === current && screenOverlay) {
                     val attached =
                         runCatching {
                             val panel = checkNotNull(attachments.entity(key))
                             bridge.placeCaptions(panel, layout.meshWidth / meters, captionZMeters)
                         }.getOrElse {
-                            Log.w(SCENE_HOST_TAG, "Stage caption AttachmentPanel failed; using window captions", it)
+                            Log.w(SCENE_HOST_TAG, "Stage screen overlay AttachmentPanel failed; using window overlays", it)
                             false
                         }
                     captionFallback = if (attached) null else bridge

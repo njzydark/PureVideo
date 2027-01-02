@@ -46,7 +46,10 @@ import com.pico.spatial.ui.foundation.hover.spatialHoverEffectGroup
 import com.pico.spatial.ui.foundation.hover.tween
 import dev.njzy.purevideo.core.model.*
 import dev.njzy.purevideo.core.plugin.*
+import dev.njzy.purevideo.core.scene.director.*
+import dev.njzy.purevideo.core.scene.external.*
 import dev.njzy.purevideo.core.source.Failure
+import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -68,17 +71,48 @@ internal fun PluginManagerSheetContent(
 ) {
     val installed = l.installedPlugins
     val catalog = l.catalogPlugins
+    val installedScenes = l.installedScenes
+    val catalogScenes = l.catalogScenes
+    val installedDirectors = l.installedDirectors
+    var activeTab by remember { mutableIntStateOf(0) }
     var urlInput by remember { mutableStateOf("") }
+    var sceneUrlInput by remember { mutableStateOf("") }
+    var directorUrlInput by remember { mutableStateOf("") }
     var statusBanner by remember { mutableStateOf("") }
     var busyAction by remember { mutableStateOf(false) }
     var expandedDomainsId by remember { mutableStateOf("") }
     var confirmUninstallId by remember { mutableStateOf("") }
+    var confirmUninstallSceneId by remember { mutableStateOf("") }
+    var confirmUninstallDirectorId by remember { mutableStateOf("") }
     val updateResults = remember { mutableStateMapOf<String, PluginUpdateCheckResult>() }
+
+    LaunchedEffect(l.pluginManagerBanner) {
+        if (l.pluginManagerBanner.isNotBlank()) {
+            statusBanner = l.pluginManagerBanner
+            l.pluginManagerBanner = ""
+        }
+    }
 
     Column(
         Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
+        ObsidianSegmentedControl(
+            options =
+                listOf(
+                    "片源插件 (${installed.size})",
+                    "3D 影厅 (${installedScenes.size})",
+                    "导演轨 (${installedDirectors.size})",
+                ),
+            selectedIndex = activeTab,
+            onSelect = { idx ->
+                activeTab = idx
+                confirmUninstallId = ""
+                confirmUninstallSceneId = ""
+                confirmUninstallDirectorId = ""
+            },
+        )
+
         if (statusBanner.isNotBlank()) {
             Box(
                 Modifier.fillMaxWidth()
@@ -94,6 +128,329 @@ internal fun PluginManagerSheetContent(
                     maxLines = 3,
                 )
             }
+        }
+
+        if (activeTab == 1) {
+            // ── Tab 1: External `.pvscene.zip` 3D Cinema Halls ──
+            ObsidianSectionHeader("已安装外部 3D 影厅 (${installedScenes.size})")
+            PVText(
+                "内置「巨幕影厅」保留极简暗黑无墙原生观感；外部 .pvscene.zip 影厅在导入时自动执行 90 fps 面数/显存与防 ZIP 炸弹体检。",
+                style = PicoTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                color = PVColors.textTertiary,
+                maxLines = 3,
+            )
+            if (installedScenes.isEmpty()) {
+                PVText(
+                    "尚未安装外部 3D 影厅。可从下方示例目录一键体验，或导入本地/URL .pvscene.zip 影厅包。",
+                    style = PicoTheme.typography.bodyMediumMultiline.copy(fontSize = 13.5.sp),
+                    color = PVColors.textSecondary,
+                    maxLines = 3,
+                )
+            } else {
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    installedScenes.forEachIndexed { idx, rec ->
+                        if (idx > 0) HairlineHorizontalDivider()
+                        val m = rec.manifest
+                        val confirming = confirmUninstallSceneId == m.id
+                        val vramText =
+                            if (rec.estimatedVramBytes >= 1024L * 1024L) {
+                                String.format(Locale.US, "%.1f MiB", rec.estimatedVramBytes / (1024.0 * 1024.0))
+                            } else {
+                                String.format(Locale.US, "%.0f KiB", rec.estimatedVramBytes / 1024.0)
+                            }
+                        Column(
+                            Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Box(
+                                    Modifier.size(38.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(PVColors.accent.copy(alpha = 0.16f))
+                                        .border(0.75.dp, PVColors.accent.copy(alpha = 0.36f), RoundedCornerShape(10.dp)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Glyph(icons.Tv, color = Color.White, size = 20.dp)
+                                }
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        PVText(
+                                            m.name,
+                                            style = PicoTheme.typography.titleMedium.copy(
+                                                fontSize = 15.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                            ),
+                                        )
+                                        PVText(
+                                            "v${m.version}",
+                                            style = PicoTheme.typography.labelSmall.copy(
+                                                fontSize = 11.sp,
+                                                fontFeatureSettings = "tnum",
+                                            ),
+                                            color = PVColors.textTertiary,
+                                        )
+                                    }
+                                    PVText(
+                                        "${m.subtitle} · ${rec.triangleCount} 面 · 估算显存 $vramText · ${m.seats.size} 档座位",
+                                        style = PicoTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                                        color = PVColors.textSecondary,
+                                        maxLines = 2,
+                                    )
+                                }
+                                if (confirming) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Pill("确认卸载", icons.Delete, white = true, compact = true) {
+                                            confirmUninstallSceneId = ""
+                                            l.uninstallScene(m.id)
+                                            statusBanner = "已卸载 3D 影厅「${m.name}」（若正在使用已自动回退透视）"
+                                        }
+                                        Pill("取消", compact = true) { confirmUninstallSceneId = "" }
+                                    }
+                                } else {
+                                    Pill("卸载", icons.Delete, compact = true) {
+                                        confirmUninstallSceneId = m.id
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            val unaddedScenes =
+                catalogScenes.filter { item ->
+                    val cur = installedScenes.firstOrNull { it.manifest.id == item.manifest.id }
+                    cur == null || compareSemver(item.manifest.version, cur.manifest.version) > 0
+                }
+            if (unaddedScenes.isNotEmpty()) {
+                HairlineHorizontalDivider()
+                ObsidianSectionHeader("示例 3D 影厅目录（一键导入）")
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    unaddedScenes.forEach { item ->
+                        val m = item.manifest
+                        val compat = remember(m) { l.scenePackages.evaluateCompatibility(m) }
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color.White.copy(alpha = 0.055f))
+                                .border(0.65.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(14.dp))
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Box(
+                                Modifier.size(38.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(PVColors.accent.copy(alpha = 0.18f)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Glyph(icons.Tv, color = Color.White, size = 20.dp)
+                            }
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                PVText(
+                                    "${m.name}  v${m.version}",
+                                    style = PicoTheme.typography.titleSmall.copy(
+                                        fontSize = 14.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                )
+                                PVText(
+                                    if (!compat.isCompatible) compat.message
+                                    else "${m.subtitle} · 独立 .pvscene.zip 3D GLB 建筑影厅（不影响内置巨幕影厅）",
+                                    style = PicoTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                                    color = if (!compat.isCompatible) Color(0xFFFFB74D) else PVColors.textSecondary,
+                                    maxLines = 2,
+                                )
+                            }
+                            Pill(
+                                if (!compat.isCompatible) "需更新应用" else "导入影厅",
+                                if (compat.isCompatible) icons.Add else icons.Info,
+                                white = compat.isCompatible,
+                                compact = true,
+                            ) {
+                                if (!compat.isCompatible) {
+                                    statusBanner = compat.message
+                                } else if (!busyAction) {
+                                    busyAction = true
+                                    statusBanner = "正在体检并导入 ${m.name}…"
+                                    l.scope.launch {
+                                        val res =
+                                            withContext(Dispatchers.IO) {
+                                                runCatching { l.importCatalogScene(item) }
+                                            }
+                                        busyAction = false
+                                        res.onSuccess { rec ->
+                                            statusBanner =
+                                                "已导入 ${rec.manifest.name} v${rec.manifest.version}（${rec.triangleCount} 面 · 可在播放器场景中切换）"
+                                        }.onFailure { err ->
+                                            statusBanner = (err as? Failure)?.label ?: "导入影厅失败：${err.message}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            HairlineHorizontalDivider()
+            ObsidianSectionHeader("从链接或本地导入 .pvscene.zip")
+            Field(
+                value = sceneUrlInput,
+                label = "影厅包 URL（.pvscene.zip）",
+                change = { sceneUrlInput = it },
+            )
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Pill("从 URL 导入", icons.Link, white = true, compact = true) {
+                    val u = sceneUrlInput.trim()
+                    if (u.isBlank()) {
+                        statusBanner = "请输入有效的 .pvscene.zip 链接"
+                    } else if (!busyAction) {
+                        busyAction = true
+                        statusBanner = "正在下载并执行 GLB GPU 体检…"
+                        l.scope.launch {
+                            val res =
+                                withContext(Dispatchers.IO) {
+                                    runCatching { l.importSceneFromUrl(u) }
+                                }
+                            busyAction = false
+                            res.onSuccess { rec ->
+                                sceneUrlInput = ""
+                                statusBanner = "已导入影厅 ${rec.manifest.name} v${rec.manifest.version}（${rec.triangleCount} 面）"
+                            }.onFailure { err ->
+                                statusBanner = (err as? Failure)?.label ?: "导入影厅失败：${err.message}"
+                            }
+                        }
+                    }
+                }
+                Pill("导入本地 .pvscene.zip", icons.Folder, compact = true) {
+                    onPickLocalFile()
+                }
+            }
+            return@Column
+        }
+
+        if (activeTab == 2) {
+            // ── Tab 2: Movie & Timeline Scene Director Tracks (`.pvdirector.json`) ──
+            SettingToggleRow(
+                title = "随片动态切换影厅",
+                subtitle = "按影片 IMDb / TMDB / 标题与时间轴自动平滑切厅（手选影厅立即让权）",
+                checked = l.sceneDirectorEnabled,
+            ) { enabled ->
+                l.updateSceneDirectorEnabled(enabled)
+            }
+            HairlineHorizontalDivider()
+            ObsidianSectionHeader("已安装导演轨 (${installedDirectors.size})")
+            if (installedDirectors.isEmpty()) {
+                PVText(
+                    "尚未安装影片导演轨。导入 .pvdirector.json 后，播放匹配影片时将在 T-15s 静默预载并在剧情节点平滑切厅。",
+                    style = PicoTheme.typography.bodyMediumMultiline.copy(fontSize = 13.5.sp),
+                    color = PVColors.textSecondary,
+                    maxLines = 3,
+                )
+            } else {
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    installedDirectors.forEachIndexed { idx, rec ->
+                        if (idx > 0) HairlineHorizontalDivider()
+                        val sp = rec.spec
+                        val confirming = confirmUninstallDirectorId == sp.id
+                        val matchSummary =
+                            buildList {
+                                if (sp.match.imdbIds.isNotEmpty()) add("IMDb ${sp.match.imdbIds.joinToString("/")}")
+                                if (sp.match.tmdbIds.isNotEmpty()) add("TMDB ${sp.match.tmdbIds.joinToString("/")}")
+                                if (sp.match.titlePatterns.isNotEmpty()) add("标题 ${sp.match.titlePatterns.take(2).joinToString("/")}")
+                            }.joinToString(" · ")
+                        Row(
+                            Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    PVText(
+                                        sp.name,
+                                        style = PicoTheme.typography.titleMedium.copy(
+                                            fontSize = 15.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        ),
+                                    )
+                                    PVText(
+                                        "v${sp.version} · ${sp.cues.size} 节点",
+                                        style = PicoTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                                        color = PVColors.textTertiary,
+                                    )
+                                }
+                                PVText(
+                                    matchSummary.ifBlank { sp.description.ifBlank { sp.id } },
+                                    style = PicoTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                                    color = PVColors.textSecondary,
+                                    maxLines = 2,
+                                )
+                            }
+                            if (confirming) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Pill("确认卸载", icons.Delete, white = true, compact = true) {
+                                        confirmUninstallDirectorId = ""
+                                        l.uninstallDirector(sp.id)
+                                        statusBanner = "已卸载导演轨「${sp.name}」"
+                                    }
+                                    Pill("取消", compact = true) { confirmUninstallDirectorId = "" }
+                                }
+                            } else {
+                                Pill("卸载", icons.Delete, compact = true) {
+                                    confirmUninstallDirectorId = sp.id
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            HairlineHorizontalDivider()
+            ObsidianSectionHeader("从链接或本地导入 .pvdirector.json")
+            Field(
+                value = directorUrlInput,
+                label = "导演轨 URL（.pvdirector.json）",
+                change = { directorUrlInput = it },
+            )
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Pill("从 URL 导入", icons.Link, white = true, compact = true) {
+                    val u = directorUrlInput.trim()
+                    if (u.isBlank()) {
+                        statusBanner = "请输入有效的 .pvdirector.json 链接"
+                    } else if (!busyAction) {
+                        busyAction = true
+                        statusBanner = "正在拉取并校验导演轨…"
+                        l.scope.launch {
+                            val res =
+                                withContext(Dispatchers.IO) {
+                                    runCatching { l.importDirectorFromUrl(u) }
+                                }
+                            busyAction = false
+                            res.onSuccess { rec ->
+                                directorUrlInput = ""
+                                statusBanner = "已导入导演轨 ${rec.spec.name}（${rec.spec.cues.size} 个切厅节点）"
+                            }.onFailure { err ->
+                                statusBanner = (err as? Failure)?.label ?: "导入导演轨失败：${err.message}"
+                            }
+                        }
+                    }
+                }
+                Pill("导入本地 .pvdirector.json", icons.Folder, compact = true) {
+                    onPickLocalFile()
+                }
+            }
+            return@Column
         }
 
         // 1. Installed JS Plugins

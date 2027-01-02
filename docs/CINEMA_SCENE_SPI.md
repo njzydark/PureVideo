@@ -1,6 +1,6 @@
-# PureVideo 虚拟影厅 SPI 与宿主架构（`docs/CINEMA_SCENE_SPI.md`）
+# PureVideo 虚拟影厅 SPI、外部 3D 影厅与导演轨规范（`docs/CINEMA_SCENE_SPI.md`）
 
-> M2 里程碑：`CinemaScenePlugin` SPI、`CinemaSceneRegistry`、`CinemaSceneHost`、`NativeLightSampler` 通用取色与内置 `builtin.grand_cinema` 插件（为 M3 外部 `.pvscene.zip` 与 `.pvdirector.json` 导演轨奠基）。
+> M2 + M3 里程碑：`CinemaScenePlugin` SPI、`CinemaSceneRegistry`、`CinemaSceneHost`、`NativeLightSampler`、内置极简 `builtin.grand_cinema`、通用 `.pvscene.zip` 3D `.glb` 影厅引擎（含 GPU 预算与防 ZIP 炸弹门禁）以及 `.pvdirector.json` 影片时间轴导演轨。
 
 ---
 
@@ -8,48 +8,146 @@
 
 ```mermaid
 flowchart LR
-    UI["Cinema.kt / Controls.kt / Screen.kt / Ambient.kt"] --> REG["CinemaSceneRegistry (SPI 发现 + 别名兼容 + 优雅回退)"]
-    UI --> HOST["CinemaSceneHost (单 Mixed Stage · 银幕借还 · Stage 字幕/弹幕 · v1.0.56 手势桥)"]
+    UI["Cinema.kt / Controls.kt / Screen.kt / Ambient.kt"] --> REG["CinemaSceneRegistry (SPI 发现 + 动态热注册 + 优雅回退)"]
+    UI --> HOST["CinemaSceneHost (单 Mixed Stage · 零黑屏切厅 · Stage 字幕/弹幕 · v1.0.56 手势桥)"]
+    UI --> DIR["SceneDirectorEngine (IMDb>TMDB>标题 · T-15s 预载 · 600ms 防抖 · 用户主权)"]
     HOST --> NLS["NativeLightSampler (PixelCopy 96x56 单眼/2D 直通取色)"]
     REG --> BACKDROP["内置环境插件 (builtin.passthrough / dimmed / pure_black)"]
-    REG --> GC["内置巨幕影厅 plugin/scene/grandcinema/ (builtin.grand_cinema · @pku-hjw)"]
-    REG -.-> M3["M3 外部影厅 .pvscene.zip & 导演轨 .pvdirector.json"]
+    REG --> GC["内置极简巨幕影厅 plugin/scene/grandcinema/ (builtin.grand_cinema · @pku-hjw)"]
+    REG --> EXT["外部 3D 影厅 .pvscene.zip (ScenePackageManager + GlbInspector + GlbStageScenePresenter)"]
+    DIR --> PRELOAD["SceneModelPreloadCache (T-15s 后台静默预载)"]
+    PRELOAD --> EXT
 ```
 
 - **核心层零业务硬编码**：`Cinema.kt`、`Controls.kt`、`Ambient.kt`、`Screen.kt` 与 `core/scene/*` 均不引用具体影厅实现；底栏场景弹窗与右翼「银幕」面板全部依据插件声明的 `SceneControlSpec`（`Segmented` / `Toggle` / `Slider` / `Notice`）动态渲染。
-- **内置插件注册**：`builtin.grand_cinema` 独立隔离在 `app/src/main/java/dev/njzy/purevideo/plugin/scene/grandcinema/`，通过 `META-INF/services/dev.njzy.purevideo.core.scene.CinemaScenePlugin` SPI 发现 + `Main.kt` 显式引导注册。
+- **内置与外部影厅清晰隔离**：
+  - `builtin.grand_cinema` 独立隔离在 `app/src/main/java/dev/njzy/purevideo/plugin/scene/grandcinema/`，保持忠于 Apple TV Cinema 的极简暗黑无墙原生美学；
+  - 外部 `.pvscene.zip` 影厅（含内置示例目录 `assets/scene_catalog/architectural_hall.pvscene.zip`）通过 `ScenePackageManager` 动态体检并热注册到 `CinemaSceneRegistry`，绝不覆盖 `builtin.*` 命名空间。
 
 ---
 
-## 2. `CinemaScenePlugin` SPI 与通用持久化
+## 2. `CinemaScenePlugin` SPI、通用持久化与固定银幕影厅直角无羽化
 
 ### 2.1 规范场景 ID 与元数据（`core/scene/CinemaSceneSpi.kt`）
-- 内置场景 ID：`builtin.passthrough`、`builtin.dimmed`、`builtin.pure_black`、`builtin.grand_cinema`（`normalizeSceneId()` 自动映射旧短名 `passthrough` / `dimmed` / `pure_black` / `grand_cinema`）。
+- 内置场景 ID：`builtin.passthrough`、`builtin.dimmed`、`builtin.pure_black`、`builtin.grand_cinema`（`normalizeSceneId()` 自动映射旧短名 `passthrough` / `dimmed` / `pure_black` / `grand_cinema`，原样保留社区命名空间 ID）。
 - 能力声明 `CinemaSceneMetadata`：`id`、`title`、`subtitle`、`icon`、`requiresStage`、`ownsScreenGeometry`、`supportsDynamicLighting`、`stageBackdrop`、`supportsNativeSurface`、`defaultParams`、`controls: List<SceneControlSpec>`。
 
-### 2.2 通用持久化与向后兼容（`Models.kt` / `core/scene/ScenePersistence.kt`）
-- `Prefs` 与 `GlobalCinemaPrefs` 新增 `activeSceneId: String` 与 `sceneParams: Map<String, Map<String, String>>`：
-  - 老版本 JSON（仅含 `pureBlack`/`envDim`/`envTint`/`pureBlackHideHands`）自动无损映射，**绝不**将纯黑老配置误升级为巨幕影厅；
-  - 当持久化的 `activeSceneId` 指向已卸载或未知外部场景时，自动回退至 `builtin.passthrough`（清除旧黑幕标志）；
-  - 离开某影厅时保留其 `sceneParams[sceneId]`（如排位/楼座/动态光影偏好），再次进入即时恢复；
-  - 新增银幕圆角预设 **`SQUARE_CORNER_LEVEL = 3`（直角）**，在 3D MVC 启用直角时自动关闭 `PureMvc` 边缘虚化并给出清晰提示，切回圆角自动恢复。
+### 2.2 固定银幕影厅自动锁定 90° 直角无羽化（`Screen.kt` / `Cinema.kt` / `Controls.kt`）
+- 任意 `ownsScreenGeometry == true` 的空间影厅（`builtin.grand_cinema` 及所有外部 `.pvscene.zip` 影厅）均通过 `resolveEffectiveScreenFrameStyle(p, sceneOwnsScreenGeometry)` 强制生效：
+  - `effectiveCornerLevel = SQUARE_CORNER_LEVEL`、`cornerNorm = 0f`（锐利 90° 影院银幕边角）；
+  - `effectiveFeatherLevel = 0`、`featherNorm = 0f`、`featherActive = false`、`mvcFeatherNorm = 0f`（关闭 `vignetteEntity` 与 Eyes/AI3D/MVC 边缘羽化，同时让 4K HDR10/DV 在影厅中保持 100% 零拷贝 `P010` 直通）；
+  - **绝不篡改用户持久化的 `Prefs.corner` / `Prefs.feather`**，切回透视 / 柔暗 / 纯黑时自动无损恢复原有圆角与羽化设置；右侧「银幕」抽屉同步隐藏光效与圆角控件并给出清晰提示。
+
+### 2.3 通用持久化与向后兼容（`Models.kt` / `core/scene/ScenePersistence.kt`）
+- `Prefs` 与 `GlobalCinemaPrefs` 持久化 `activeSceneId`、`sceneParams` 与 `sceneDirectorEnabled`（默认 `true`，兼容老版本 JSON）；
+- 当持久化的 `activeSceneId` 指向已卸载或未知外部场景时，自动回退至 `builtin.passthrough`（清除旧黑幕标志）；
+- 卸载正在使用中的外部 `.pvscene.zip` 影厅时立即通知 `CinemaSceneRegistry` 变更并自动安全回退透视。
 
 ---
 
-## 3. `CinemaSceneHost`（单 Stage 宿主能力）与 `NativeLightSampler`
+## 3. `CinemaSceneHost`（单 Stage 无缝切厅）与内置 `builtin.grand_cinema`
 
-- **严格单 Mixed Stage 复用与零偏航对齐**：全应用继续仅维护一个 `CINEMA_DIM_STAGE_ID`（`StageStyle.Mixed`）；`StageVideoBridge` 以 `panel.setParent(anchor)` 零重建借出并归还 `videoEntity` / `vignetteEntity`（完整保留 4K HDR10 / 杜比视界 / 3D MVC / AI 3D 零拷贝解码），退出或销毁竞态下绝不递归销毁借出实体。入场、双容器（`Stage` + `WindowContainer`）Recenter 收敛与稳态 `120 ms` 窗口位姿同步均以 `windowAnchor` 的真实中心与水平右向轴（`up × rightHorizontal` 抗仰躺俯仰）计算 `StageOrigin`（`computeWindowAlignedStageOrigin`），仅在入场与 Recenter 时采样 HMD 观看距离并缓存，保证巨幕、底栏控制条与窗口缩放手柄 0.0° 严格共线且不随头部微动抖动。
-- **Stage 字幕与上方弹幕抗 Z-fighting**：
-  - `computeStageCaptionZOffsetMeters()` 保证 Stage 字幕面板物理前移量同时满足 `>= 0.02 m` 与 `v1.0.58` `CAPTION_ANTI_Z_FIGHT_FLOOR_DP`（`3 dp`），面板内字幕与银幕内弹幕保持 `+0.5 dp` 分层，不重复叠加 3D 景深；
-  - `computeStageAboveDanmakuStripLayout()` 同时支持 B 站与 `Kind.PLUGIN` 直播弹幕，按天花板可用高度限行并满足 `ON_SCREEN_DANMAKU_ANTI_Z_FIGHT_FLOOR_DP`（`2.5 dp`），Stage `AttachmentPanel` 挂载失败自动回落窗口渲染。
-- **Stage 银幕快捷手势桥接**：`StagePointerGestureDriver` 通过 `detectSpatialPointerEvent(TargetEntity.hit(video))` 并将世界位移投影至入座朝向（`projectStagePoseHorizontalMeters`），叠加字幕面板 `Modifier.spatialScreenGestures`，完整打通 `v1.0.56` 单击/双击暂停/长按倍速/水平拖进度 + 缩略图预览 HUD，与 `v1.0.57` 跳过片头片尾胶囊及 `v1.0.52` 双翼零冲突共存。
-- **通用 `NativeLightSampler`（`ui/NativeLightSampler.kt`）**：通过 `PixelCopy` 读取 `96×56` SDR 缩略图（3D SBS/OU 仅读单眼 `48×56` / `96×28`），同时服务 `builtin.grand_cinema` 25 Hz 地板/天花板动态反光与普通 2D 直通播放的 `PhotonGlow` 外沿柔光；开启 2D 自动去黑边时 GPU 输出尺寸锁定稳定，开关动态光影零银幕重建、零掉帧，异常时自动回退静态光影。
+- **严格单 Mixed Stage 复用与零黑屏切厅**：全应用仅维护一个 `CINEMA_DIM_STAGE_ID`（`StageStyle.Mixed`）。`StageVideoBridge` 以 `(host, window, video, vignette)` 为生命周期键，切换两个 Stage 影厅（含导演轨动态切厅）时直接在位热替换 `StageScenePresenter` 与 `sceneryParent`，`videoEntity` 永不离场、零黑屏、零断音，且完整保留 M2 `WindowContainer` 0.0° 空间对齐、双容器 Recenter 收敛、稳态 `120 ms` 位姿同步、`v1.0.56` 手势、`v1.0.57` 跳过与缩略图及 `v1.0.58` 抗 Z-fighting Stage 字幕/上方弹幕。
+- **Stage 1:1 银幕内 HUD 浮层挂载（`CinemaSceneHost.stageOverlayPanel()`）**：处于 Stage 影厅时，所有银幕内浮层（`DO VISION | DO ATMOS` / `HDR10` / `3D MVC` 激活徽章、`跳过片头/片尾`微胶囊、下一集倒计时卡片、居中缓冲与快捷提示胶囊）全部与字幕共享挂载于 Stage 巨幕 1:1 等比 `AttachmentPanel`（位于巨幕 `+z` 防 Z-fighting 平面），同时在近景 `WindowContainer` 中屏蔽重复渲染，确保所有 6 档座位（前/中/后 × 池座/楼座）均严丝合缝贴合巨幕内缘、零视差漂移。
+- **内置巨幕影厅（`builtin.grand_cinema` · `@pku-hjw`）**：
+  - 忠于 Apple Vision Pro 原生影院极简建筑光学美学：`14 m` 2.39:1 固定银幕、6 档座位（前/中/后排 `7 / 10 / 13 m` × 池座/楼座 `0 / -2 m`），无多余立柱与实体座椅；
+  - **横向 12 区无接缝面积光（`ROOM_ZONES = 12` · `SPAN = 6`）**：由 24 列 `AmbientField` 精确 2:1 映射 12 个水平解析面积光区，放宽每条光带物理宽度至 `7.0 m` 并叠加 `[0.18, 0.64, 0.18]` 水平光学扩散核，叠加 PICO Filament sRGB-linear 校准增益与广域漫反射层，彻底消除竖向光柱接缝的同时保留锐利的左亮右暗局部明暗分离；
+  - **Apple 式细腻哑光微纹 + 抗色带抖动 + 极暗无饰侧墙盒体**：`GrandCinemaTextures` 统一 `height = 2048` 高精纵深采样，地板采用 `4.8 cm` 平滑连续水平微槽（`0.86..1.00`，随纵深抗摩尔纹衰减至 `0.95..1.00`）、天花板采用静谧哑光微质感（`0.91..1.00`，衰减至 `0.97..1.00`），量化前加入 `±0.4 / 255` 三角分布抖动彻底消灭暗部 8-bit 断层，配合 `±8.2 m` 处极暗无装饰纯哑光左右侧墙自然勾勒清晰建筑透视折角。
 
 ---
 
-## 4. 内置巨幕影厅插件（`builtin.grand_cinema`）
+## 4. 外部 3D `.pvscene.zip` 影厅包规范与 GPU 预算门禁（`core/scene/external/*`）
 
-基于 `@pku-hjw` 贡献的 PR #6 完整插件化，隔离于 `plugin/scene/grandcinema/`：
-- `14 m` 2.39:1 固定银幕框架、6 种座位（前/中/后排 `7 / 10 / 13 m` × 池座/楼座 `0 / -2 m`）平滑切换；
-- 6 分区面积光积分遮罩（`GrandCinemaLightMask`）、抗字幕/亮点干扰的裁剪均值取色（`GrandCinemaLight`）、平滑滤波（`GrandCinemaLightFilter`）、程序化带沟槽 Mipmap 纹理（`GrandCinemaTextures`）与不透明底板 + `ADD` 光带合成（`GrandCinemaSurfaces`）；
-- 入座一次性 HMD 朝向对齐 + 系统 Recenter 同步重置；Stage 挂载或光影异常自动降级并保留用户配置便于重试。
+### 4.1 `.pvscene.zip` 包结构与 `manifest.json`
+```json
+{
+  "id": "community.example_hall",
+  "type": "scene",
+  "name": "示例建筑影厅",
+  "subtitle": "3D 格栅与楼座",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "minAppVersion": "1.0.58",
+  "maxAppVersion": "",
+  "requiredHostCapabilities": ["stage_scene", "glb_scene"],
+  "author": "Community",
+  "model": "theater.glb",
+  "backdrop": "pure_black",
+  "screen": { "width": 14.0, "aspect": 2.39, "centerY": 3.52887, "frontZ": -0.1, "ceilingY": 7.05774, "domeRadius": 22.0 },
+  "seats": [
+    { "id": "middle_floor", "row": "middle", "rowLabel": "中排", "level": "floor", "levelLabel": "池座", "screenZ": -10.0, "floorY": 0.0 }
+  ],
+  "lighting": {
+    "supportsDynamic": true,
+    "gain": 1.0,
+    "environmentIblScale": 0.03,
+    "staticTintHex": "#B6C6DC",
+    "pointLights": [
+      { "id": "screen_center", "position": [0.0, 3.7, 3.2], "zone": "center", "intensity": 135.0, "staticIntensity": 32.0, "attenuationRadius": 18.0 }
+    ],
+    "emissiveBindings": [
+      { "nodeName": "SideWallLeft_Louvers", "zone": "left", "weight": 0.08, "staticWeight": 0.018 }
+    ]
+  }
+}
+```
+- **模型坐标系约定**：银幕中心正下方地面基准点为 `(0, 0, 0)`，银幕位于 `z = 0` 面朝 `+Z` 观众席；所有建筑前墙与边框应位于 `z <= -0.06 m` 避免与 `videoEntity` Z-fighting。
+- **版本与能力兼容门禁**：复用 `PluginCompatibility.kt` 的 `evaluatePluginCompatibility(...)` 校验 `minAppVersion` / `maxAppVersion` / `requiredHostCapabilities`（已声明 `stage_scene`、`glb_scene`、`scene_director`），拒绝外部包冒充 `builtin.*` 命名空间。
+
+### 4.2 `GlbInspector` 90 fps GPU 预算与 ZIP 安全门禁
+- **纯 Kotlin glTF 2.0 二进制静态体检（零第三方依赖）**：校验 `glTF` v2 魔数与 chunk 边界、拒绝外部 URI 路径穿越；精确统计实例化总三角面数（`triangleCount`）、Draw Call / Primitive 数、内嵌 PNG/JPEG/WebP/KTX2 贴图解码显存 + 顶点缓冲显存（`estimatedVramBytes`），并逐一核验 `lighting.emissiveBindings[].nodeName` 均真实存在于 `.glb` 节点树中。
+- **门禁阈值（本地/局域网不设 64 MiB 体积墙，聚焦 GPU 预算与安全）**：
+  - 三角面数：硬拦截 **`> 200,000`**，预警 **`> 150,000`**；
+  - 估算显存：硬拦截 **`> 256 MiB`**，预警 **`> 160 MiB`**；
+  - Draw Call / Primitive：硬拦截 **`> 512`**，预警 **`> 200`**；
+  - ZIP 安全防护：严禁 `../` / 绝对路径 / 反斜杠路径穿越；流式限制条目数 `<= 256`、总解压体积 `<= 512 MiB` 且解压超过 `4 MiB` 后膨胀比 `> 100×` 立即触发 ZIP 炸弹拦截。
+
+### 4.3 `GlbStageScenePresenter` 与内置示例目录
+- 通过 `SceneModelPreloadCache` 异步调用 PICO Spatial SDK `6.3.4` `Entity.loadSuspend(...)`（支持 `asset://` 与本地磁盘 `File`），挂载 `PointLightComponent`（`left`/`center`/`right`/`top`/`bottom`/`all`/`accent`）并遍历节点绑定 `PhysicallyBasedMaterial.setEmissiveColor` / `UnlitMaterial.setBaseColor`，以 25 Hz `AmbientField` + `NativeLightSampler` + `GrandCinemaLightFilter` 驱动画面动态反光。
+- 随包提供独立示例目录包 `app/src/main/assets/scene_catalog/architectural_hall.pvscene.zip`（`sample.architectural_hall` · **「建筑影厅」**，6,314 面、含嵌入式 PBR 法线/粗糙度贴图、3D 声学格栅侧墙、吊顶横梁、阶梯座椅、U 形楼座护栏及 6 档零遮挡视线校验），可在「插件管理 → 3D 影厅」一键导入与卸载。
+
+---
+
+## 5. 影片与时间轴动态切换影厅导演轨（`.pvdirector.json` · `core/scene/director/*`）
+
+### 5.1 清单结构
+```json
+{
+  "id": "community.interstellar_director",
+  "type": "director",
+  "name": "星际穿越 · 空间场景同步轨",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "minAppVersion": "1.0.58",
+  "requiredHostCapabilities": ["stage_scene", "scene_director"],
+  "match": {
+    "imdbIds": ["tt0816692"],
+    "tmdbIds": ["157336"],
+    "titlePatterns": ["Interstellar", "星际穿越"]
+  },
+  "requiresScenes": ["builtin.grand_cinema", "sample.architectural_hall"],
+  "cues": [
+    {
+      "id": "act1",
+      "startMs": 0,
+      "sceneId": "builtin.grand_cinema",
+      "seatParams": { "row": "middle", "level": "floor" },
+      "transition": { "kind": "curtain_sweep", "durationMs": 600 }
+    },
+    {
+      "id": "act2",
+      "startMs": 120000,
+      "chapterPattern": "Launch|发射",
+      "sceneId": "sample.architectural_hall",
+      "seatId": "front_balcony",
+      "lighting": { "dynamic": true, "gain": 1.15, "tintHex": "#C8DCFF" }
+    }
+  ]
+}
+```
+
+### 5.2 `SceneDirectorEngine` 四项工程铁律
+1. **影片匹配优先级**：严格按 **`IMDb ID > TMDB ID > 标题正则/子串`** 排序（非法正则安全降级为不区分大小写子串匹配）；
+2. **二分查找 + `T - 15s` 静默预载**：按 `startMs` 二分定位当前生效 cue（并支持 `chapterPattern` 章节匹配）；当距下一 cue 剩余 `<= 15,000 ms` 时后台通过 `SceneModelPreloadCache.preload(...)` 异步预载目标 `.glb` 模型至隐藏态，切厅瞬间 0 ms 零卡顿；
+3. **`600 ms` 快进/回退防抖**：拖动进度条或手势快进跳变 `> 2.5 s` 期间暂停触发切厅，松手稳定 `600 ms` 后一次性切换至目标 cue；
+4. **用户手选主权与缺失降级**：提供「随片动态切换影厅」总开关（`GlobalCinemaPrefs.sceneDirectorEnabled`）；观影中用户一旦手动切换影厅立即让出当前会话自动控制权（支持一键恢复），且导演轨切换仅作用于当前会话、绝不污染 `Vault` 中用户默认影厅偏好；若 cue 引用了未安装影厅，优雅停留在当前影厅并去重轻提示，绝不中断播放。

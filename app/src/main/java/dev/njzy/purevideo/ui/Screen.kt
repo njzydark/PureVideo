@@ -357,6 +357,53 @@ internal fun resolveScreenLightingPipeline(
     )
 }
 
+/**
+ * Effective screen corner & edge-feather geometry resolved for the active spatial scene:
+ * - In fixed-screen theaters (`sceneOwnsScreenGeometry == true`, e.g. `builtin.grand_cinema` or
+ *   external `.pvscene.zip` halls), ALWAYS locks sharp 90° corners (`cornerNorm = 0f`) and zero
+ *   edge feathering (`featherNorm = 0f`, `featherActive = false`) without mutating `Prefs.corner`
+ *   or `Prefs.feather`, preserving 4K HDR10/DV zero-copy passthrough inside theaters.
+ * - Exiting back to Passthrough / Dimmed / Pure Black seamlessly restores the user's preferences.
+ */
+internal data class EffectiveScreenFrameStyle(
+    val effectiveCornerLevel: Int,
+    val effectiveFeatherLevel: Int,
+    val cornerNorm: Float,
+    val featherNorm: Float,
+    val featherActive: Boolean,
+    val mvcFeatherNorm: Float,
+    val lockedSharpTheaterScreen: Boolean,
+)
+
+internal fun resolveEffectiveScreenFrameStyle(
+    p: Prefs,
+    sceneOwnsScreenGeometry: Boolean,
+): EffectiveScreenFrameStyle {
+    if (sceneOwnsScreenGeometry) {
+        return EffectiveScreenFrameStyle(
+            effectiveCornerLevel = SQUARE_CORNER_LEVEL,
+            effectiveFeatherLevel = 0,
+            cornerNorm = 0f,
+            featherNorm = 0f,
+            featherActive = false,
+            mvcFeatherNorm = 0f,
+            lockedSharpTheaterScreen = true,
+        )
+    }
+    val clampedCorner = p.corner.coerceIn(0, SQUARE_CORNER_LEVEL)
+    val clampedFeather = p.feather.coerceIn(0, 2)
+    val active = !p.native && clampedFeather > 0
+    return EffectiveScreenFrameStyle(
+        effectiveCornerLevel = clampedCorner,
+        effectiveFeatherLevel = clampedFeather,
+        cornerNorm = cornerNormForLevel(clampedCorner),
+        featherNorm = if (active) featherNormForLevel(clampedFeather) else 0f,
+        featherActive = active,
+        mvcFeatherNorm = if (clampedCorner == SQUARE_CORNER_LEVEL) 0f else featherNormForLevel(clampedFeather),
+        lockedSharpTheaterScreen = false,
+    )
+}
+
 @Composable
 fun Screen(
     p: Prefs,
@@ -412,7 +459,8 @@ fun Screen(
     val aiStereoActive = !isMvc3d && !p.native && p.mode == "2D" && p.aiStereoEnabled
     val sceneOwnsScreenGeometry = resolvedScene?.ownsScreenGeometry == true && stageSceneSession != null
     val sceneDynamicLightingActive = sceneOwnsScreenGeometry && resolvedScene?.dynamicLightingActive == true
-    val featherActive = !p.native && p.feather > 0
+    val frameStyle = resolveEffectiveScreenFrameStyle(p, sceneOwnsScreenGeometry)
+    val featherActive = frameStyle.featherActive
     val wants2dAutoCropScan =
         !isMvc3d &&
             !p.native &&
@@ -445,7 +493,7 @@ fun Screen(
             glowActive = glowActive,
             envTintActive = envTintActive,
             featherActive = featherActive,
-            featherLevel = p.feather,
+            featherLevel = frameStyle.effectiveFeatherLevel,
             pureBlackBackdrop = p.pureBlack,
             sceneOwnsScreenGeometry = sceneOwnsScreenGeometry,
             sceneDynamicLightingActive = sceneDynamicLightingActive,
@@ -510,7 +558,7 @@ fun Screen(
                         ),
                 contentAlignment = Alignment.Center,
             ) {
-                Box(Modifier.size(width, height).clip(RoundedCornerShape(if (p.corner == SQUARE_CORNER_LEVEL) 0.dp else 20.dp))) {
+                Box(Modifier.size(width, height).clip(RoundedCornerShape(if (frameStyle.effectiveCornerLevel == SQUARE_CORNER_LEVEL) 0.dp else 20.dp))) {
                     AndroidView(
                         modifier = Modifier.fillMaxSize(),
                         factory = { viewCtx ->
@@ -544,14 +592,14 @@ fun Screen(
             val glowAugHeight = height + haloDp * 2
 
             val cornerDp =
-                when (p.corner.coerceIn(0, SQUARE_CORNER_LEVEL)) {
+                when (frameStyle.effectiveCornerLevel) {
                     SQUARE_CORNER_LEVEL -> 0.dp
                     2 -> 32.dp
                     1 -> 14.dp
                     else -> 22.dp
                 }
-            val effectiveFeatherNormForGeometry = featherNormForLevel(p.feather)
-            val cornerNorm = cornerNormForLevel(p.corner)
+            val effectiveFeatherNormForGeometry = frameStyle.featherNorm
+            val cornerNorm = frameStyle.cornerNorm
             val cornerRadiusMeter =
                 computeVideoPanelCornerRadiusMeter(
                     widthMeter = widthMeter,

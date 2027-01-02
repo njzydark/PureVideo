@@ -1640,6 +1640,7 @@ fun CinemaEnvironmentStage() {
     val sealPureBlack = shouldSealPureBlackVoidDome(active, dim, pureBlackBlend, sweepProgress)
     val attachSceneHost = CinemaSceneHost.rememberStageHost(sealPureBlack)
     val stageOverlay = CinemaSceneHost.stageOverlayPanel()
+    AttachKeyboardShortcutWindowBridge()
 
     LaunchedEffect(hideHands) {
         val mode = if (hideHands) UpperLimbRenderMode.Hidden else UpperLimbRenderMode.Visible
