@@ -63,8 +63,8 @@ class GrandCinemaScenePlugin : CinemaScenePlugin {
                     ),
                     SceneControlSpec.Segmented(
                         key = PARAM_GRAND_CINEMA_ROW,
-                        title = "排位",
-                        sectionHeader = "座位",
+                        title = "排",
+                        sectionHeader = "排",
                         options =
                             GrandCinemaSeat.entries.map {
                                 SceneControlSpec.Segmented.Option(it.paramValue, it.label)

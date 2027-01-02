@@ -383,9 +383,9 @@ class DanmakuScheduler(
             cursor++
 
             val trackType =
-                if (alignBottomUp) {
-                    // Above-screen marquee is a compact 2..5 row strip: route top/bottom static
-                    // comments into collision-checked scroll lanes so they never collide over text.
+                if (alignBottomUp || laneCap == 1) {
+                    // Above-screen marquee or dedicated single-row mode: route top/bottom static
+                    // comments into collision-checked scroll lanes so they never overlap over text.
                     DanmakuTrackType.SCROLL
                 } else {
                     when (d.mode) {
@@ -428,6 +428,7 @@ class DanmakuScheduler(
                             lanes = scrollLanes,
                             nowMs = nowMs,
                             videoW = safeW,
+                            newStartMs = d.at,
                             newWidthPx = widthPx,
                             newDurationMs = durationMs,
                         )
@@ -485,27 +486,42 @@ class DanmakuScheduler(
         lanes: Int,
         nowMs: Double,
         videoW: Float,
+        newStartMs: Long,
         newWidthPx: Float,
         newDurationMs: Double,
     ): Int {
         val vNew = (videoW + newWidthPx) / newDurationMs
+        val newProgress = ((nowMs - newStartMs) / newDurationMs).toFloat()
+        val newLeft = videoW - (videoW + newWidthPx) * newProgress
+        val newRight = newLeft + newWidthPx
         for (lane in 0 until lanes) {
             var free = true
             for (i in 0 until scrollActive.size) {
                 val prev = scrollActive[i]
                 if (prev.lane != lane) continue
-                val prevRight = prev.computeX(nowMs, videoW) + prev.widthPx
-                // 1. Tail of previous comment must have cleared right entry edge + gap
-                if (prevRight + minGapPx > videoW) {
+                val prevLeft = prev.computeX(nowMs, videoW)
+                val prevRight = prevLeft + prev.widthPx
+                // 1. Horizontal separation at current timestamp `nowMs` (handles both live spawns & seek bursts)
+                if (prevLeft < newRight + minGapPx && newLeft < prevRight + minGapPx) {
                     free = false
                     break
                 }
-                // 2. Overtake check: new comment's leading edge must not catch previous tail before exit
-                val prevRemainingMs = (prev.startMs + prev.durationMs - nowMs).coerceAtLeast(0.0)
-                val newLeftAtPrevExit = videoW - vNew * prevRemainingMs
-                if (newLeftAtPrevExit < minGapPx) {
-                    free = false
-                    break
+                // 2. Overtake check: trailing comment's leading edge must not catch leading tail before exit
+                if (prevLeft <= newLeft) {
+                    val prevExitMs = prev.startMs + prev.durationMs
+                    val newLeftAtPrevExit = videoW - vNew * (prevExitMs - newStartMs).coerceAtLeast(0.0)
+                    if (newLeftAtPrevExit < minGapPx) {
+                        free = false
+                        break
+                    }
+                } else {
+                    val newExitMs = newStartMs + newDurationMs
+                    val prevV = (videoW + prev.widthPx) / prev.durationMs
+                    val prevLeftAtNewExit = videoW - prevV * (newExitMs - prev.startMs).coerceAtLeast(0.0)
+                    if (prevLeftAtNewExit < minGapPx) {
+                        free = false
+                        break
+                    }
                 }
             }
             if (free) return lane

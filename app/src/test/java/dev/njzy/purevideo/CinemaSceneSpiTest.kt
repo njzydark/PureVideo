@@ -46,12 +46,12 @@ class CinemaSceneSpiTest {
                             ),
                             SceneControlSpec.Segmented(
                                 key = "seat",
-                                title = "座位",
+                                title = "排",
                                 options =
                                     listOf(
-                                        SceneControlSpec.Segmented.Option("front", "前排"),
-                                        SceneControlSpec.Segmented.Option("mid", "中排"),
-                                        SceneControlSpec.Segmented.Option("back", "后排"),
+                                        SceneControlSpec.Segmented.Option("front", "前"),
+                                        SceneControlSpec.Segmented.Option("mid", "中"),
+                                        SceneControlSpec.Segmented.Option("back", "后"),
                                     ),
                                 defaultValue = "mid",
                             ),

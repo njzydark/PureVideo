@@ -15,13 +15,13 @@ import kotlin.math.sin
  *
  * Nyquist-safe Apple Cinema dark architectural optics calibrated for PICO Spatial SDK `6.3.4`'s
  * isotropic `LINEAR_MIPMAP_LINEAR` sampler (no hardware anisotropy exposed):
- * - Depth resolution `TEXTURE_HEIGHT = 1024` (~`1.36 cm/texel` over `13.9 m`, ~9–11 texels/groove),
- *   keeping the GPU one full mip level sharper at `12°` grazing angles than `2048px` while staying
+ * - Depth resolution `TEXTURE_HEIGHT = 1024` (~`2.01 cm/texel` over `20.6 m`, ~8–10 texels/groove),
+ *   keeping the GPU one full mip level sharper at grazing angles than `2048px` while staying
  *   silky smooth with zero 4-texel jagged stair-stepping.
- * - **Ceiling (`15 cm` pitch, `0.56..1.00` → `0.80..1.00`)**: asymmetric screen-facing acoustic
- *   rib micro-bevel (~4–5 screen pixels/period at Middle seat), crisp above Nyquist with zero moiré.
- * - **Floor (`12 cm` pitch, `0.64..1.00` → `0.84..1.00`)**: asymmetric screen-facing architectural
- *   micro-groove (~3.8 screen pixels/period), with **100%** of both diffuse bounce and near-screen
+ * - **Ceiling (`20 cm` pitch, `0.56..1.00` → `0.80..1.00`)**: asymmetric screen-facing acoustic
+ *   rib micro-bevel (~10 texels/period), crisp above Nyquist at `13.0–17.5 m` seats with zero moiré.
+ * - **Floor (`16 cm` pitch, `0.64..1.00` → `0.84..1.00`)**: asymmetric screen-facing architectural
+ *   micro-groove (~8 texels/period), with **100%** of both diffuse bounce and near-screen
  *   GGX grazing sheen modulated by the groove relief (zero unmodulated flat grey wash).
  * - **Zero 8-bit dark contour banding**: deterministic `±0.4 / 255` triangular interleaved-gradient-
  *   noise dither before 8-bit quantization while keeping pure `0 -> #000000` untouched.
@@ -30,8 +30,8 @@ internal object GrandCinemaTextures {
     internal const val DYNAMIC_WIDTH = GrandCinemaLightMask.SPAN * 32 // 192 px
     internal const val STATIC_WIDTH = 256
     internal const val TEXTURE_HEIGHT = 1024
-    internal const val CEILING_PITCH_METERS = 0.15f
-    internal const val FLOOR_PITCH_METERS = 0.12f
+    internal const val CEILING_PITCH_METERS = 0.20f
+    internal const val FLOOR_PITCH_METERS = 0.16f
 
     private fun srgbFloat(value: Float): Float {
         val c = value.coerceIn(0f, 1f)
@@ -81,8 +81,8 @@ internal object GrandCinemaTextures {
 
     /**
      * Pure JVM Nyquist-safe asymmetric architectural directional micro-bevel along depth [zMeters]:
-     * - Ceiling (`15 cm` period): `0.56..1.00` near screen, damping smoothly to `0.80..1.00` far.
-     * - Floor (`12 cm` period): `0.64..1.00` near screen, damping smoothly to `0.84..1.00` far.
+     * - Ceiling (`20 cm` period): `0.56..1.00` near screen, damping smoothly to `0.80..1.00` far.
+     * - Floor (`16 cm` period): `0.64..1.00` near screen, damping smoothly to `0.84..1.00` far.
      */
     internal fun architecturalRibModulation(
         zMeters: Float,

@@ -48,11 +48,11 @@ flowchart LR
 ## 3. `CinemaSceneHost`（单 Stage 无缝切厅）与内置 `builtin.grand_cinema`
 
 - **严格单 Mixed Stage 复用与零黑屏切厅**：全应用仅维护一个 `CINEMA_DIM_STAGE_ID`（`StageStyle.Mixed`）。`StageVideoBridge` 以 `(host, window, video, vignette)` 为生命周期键，切换两个 Stage 影厅（含导演轨动态切厅）时直接在位热替换 `StageScenePresenter` 与 `sceneryParent`，`videoEntity` 永不离场、零黑屏、零断音，且完整保留 M2 `WindowContainer` 0.0° 空间对齐、双容器 Recenter 收敛、稳态 `120 ms` 位姿同步、`v1.0.56` 手势、`v1.0.57` 跳过与缩略图及 `v1.0.58` 抗 Z-fighting Stage 字幕/上方弹幕。
-- **Stage 1:1 银幕内 HUD 浮层挂载（`CinemaSceneHost.stageOverlayPanel()`）**：处于 Stage 影厅时，所有银幕内浮层（`DO VISION | DO ATMOS` / `HDR10` / `3D MVC` 激活徽章、`跳过片头/片尾`微胶囊、下一集倒计时卡片、居中缓冲与快捷提示胶囊）全部与字幕共享挂载于 Stage 巨幕 1:1 等比 `AttachmentPanel`（位于巨幕 `+z` 防 Z-fighting 平面），同时在近景 `WindowContainer` 中屏蔽重复渲染，确保所有 6 档座位（前/中/后 × 池座/楼座）均严丝合缝贴合巨幕内缘、零视差漂移。
+- **Stage 1:1 银幕内 HUD 浮层挂载（`CinemaSceneHost.stageOverlayPanel()`）**：处于 Stage 影厅时，所有银幕内浮层（`DO VISION | DO ATMOS` / `HDR10` / `3D MVC` 激活徽章、`跳过片头/片尾`微胶囊、下一集倒计时卡片、居中缓冲与快捷提示胶囊）全部与字幕共享挂载于 Stage 巨幕 1:1 等比 `AttachmentPanel`（位于巨幕 `+z` 防 Z-fighting 平面），同时在近景 `WindowContainer` 中屏蔽重复渲染，确保所有 6 档座位（排：`前/中/后` × 高度：`一楼/包厢`）均严丝合缝贴合巨幕内缘、零视差漂移。
 - **内置巨幕影厅（`builtin.grand_cinema` · `@pku-hjw`）**：
-  - 忠于 Apple Vision Pro 原生影院极简深邃丝绒暗空间美学：升级为影院混合大画幅包络（`15.6 m × 7.45 m`：2.39:1 展开至 `15.60 m × 6.53 m`，16:9 展开至 `13.24 m × 7.45 m`，面积较旧版 +61%）、极窄顶/底建筑暗影收口（`0.26 m` / `0.30 m`）随片源画幅动态贴合、以及沉浸黄金比例 6 档座位（前/中/后排 `6.2 / 8.4 / 10.8 m` × 池座 `-0.75 m` / 楼座 `-1.75 m`）；
+  - 忠于 Apple Vision Pro 原生影院极简深邃丝绒暗空间美学：升级为影院混合大画幅包络（`15.6 m × 7.45 m`：2.39:1 展开至 `15.60 m × 6.53 m`，16:9 展开至 `13.24 m × 7.45 m`，面积较旧版 +61%）、极窄顶/底建筑暗影收口（`0.26 m` / `0.30 m`）随片源画幅动态贴合、安全穹顶半径 `28 m`、以及 Vision Pro 人体工学黄金 HFOV 6 档座位（排：`前 9.5 m / 中 13.0 m / 后 17.5 m` × 高度：`一楼 -0.75 m / 包厢 -2.10 m`）；
   - **12 区无接缝面积光 + 纯黑丝绒空间滚落（`ROOM_ZONES = 12` · `SPAN = 6`）**：彻底移除平涂灰盒广域面与生硬侧墙切边，仅由银幕 12 区解析面积光（`7.8 m` 物理展宽 + `[0.18, 0.64, 0.18]` 水平光学扩散）与紧致丝绒纵深衰减（`exp(-(z/2.15)^1.90)`）驱动，银幕前 `0.15–3.5 m` 呈现通透光池，左右外侧与观众脚下（`z >= 4.6 m`）自然沉入 `#000000` 纯黑丝绒；
-  - **各向同性 Mipmap 奈奎斯特安全建筑微槽贴图（`192 × 1024`）+ GGX 地板掠射光池 + 抗色带抖动**：针对 PICO Spatial SDK `6.3.4` 固定各向同性 `LINEAR_MIPMAP_LINEAR` 采样器，采用 `1024px` 纵深精度（~`9–11 texels/槽`）与高于掠射角奈奎斯特极限的黄金建筑节距——地板 `12 cm` 非对称面向银幕微倒角（`0.64..1.00` 近幕 → `0.84..1.00` 远端，100% 漫反射与 GGX 光池全走槽纹调制）、天花板 `15 cm` 非对称建筑吸音格栅横条（`0.56..1.00` 近幕 → `0.80..1.00` 远端），并保留 `±0.4 / 255` 三角抖动消灭暗部 8-bit 断层。
+  - **各向同性 Mipmap 奈奎斯特安全建筑微槽贴图（`192 × 1024`）+ GGX 地板掠射光池 + 抗色带抖动**：针对 PICO Spatial SDK `6.3.4` 固定各向同性 `LINEAR_MIPMAP_LINEAR` 采样器，采用 `1024px` 纵深精度（`2.01 cm/texel`、~`8–10 texels/槽`）与高于中/后排掠射角奈奎斯特极限的黄金建筑节距——地板 `16 cm` 非对称面向银幕微倒角（`0.64..1.00` 近幕 → `0.84..1.00` 远端，100% 漫反射与 GGX 光池全走槽纹调制）、天花板 `20 cm` 非对称建筑吸音格栅横条（`0.56..1.00` 近幕 → `0.80..1.00` 远端），并保留 `±0.4 / 255` 三角抖动消灭暗部 8-bit 断层。
 
 ---
 
@@ -64,7 +64,7 @@ flowchart LR
   "id": "community.example_hall",
   "type": "scene",
   "name": "示例建筑影厅",
-  "subtitle": "3D 格栅与楼座",
+  "subtitle": "3D 格栅与包厢",
   "version": "1.0.0",
   "apiVersion": 1,
   "minAppVersion": "1.0.58",
@@ -75,7 +75,7 @@ flowchart LR
   "backdrop": "pure_black",
   "screen": { "width": 14.0, "aspect": 2.39, "centerY": 3.52887, "frontZ": -0.1, "ceilingY": 7.05774, "domeRadius": 22.0 },
   "seats": [
-    { "id": "middle_floor", "row": "middle", "rowLabel": "中排", "level": "floor", "levelLabel": "池座", "screenZ": -10.0, "floorY": 0.0 }
+    { "id": "middle_floor", "row": "middle", "rowLabel": "中", "level": "floor", "levelLabel": "一楼", "screenZ": -10.0, "floorY": 0.0 }
   ],
   "lighting": {
     "supportsDynamic": true,

@@ -14,16 +14,16 @@ internal const val CINEMA_FRAME_HEIGHT = CINEMA_MAX_HEIGHT
 internal const val CINEMA_TOP_CLEARANCE = 0.26f
 internal const val CINEMA_BOTTOM_CLEARANCE = 0.30f
 internal const val CINEMA_CLEARANCE = CINEMA_BOTTOM_CLEARANCE
-internal const val CINEMA_DOME_RADIUS = 20f
+internal const val CINEMA_DOME_RADIUS = 28f
 
 internal enum class GrandCinemaSeat(
     val paramValue: String,
     val label: String,
     val distance: Float,
 ) {
-    FRONT("front", "前排", 6.2f),
-    MIDDLE("middle", "中排", 8.4f),
-    BACK("back", "后排", 10.8f);
+    FRONT("front", "前", 9.5f),
+    MIDDLE("middle", "中", 13.0f),
+    BACK("back", "后", 17.5f);
 
     companion object {
         fun fromParam(raw: String?): GrandCinemaSeat =
@@ -32,14 +32,15 @@ internal enum class GrandCinemaSeat(
 }
 
 // Keep tracked head poses untouched. Lower the hall so Floor centers the towering 7.45 m screen
-// comfortably at eye height while Balcony elevates the viewer to a panoramic `-1.75 m` vantage.
+// with a natural theater tilt (+7.3° middle / +10.0° front) while Balcony elevates the viewer to
+// a level panoramic `-2.10 m` vantage (1.35 m tier separation).
 internal enum class GrandCinemaLevel(
     val paramValue: String,
     val label: String,
     val floorY: Float,
 ) {
-    FLOOR("floor", "池座", -0.75f),
-    BALCONY("balcony", "楼座", -1.75f);
+    FLOOR("floor", "一楼", -0.75f),
+    BALCONY("balcony", "包厢", -2.10f);
 
     companion object {
         fun fromParam(raw: String?): GrandCinemaLevel =

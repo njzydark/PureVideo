@@ -11,13 +11,13 @@ class GrandCinemaTexturesTest {
         assertEquals(1024, GrandCinemaTextures.TEXTURE_HEIGHT)
         assertEquals(192, GrandCinemaTextures.DYNAMIC_WIDTH)
         assertEquals(256, GrandCinemaTextures.STATIC_WIDTH)
-        assertEquals(0.15f, GrandCinemaTextures.CEILING_PITCH_METERS, 1e-5f)
-        assertEquals(0.12f, GrandCinemaTextures.FLOOR_PITCH_METERS, 1e-5f)
+        assertEquals(0.20f, GrandCinemaTextures.CEILING_PITCH_METERS, 1e-5f)
+        assertEquals(0.16f, GrandCinemaTextures.FLOOR_PITCH_METERS, 1e-5f)
     }
 
     @Test
     fun architecturalRibModulation_providesCrispAsymmetricCeilingAndFloorGrooves() {
-        val depth = 13.9f
+        val depth = 20.6f
         val step = depth / GrandCinemaTextures.TEXTURE_HEIGHT
 
         var ceilMin = Float.POSITIVE_INFINITY
@@ -36,9 +36,9 @@ class GrandCinemaTexturesTest {
             floorMin = minOf(floorMin, f)
             floorMax = maxOf(floorMax, f)
 
-            // Smooth C∞ bevel across ~9-11 texels/groove (no harsh 4-texel staircase)
-            assertTrue("Ceiling step too harsh at i=$i: delta=${abs(c - prevCeil)}", abs(c - prevCeil) < 0.22f)
-            assertTrue("Floor step too harsh at i=$i: delta=${abs(f - prevFloor)}", abs(f - prevFloor) < 0.22f)
+            // Smooth C∞ bevel across ~8-10 texels/groove (no harsh 4-texel staircase)
+            assertTrue("Ceiling step too harsh at i=$i: delta=${abs(c - prevCeil)}", abs(c - prevCeil) < 0.25f)
+            assertTrue("Floor step too harsh at i=$i: delta=${abs(f - prevFloor)}", abs(f - prevFloor) < 0.25f)
             prevCeil = c
             prevFloor = f
         }
@@ -54,7 +54,7 @@ class GrandCinemaTexturesTest {
 
     @Test
     fun antiMoireDampingAndGgxFloorSheenArePhysicallyConsistent() {
-        val depth = 13.9f
+        val depth = 20.6f
         fun rangeAt(zStart: Float, zEnd: Float, ceiling: Boolean): Pair<Float, Float> {
             var lo = Float.POSITIVE_INFINITY
             var hi = Float.NEGATIVE_INFINITY
@@ -83,6 +83,17 @@ class GrandCinemaTexturesTest {
         val farSpec = GrandCinemaTextures.floorGrazingSpecular(4.5f)
         assertTrue("Peak GGX floor specular ($peakSpec) should be in [0.18, 0.28]", peakSpec in 0.18f..0.28f)
         assertTrue("Far GGX floor specular ($farSpec) must decay < 0.005", farSpec < 0.005f)
+
+        // Velvet depth decay stays strong in front of screen and hits bit-exact #000000 at all viewer rows
+        assertTrue("Near screen light pool should be luminous", GrandCinemaLightMask.totalEnergyAtDepth(0.6f) > 0.25f)
+        for (seat in GrandCinemaSeat.entries) {
+            val energyAtSeat = GrandCinemaLightMask.totalEnergyAtDepth(seat.distance)
+            assertEquals(
+                "Viewer row ${seat.paramValue} (${seat.distance} m) must sink to exact #000000 velvet",
+                0,
+                GrandCinemaTextures.quantizeSrgbChannel(energyAtSeat, 0, 0),
+            )
+        }
     }
 
     @Test

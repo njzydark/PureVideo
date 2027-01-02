@@ -137,8 +137,8 @@ class GlbInspectorAndScenePackageTest {
           "backdrop": "pure_black",
           "screen": { "width": 14.0, "aspect": 2.39, "centerY": 3.529, "frontZ": -0.1, "domeRadius": 22.0 },
           "seats": [
-            { "id": "front_floor", "row": "front", "rowLabel": "前排", "level": "floor", "levelLabel": "池座", "screenZ": -7.0, "floorY": 0.0 },
-            { "id": "back_balcony", "row": "back", "rowLabel": "后排", "level": "balcony", "levelLabel": "楼座", "screenZ": -13.0, "floorY": -2.0 }
+            { "id": "front_floor", "row": "front", "rowLabel": "前", "level": "floor", "levelLabel": "一楼", "screenZ": -7.0, "floorY": 0.0 },
+            { "id": "back_balcony", "row": "back", "rowLabel": "后", "level": "balcony", "levelLabel": "包厢", "screenZ": -13.0, "floorY": -2.0 }
           ],
           "lighting": {
             "supportsDynamic": true,
@@ -207,6 +207,14 @@ class GlbInspectorAndScenePackageTest {
         val registeredSample = registry.find("sample.architectural_hall") as? DeclarativeGlbScenePlugin
         assertNotNull(registeredSample)
         assertEquals("建筑影厅", registeredSample!!.metadata.title)
+        val segmentedControls = registeredSample.metadata.controls.filterIsInstance<dev.njzy.purevideo.core.scene.SceneControlSpec.Segmented>()
+        assertEquals(2, segmentedControls.size)
+        assertEquals("排", segmentedControls[0].sectionHeader)
+        assertEquals(listOf("前", "中", "后"), segmentedControls[0].options.map { it.label })
+        assertEquals(listOf("front", "middle", "back"), segmentedControls[0].options.map { it.value })
+        assertEquals("高度", segmentedControls[1].sectionHeader)
+        assertEquals(listOf("一楼", "包厢"), segmentedControls[1].options.map { it.label })
+        assertEquals(listOf("floor", "balcony"), segmentedControls[1].options.map { it.value })
 
         // Verify 6-seat placement geometry on imported sample hall
         val backBalcony =

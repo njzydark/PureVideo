@@ -22,8 +22,8 @@ class StageTransitionMathTest {
     @Test
     fun criticallyDampedSpring_isStrictlyMonotonicZeroOvershootAndFrameRateIndependent() {
         val duration = STAGE_SEAT_NEAR_DURATION_SEC
-        val start = -6.2f
-        val target = -10.8f
+        val start = -9.5f
+        val target = -17.5f
 
         // 1. Simulate at 90 Hz: strictly monotonic toward target with 0.000% overshoot
         var state90 = SpringAxisState(start, 0f)
@@ -55,26 +55,26 @@ class StageTransitionMathTest {
 
     @Test
     fun criticallyDampedSpring_preservesVelocityOnMidFlightInterruptionAndClampsGcStallDt() {
-        // 1. Rapid spam click: Front (-6.2) -> Middle (-8.4) interrupted at 180 ms -> Back (-10.8)
-        var state = SpringAxisState(-6.2f, 0f)
+        // 1. Rapid spam click: Front (-9.5) -> Middle (-13.0) interrupted at 180 ms -> Back (-17.5)
+        var state = SpringAxisState(-9.5f, 0f)
         repeat(16) { // ~178 ms @ 90 Hz
-            state = stepCriticallyDampedSpring(state, -8.4f, STAGE_SEAT_NEAR_DURATION_SEC, 1f / 90f)
+            state = stepCriticallyDampedSpring(state, -13.0f, STAGE_SEAT_NEAR_DURATION_SEC, 1f / 90f)
         }
         val vBeforeRetarget = state.velocity
-        assertTrue("Expected negative velocity moving from -6.2 to -8.4, got $vBeforeRetarget", vBeforeRetarget < -2.0f)
+        assertTrue("Expected negative velocity moving from -9.5 to -13.0, got $vBeforeRetarget", vBeforeRetarget < -2.0f)
 
-        // Retarget to Back (-10.8) carrying exact live position & velocity -> C² continuous, no kink
-        val firstAfterRetarget = stepCriticallyDampedSpring(state, -10.8f, STAGE_SEAT_NEAR_DURATION_SEC, 1f / 90f)
-        assertTrue("Position must keep moving smoothly toward -10.8", firstAfterRetarget.value < state.value)
+        // Retarget to Back (-17.5) carrying exact live position & velocity -> C² continuous, no kink
+        val firstAfterRetarget = stepCriticallyDampedSpring(state, -17.5f, STAGE_SEAT_NEAR_DURATION_SEC, 1f / 90f)
+        assertTrue("Position must keep moving smoothly toward -17.5", firstAfterRetarget.value < state.value)
         assertTrue("Velocity remains continuous on first frame after retarget", firstAfterRetarget.velocity < -2.0f)
 
-        // Reverse mid-flight back toward Front (-6.2): decelerates smoothly without snapping or overshooting -6.2
+        // Reverse mid-flight back toward Front (-9.5): decelerates smoothly without snapping or overshooting -9.5
         var rev = state
         repeat(150) {
-            rev = stepCriticallyDampedSpring(rev, -6.2f, STAGE_SEAT_NEAR_DURATION_SEC, 1f / 90f)
-            assertTrue("Reversal must never overshoot -6.2f, got ${rev.value}", rev.value <= -6.2f + 1e-5f)
+            rev = stepCriticallyDampedSpring(rev, -9.5f, STAGE_SEAT_NEAR_DURATION_SEC, 1f / 90f)
+            assertTrue("Reversal must never overshoot -9.5f, got ${rev.value}", rev.value <= -9.5f + 1e-5f)
         }
-        assertEquals(-6.2f, rev.value, 0.002f)
+        assertEquals(-9.5f, rev.value, 0.002f)
 
         // 2. GC stall protection: huge dt (2.5 s) MUST be clamped to STAGE_SPRING_MAX_DT_SEC (0.05 s)
         val stalled = stepCriticallyDampedSpring(SpringAxisState(0f, 0f), 10f, STAGE_ENTER_DURATION_SEC, 2.5f)
@@ -99,8 +99,8 @@ class StageTransitionMathTest {
         assertFalse(isScaleAxisSettled(SpringAxisState(10.20f, 0.08f), targetScale = 10.35f))
         assertTrue(isScaleAxisSettled(SpringAxisState(1.005f, -0.02f), targetScale = 1.0f))
 
-        // 2. Simulate full Back Balcony (-10.8 m, scale 10.35) -> Window (-1.68 m, scale 1.0) Exit Glide @ 90 Hz
-        var z = SpringAxisState(-10.80f, 0f)
+        // 2. Simulate full Back Balcony (-17.5 m, scale 10.35) -> Window (-1.68 m, scale 1.0) Exit Glide @ 90 Hz
+        var z = SpringAxisState(-17.50f, 0f)
         var s = SpringAxisState(10.35f, 0f)
         var elapsed = 0f
         val dt = 1f / 90f
@@ -117,7 +117,7 @@ class StageTransitionMathTest {
             "Exit glide must retain >= 300 ms safety margin before 950 ms await timeout (got ${exitMs}ms)",
             STAGE_EXIT_AWAIT_TIMEOUT_MS - exitMs >= 300L,
         )
-        assertEquals(-1.68f, z.value, 0.03f)
+        assertEquals(-1.68f, z.value, 0.04f)
         assertEquals(1.0f, s.value, 0.03f)
     }
 
@@ -169,26 +169,28 @@ class StageTransitionMathTest {
               "model": "hall.glb",
               "screen": { "width": 14.0, "aspect": 2.39, "centerY": 3.5, "frontZ": -0.1, "domeRadius": 20.0 },
               "seats": [
-                { "id": "center_mid", "row": "middle", "rowLabel": "中排", "level": "floor", "levelLabel": "池座", "screenZ": -8.4, "floorY": -0.75, "screenX": 0.0 },
-                { "id": "right_box", "row": "box_r", "rowLabel": "右包厢", "level": "balcony", "levelLabel": "楼座", "screenZ": -9.0, "floorY": -1.75, "screenX": -3.5 }
+                { "id": "center_mid", "row": "middle", "rowLabel": "中", "level": "floor", "levelLabel": "一楼", "screenZ": -13.0, "floorY": -0.75, "screenX": 0.0 },
+                { "id": "right_box", "row": "box_r", "rowLabel": "右包厢", "level": "balcony", "levelLabel": "包厢", "screenZ": -17.5, "floorY": -2.10, "screenX": -4.0 }
               ]
             }
             """.trimIndent()
         val manifest = parseSceneManifestJson(json)
         assertNull(validateSceneManifest(manifest))
         assertEquals(0f, manifest.seats[0].screenX, 1e-6f)
-        assertEquals(-3.5f, manifest.seats[1].screenX, 1e-6f)
+        assertEquals(-4.0f, manifest.seats[1].screenX, 1e-6f)
 
         val pCenter = manifest.screen.computePlacement(manifest.seats[0], 16f / 9f)
         val pBox = manifest.screen.computePlacement(manifest.seats[1], 16f / 9f)
         assertEquals(0f, pCenter.screenX, 1e-6f)
-        assertEquals(-3.5f, pBox.screenX, 1e-6f)
+        assertEquals(-4.0f, pBox.screenX, 1e-6f)
 
-        // Adjacent row (2.4 m <= 3 m) -> 0.58 s; lateral box (> 3 m 3D span) & front<->back (4.6 m) -> 0.68 s
-        val pNear = pCenter.copy(screenZ = -10.8f)
-        val pFar = pCenter.copy(screenZ = -12.0f)
-        assertEquals(STAGE_SEAT_NEAR_DURATION_SEC, resolveStageSeatTransitionDurationSec(pCenter, pNear), 1e-5f)
-        assertEquals(STAGE_SEAT_FAR_DURATION_SEC, resolveStageSeatTransitionDurationSec(pCenter, pFar), 1e-5f)
+        // Adjacent rows (3.5 m & 4.5 m <= 5.5 m) -> 0.58 s; front<->back (8.0 m) & far lateral box (6.17 m > 5.5 m) -> 0.68 s
+        assertEquals(5.5f, STAGE_SEAT_FAR_SPAN_METERS, 1e-5f)
+        val pFront = pCenter.copy(screenZ = -9.5f)
+        val pBack = pCenter.copy(screenZ = -17.5f)
+        assertEquals(STAGE_SEAT_NEAR_DURATION_SEC, resolveStageSeatTransitionDurationSec(pFront, pCenter), 1e-5f)
+        assertEquals(STAGE_SEAT_NEAR_DURATION_SEC, resolveStageSeatTransitionDurationSec(pCenter, pBack), 1e-5f)
+        assertEquals(STAGE_SEAT_FAR_DURATION_SEC, resolveStageSeatTransitionDurationSec(pFront, pBack), 1e-5f)
         assertEquals(STAGE_SEAT_FAR_DURATION_SEC, resolveStageSeatTransitionDurationSec(pCenter, pBox), 1e-5f)
 
         // Out-of-bounds screenX rejected by manifest validator

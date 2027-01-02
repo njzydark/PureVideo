@@ -184,4 +184,56 @@ class GrandCinemaDanmakuTest {
             assertTrue("Item bottom must fit inside strip height", item.topY + item.laneHeight <= stripH + 0.5f)
         }
     }
+
+    @Test
+    fun danmakuScheduler_maxLanesOneRoutesStaticTopAndBottomToCollisionFreeSingleScrollLane() {
+        val scheduler = DanmakuScheduler()
+        // Mixed simultaneous burst + staggered comments (scroll=1, top=5, bottom=4) with alignBottomUp=false
+        val items =
+            listOf(
+                Dan(at = 1_000L, mode = 1, color = 0xFFFFFF, size = 25, text = "滚动弹幕A"),
+                Dan(at = 1_020L, mode = 5, color = 0xFF0000, size = 25, text = "顶部固定防重叠B"),
+                Dan(at = 1_040L, mode = 4, color = 0x00FF00, size = 25, text = "底部固定防重叠C"),
+                Dan(at = 2_800L, mode = 5, color = 0x00FFFF, size = 25, text = "间隔后顶部固定转滚动D"),
+                Dan(at = 4_600L, mode = 4, color = 0xFFFF00, size = 25, text = "间隔后底部固定转滚动E"),
+            )
+        scheduler.setDanmakuList(items, resetActive = true)
+        val videoW = 2560f
+        val measure: (String, Float) -> Float = { text, fontPx -> text.length * fontPx * 0.9f }
+
+        // Step across live playback timestamps including both simultaneous collision and spaced spawns
+        for (t in listOf(1_050.0, 1_500.0, 2_850.0, 3_600.0, 4_650.0, 5_500.0)) {
+            scheduler.step(
+                nowMs = t,
+                videoW = videoW,
+                videoH = 120f,
+                areaRatio = 1f,
+                speed = 1f,
+                dmScale = 1f,
+                measureWidthAtFontPx = measure,
+                fontRefHeightPx = 1440f,
+                alignBottomUp = false,
+                maxLanes = 1,
+            )
+            assertTrue("TOP static track must stay empty when maxLanes == 1 (t=$t)", scheduler.activeTopItems.isEmpty())
+            assertTrue("BOTTOM static track must stay empty when maxLanes == 1 (t=$t)", scheduler.activeBottomItems.isEmpty())
+            val active = scheduler.activeScrollItems
+            assertTrue("Every item must stay strictly on lane 0 (t=$t)", active.all { it.lane == 0 })
+            // Pairwise horizontal non-overlap check on lane 0
+            val sorted = active.sortedBy { it.computeX(t, videoW) }
+            for (i in 1 until sorted.size) {
+                val leftItem = sorted[i - 1]
+                val rightItem = sorted[i]
+                val leftEnd = leftItem.computeX(t, videoW) + leftItem.widthPx
+                val rightStart = rightItem.computeX(t, videoW)
+                assertTrue(
+                    "Overlap on single scroll lane at t=$t: '${leftItem.dan.text}' ends at $leftEnd, '${rightItem.dan.text}' starts at $rightStart",
+                    rightStart >= leftEnd + 35f,
+                )
+            }
+        }
+        // Verify spaced TOP (mode=5) & BOTTOM (mode=4) comments actually spawned as SCROLL on lane 0
+        val textsAtEnd = scheduler.activeScrollItems.map { it.dan.text }
+        assertTrue("Expected spaced TOP/BOTTOM static comments to spawn as scroll items, got $textsAtEnd", textsAtEnd.contains("间隔后底部固定转滚动E"))
+    }
 }

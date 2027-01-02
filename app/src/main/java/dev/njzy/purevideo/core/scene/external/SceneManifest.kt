@@ -93,9 +93,9 @@ data class SceneScreenSpec(
 data class SceneSeatSpec(
     val id: String = "middle_floor",
     val row: String = "middle",
-    val rowLabel: String = "中排",
+    val rowLabel: String = "中",
     val level: String = "floor",
-    val levelLabel: String = "池座",
+    val levelLabel: String = "一楼",
     val screenZ: Float = -10f,
     val floorY: Float = 0f,
     val screenX: Float = 0f,
@@ -330,9 +330,17 @@ fun parseSceneManifestJson(raw: String): SceneManifest {
             SceneSeatSpec(
                 id = obj.optStr("id").ifBlank { "${row}_$level" },
                 row = row,
-                rowLabel = obj.optStr("rowLabel").ifBlank { row },
+                rowLabel =
+                    obj.optStr("rowLabel").ifBlank {
+                        when (row.lowercase(Locale.US)) {
+                            "front" -> "前"
+                            "middle" -> "中"
+                            "back" -> "后"
+                            else -> row
+                        }
+                    },
                 level = level,
-                levelLabel = obj.optStr("levelLabel").ifBlank { if (level == "balcony") "楼座" else "池座" },
+                levelLabel = obj.optStr("levelLabel").ifBlank { if (level == "balcony") "包厢" else "一楼" },
                 screenZ = obj.optFloat("screenZ", -10f),
                 floorY = obj.optFloat("floorY", 0f),
                 screenX = obj.optFloat("screenX", 0f),

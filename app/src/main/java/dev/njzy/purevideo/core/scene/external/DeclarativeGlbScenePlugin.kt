@@ -88,8 +88,8 @@ open class DeclarativeGlbScenePlugin(
                 controls +=
                     SceneControlSpec.Segmented(
                         key = PARAM_SCENE_ROW,
-                        title = "排位",
-                        sectionHeader = "座位",
+                        title = "排",
+                        sectionHeader = "排",
                         options = distinctRows,
                         defaultValue = defaultRow,
                         placement = SceneControlPlacement.BOTH,

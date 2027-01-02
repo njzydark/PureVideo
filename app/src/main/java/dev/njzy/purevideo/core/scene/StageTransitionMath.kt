@@ -16,7 +16,7 @@ const val STAGE_SPRING_MAX_DT_SEC = 0.05f
 const val STAGE_SPRING_FIRST_FRAME_DT_SEC = 1f / 90f
 const val STAGE_SEAT_NEAR_DURATION_SEC = 0.58f
 const val STAGE_SEAT_FAR_DURATION_SEC = 0.68f
-const val STAGE_SEAT_FAR_SPAN_METERS = 3.0f
+const val STAGE_SEAT_FAR_SPAN_METERS = 5.5f
 const val STAGE_ENTER_DURATION_SEC = 0.62f
 const val STAGE_EXIT_DURATION_SEC = 0.46f
 const val STAGE_EXIT_AWAIT_TIMEOUT_MS = 950L
@@ -248,8 +248,8 @@ fun computeExitSceneryAlpha(progress: Float): Float =
 
 /**
  * Selects visionOS-aligned critically damped spring duration for seat/level/box switches:
- * - Adjacent rows or floor ↔ balcony (`<= 3.0 m` 3D span): `0.58 s`
- * - Large spans (`> 3.0 m`, e.g. front ↔ back): `0.68 s`
+ * - Adjacent rows or floor ↔ balcony (`<= 5.5 m` 3D span): `0.58 s`
+ * - Large spans (`> 5.5 m`, e.g. front ↔ back 8.0 m): `0.68 s`
  */
 fun resolveStageSeatTransitionDurationSec(
     from: StageScreenPlacement,

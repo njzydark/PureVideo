@@ -834,7 +834,7 @@ internal class StageVideoBridge(
      * - Unified parallel Enter / mid-exit re-enter glide (`0.62 s`, ~720–780 ms settle): flies
      *   `mount` from the near window to the giant screen while holding scenery at `0f` until
      *   `sceneryReady == true` and then monotonically blooming additive light `0.0 -> 1.0`.
-     * - Seat / floor / box / aspect glides (`0.58 s` near, `0.68 s` > 3m): preserves real-time
+     * - Seat / floor / box / aspect glides (`0.58 s` near, `0.68 s` > 5.5m): preserves real-time
      *   velocities across rapid clicks with relative scale convergence and zero overshoot.
      */
     suspend fun glideTo(placement: StageScreenPlacement, meshWidth: Float) {
