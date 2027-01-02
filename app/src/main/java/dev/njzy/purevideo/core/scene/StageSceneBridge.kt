@@ -16,13 +16,18 @@ import kotlin.math.hypot
 import kotlin.math.sin
 
 /**
- * Horizontal Stage origin locked once when entering a Stage-owning scene (re-aligned on system
- * Recenter). Eye height is intentionally excluded so floors never tilt when the viewer nods.
+ * Stage reference origin locked on entry and Recenter:
+ * - `(x, y, z)` anchors directly at the viewer's real eye height (`y`) and horizontal center `(x, z)`
+ *   so seated/standing height changes never shift vertical screen framing and the viewer sits at
+ *   exact `0.00 m` center.
+ * - `yaw` points horizontally along `eye -> windowCenter`, keeping the giant screen and bottom
+ *   control bar strictly collinear (`0.00°`) with zero floor pitch/roll tilt.
  */
 data class StageOrigin(
     val x: Float = 0f,
     val z: Float = 0f,
     val yaw: Float = 0f,
+    val y: Float = 0f,
 )
 
 fun computeStageOrigin(x: Float, z: Float, forwardX: Float, forwardZ: Float): StageOrigin? {
@@ -34,6 +39,7 @@ fun computeStageOrigin(x: Float, z: Float, forwardX: Float, forwardZ: Float): St
 const val DEFAULT_STAGE_WINDOW_SEAT_DISTANCE_METERS = 1.8f
 const val MIN_STAGE_WINDOW_SEAT_DISTANCE_METERS = 0.8f
 const val MAX_STAGE_WINDOW_SEAT_DISTANCE_METERS = 3.5f
+const val MIN_EYE_TO_WINDOW_HORIZONTAL_DISTANCE_METERS = 0.35f
 const val STAGE_ORIGIN_SYNC_POS_THRESHOLD_METERS = 0.03f
 const val STAGE_ORIGIN_SYNC_YAW_THRESHOLD_RAD = 0.014f
 
@@ -45,6 +51,52 @@ data class WindowAlignedStageOrigin(
     val origin: StageOrigin,
     val seatDistanceMeters: Float,
 )
+
+/**
+ * Computes an eye-centered, control-bar-collinear [StageOrigin] directly from the real HMD eye
+ * pose `(eyeX, eyeY, eyeZ)` and the player `WindowContainer` center `(windowX, windowY, windowZ)`:
+ * - Anchors `(x, y, z) = (eyeX, eyeY, eyeZ)` so the viewer ALWAYS sits at exact `0.00 m` lateral
+ *   center and exact eye height regardless of couch/chair posture or window yaw skew.
+ * - Aims horizontal `yaw = atan2(-fx, -fz)` strictly along `eye -> windowCenter`, guaranteeing the
+ *   bottom control bar stays `0.00°` centered along the eye-to-screen sightline even if the
+ *   2D window itself is yawed several degrees off-axis.
+ * - Returns `null` if coordinates are non-finite or horizontal distance `< 0.35 m` (caller falls
+ *   back cleanly to [computeWindowAlignedStageOriginSample]).
+ */
+fun computeEyeToWindowStageOriginSample(
+    eyeX: Float,
+    eyeY: Float,
+    eyeZ: Float,
+    windowX: Float,
+    windowY: Float,
+    windowZ: Float,
+    minHorizontalDistanceMeters: Float = MIN_EYE_TO_WINDOW_HORIZONTAL_DISTANCE_METERS,
+    minSeatDistanceMeters: Float = MIN_STAGE_WINDOW_SEAT_DISTANCE_METERS,
+    maxSeatDistanceMeters: Float = MAX_STAGE_WINDOW_SEAT_DISTANCE_METERS,
+): WindowAlignedStageOrigin? {
+    if (
+        !eyeX.isFinite() || !eyeY.isFinite() || !eyeZ.isFinite() ||
+            !windowX.isFinite() || !windowY.isFinite() || !windowZ.isFinite()
+    ) {
+        return null
+    }
+    val dx = windowX - eyeX
+    val dz = windowZ - eyeZ
+    val horizDist = hypot(dx, dz)
+    val safeMinHoriz = minHorizontalDistanceMeters.coerceAtLeast(0.05f)
+    if (!horizDist.isFinite() || horizDist < safeMinHoriz) return null
+
+    val fx = dx / horizDist
+    val fz = dz / horizDist
+    val rawYaw = atan2(-fx, -fz)
+    val yaw = if (rawYaw == 0f) 0f else rawYaw
+    val safeMin = minSeatDistanceMeters.coerceAtLeast(0.1f)
+    val safeMax = maxSeatDistanceMeters.coerceAtLeast(safeMin)
+    return WindowAlignedStageOrigin(
+        origin = StageOrigin(x = eyeX, z = eyeZ, yaw = yaw, y = eyeY),
+        seatDistanceMeters = horizDist.coerceIn(safeMin, safeMax),
+    )
+}
 
 /**
  * Computes a horizontal [StageOrigin] collinear with the player `WindowContainer`'s real pose in
@@ -163,14 +215,15 @@ fun shouldSyncStageOrigin(
     yawThresholdRad: Float = STAGE_ORIGIN_SYNC_YAW_THRESHOLD_RAD,
 ): Boolean {
     if (
-        !current.x.isFinite() || !current.z.isFinite() || !current.yaw.isFinite() ||
-            !target.x.isFinite() || !target.z.isFinite() || !target.yaw.isFinite()
+        !current.x.isFinite() || !current.y.isFinite() || !current.z.isFinite() || !current.yaw.isFinite() ||
+            !target.x.isFinite() || !target.y.isFinite() || !target.z.isFinite() || !target.yaw.isFinite()
     ) {
         return false
     }
     val posDelta = hypot(target.x - current.x, target.z - current.z)
+    val yDelta = abs(target.y - current.y)
     val yawDelta = angularDiffRad(current.yaw, target.yaw)
-    return posDelta > posThresholdMeters || yawDelta > yawThresholdRad
+    return posDelta > posThresholdMeters || yDelta > posThresholdMeters || yawDelta > yawThresholdRad
 }
 
 /**
@@ -196,6 +249,7 @@ data class StageScreenPlacement(
     val floorY: Float,
     val ceilingY: Float,
     val domeRadius: Float = 20f,
+    val screenX: Float = 0f,
 )
 
 /**
@@ -205,6 +259,43 @@ data class StageScreenPlacement(
  */
 const val STAGE_CAPTION_MIN_Z_CLEARANCE_METERS = 0.02f
 const val STAGE_DANMAKU_CEILING_GAP_METERS = 0.05f
+const val STAGE_SINGLE_ROW_DANMAKU_MAX_DM_SCALE = 1.25f
+const val STAGE_SINGLE_ROW_DANMAKU_GAP_METERS = 0.04f
+const val STAGE_SINGLE_ROW_DANMAKU_MAX_TOP_CLEARANCE_METERS = 0.72f
+
+/**
+ * Pure JVM height (dp) for a dedicated single-row above-screen danmaku strip in fixed-screen
+ * theaters (`laneDp = safeH * (36 / 720) * clampedDmScale`, plus `12 dp` vertical breathing room
+ * so CJK glyphs, descenders, and high-contrast strokes never clip).
+ */
+fun computeSingleRowAboveDanmakuHeightDp(videoHeightDp: Float, dmScale: Float): Float {
+    val safeH = if (videoHeightDp.isFinite()) videoHeightDp.coerceAtLeast(1f) else 720f
+    val safeScale =
+        (if (dmScale.isFinite()) dmScale else 1f)
+            .coerceIn(0.65f, STAGE_SINGLE_ROW_DANMAKU_MAX_DM_SCALE)
+    val laneDp = safeH * (36f / 720f) * safeScale
+    return laneDp + 12f
+}
+
+/**
+ * Pure JVM minimum ceiling clearance (meters above the top edge of the giant screen) required to
+ * comfortably host a single-row above-screen danmaku strip with `4 cm` screen & ceiling gaps,
+ * hard-capped at [STAGE_SINGLE_ROW_DANMAKU_MAX_TOP_CLEARANCE_METERS] (`0.72 m`).
+ */
+fun computeStageAboveDanmakuMinTopClearanceMeters(
+    screenWidth: Float,
+    screenHeight: Float,
+    dmScale: Float,
+): Float {
+    val safeW = if (screenWidth.isFinite() && screenWidth > 0.1f) screenWidth else 13.24f
+    val safeH = if (screenHeight.isFinite() && screenHeight > 0.1f) screenHeight else 7.45f
+    val ratio = (safeW / safeH).coerceIn(0.4f, 4f)
+    val videoH = (minOf(1280f, 1280f * ratio) / ratio).coerceAtLeast(1f)
+    val metersPerDp = safeH / videoH
+    val rowHeightMeters = computeSingleRowAboveDanmakuHeightDp(videoH, dmScale) * metersPerDp
+    return (rowHeightMeters + 2f * STAGE_SINGLE_ROW_DANMAKU_GAP_METERS)
+        .coerceIn(0f, STAGE_SINGLE_ROW_DANMAKU_MAX_TOP_CLEARANCE_METERS)
+}
 
 /**
  * Computes physical Stage +Z offset (meters) for the caption/on-screen-danmaku `AttachmentPanel`,
@@ -241,22 +332,47 @@ fun computeStageAboveDanmakuStripLayout(
     placement: StageScreenPlacement,
     videoHeightDp: Float,
     p: Prefs,
+    singleRowOnly: Boolean = false,
 ): StageDanmakuStripLayout {
     val safeH = videoHeightDp.coerceAtLeast(1f)
     val metersPerDp = placement.screenHeight / safeH
-    val gap = STAGE_DANMAKU_CEILING_GAP_METERS
+    val gap = if (singleRowOnly) STAGE_SINGLE_ROW_DANMAKU_GAP_METERS else STAGE_DANMAKU_CEILING_GAP_METERS
     val bottom = placement.screenY + placement.screenHeight * 0.5f + gap
     val availableDp = ((placement.ceilingY - bottom - gap) / metersPerDp).coerceAtLeast(0f)
+    val desiredDp =
+        if (singleRowOnly) {
+            computeSingleRowAboveDanmakuHeightDp(safeH, p.dmScale)
+        } else {
+            computeAboveScreenDanmakuHeightDp(safeH, p.area)
+        }
     val baseAntiZFight =
         maxOf(
             STAGE_CAPTION_MIN_Z_CLEARANCE_METERS,
             ON_SCREEN_DANMAKU_ANTI_Z_FIGHT_FLOOR_DP * metersPerDp,
         )
     return StageDanmakuStripLayout(
-        heightDp = minOf(computeAboveScreenDanmakuHeightDp(safeH, p.area), availableDp),
+        heightDp = minOf(desiredDp, availableDp),
         y = bottom - placement.floorY,
         z = baseAntiZFight + resolveDanmakuZOffsetDp(p.dmDepth) * metersPerDp,
         tiltDegrees = resolveDanmakuTiltDeg(p.dmTilt),
+    )
+}
+
+/**
+ * Translates a floor-datum placement (`y = 0` at auditorium floor) into eye-relative Stage
+ * reference coordinates (`y = 0` at real HMD eye height) using [StageScenePresenter.originEyeHeightOffsetMeters].
+ */
+fun applyPresenterEyeHeightOffset(
+    placement: StageScreenPlacement,
+    originEyeHeightOffsetMeters: Float,
+): StageScreenPlacement {
+    if (!originEyeHeightOffsetMeters.isFinite() || abs(originEyeHeightOffsetMeters) < 1e-6f) {
+        return placement
+    }
+    return placement.copy(
+        screenY = placement.screenY + originEyeHeightOffsetMeters,
+        floorY = placement.floorY + originEyeHeightOffsetMeters,
+        ceilingY = placement.ceilingY + originEyeHeightOffsetMeters,
     )
 }
 
@@ -267,15 +383,48 @@ fun computeStageAboveDanmakuStripLayout(
  * and `v1.0.56` spatial gestures; the presenter supplies ONLY geometry, scenery, and lighting.
  */
 interface StageScenePresenter {
+    /**
+     * Vertical datum offset (meters) mapping this presenter's placement coordinates onto the
+     * eye-anchored `StageOrigin(x, y = eye.y, z, yaw)`:
+     * - External `.glb` halls authored with floor at `y = 0` inherit `-1.60f` so seated/standing
+     *   eye height adapts automatically;
+     * - Presenters authored directly in eye-height relative coordinates (`y = 0` at eye level,
+     *   such as `builtin.grand_cinema`) override this to `0f`.
+     */
+    val originEyeHeightOffsetMeters: Float
+        get() = -1.60f
+
+    /**
+     * When `true`, above-screen spatial danmaku (`ABOVE_SCREEN`) renders in a dedicated compact
+     * single-row slot and the presenter may gently raise its ceiling clearance to accommodate it.
+     */
+    val prefersSingleRowAboveDanmaku: Boolean
+        get() = false
+
     fun computePlacement(params: Map<String, String>, videoAspect: Float): StageScreenPlacement
 
+    fun computePlacement(
+        params: Map<String, String>,
+        videoAspect: Float,
+        aboveDanmakuDmScale: Float?,
+    ): StageScreenPlacement = computePlacement(params, videoAspect)
+
     fun transitionDurationMs(from: StageScreenPlacement, to: StageScreenPlacement): Long =
-        if (abs(to.screenZ - from.screenZ) > 3f) 440L else 340L
+        (resolveStageSeatTransitionDurationSec(from, to) * 1000f).toLong()
 
     fun transitionProgress(elapsedMs: Long, durationMs: Long): Float {
         val t = (elapsedMs.toFloat() / durationMs.coerceAtLeast(1L)).coerceIn(0f, 1f)
         return t * t * (3f - 2f * t)
     }
+
+    /**
+     * Smoothly scales theater scenery illumination (`0f..1f`) during enter/exit spatial glides so
+     * additive floor/ceiling bounce and 3D `.glb` lights bloom on entry and extinguish on exit
+     * without rebuilding meshes or floating opaque black slabs over unsealed passthrough/dimmed domes.
+     *
+     * @param opaqueBackdropSealed `true` only when the pure-black Stage dome is fully sealed and not exiting.
+     */
+    fun setSceneryVisibilityAlpha(alpha: Float, opaqueBackdropSealed: Boolean = true) {}
 
     /**
      * Builds scenery under [sceneryParent] (off-screen child of pivot) and returns a handle that
@@ -289,6 +438,14 @@ interface StageScenePresenter {
     ): AutoCloseable
 
     fun onScreenWidthChanged(screenWidthMeters: Float)
+
+    /**
+     * Updates both logical screen width and auditorium room height (`ceilingY - floorY`), e.g.
+     * during smooth critically-damped ceiling lift/lower for above-screen danmaku.
+     */
+    fun onRoomGeometryChanged(screenWidthMeters: Float, roomHeightMeters: Float) {
+        onScreenWidthChanged(screenWidthMeters)
+    }
 
     suspend fun runDynamicLightingLoop(
         ambientFieldProvider: () -> AmbientField,

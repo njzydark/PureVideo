@@ -118,6 +118,7 @@ data class CinemaSceneMetadata(
     val requiresStage: Boolean = false,
     val ownsScreenGeometry: Boolean = false,
     val supportsDynamicLighting: Boolean = false,
+    val prefersSingleRowAboveDanmaku: Boolean = false,
     val stageBackdrop: SceneStageBackdrop = SceneStageBackdrop.NONE,
     val supportsNativeSurface: Boolean = !ownsScreenGeometry,
     val sortOrder: Int = 100,

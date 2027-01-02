@@ -2,9 +2,11 @@ package dev.njzy.purevideo.core.scene
 
 import java.util.ServiceLoader
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Thread-safe registry for all spatial cinema scenes (built-in plugins + future M3 `.pvscene.zip`
+ * Thread-safe registry for all spatial cinema scenes (built-in plugins + M3 `.pvscene.zip`
  * external theaters). Resolves legacy aliases and falls back gracefully when a persisted scene ID
  * has been uninstalled or is incompatible with the active surface mode.
  */
@@ -12,20 +14,41 @@ class CinemaSceneRegistry(
     initialPlugins: List<CinemaScenePlugin> = coreBackdropPlugins(),
 ) {
     private val plugins = ConcurrentHashMap<String, CinemaScenePlugin>()
+    private val revisionCounter = AtomicLong(0L)
+    private val listeners = CopyOnWriteArrayList<() -> Unit>()
+
+    val revision: Long
+        get() = revisionCounter.get()
 
     init {
         initialPlugins.forEach { register(it) }
     }
 
+    fun addChangeListener(listener: () -> Unit) {
+        listeners.addIfAbsent(listener)
+    }
+
+    fun removeChangeListener(listener: () -> Unit) {
+        listeners.remove(listener)
+    }
+
+    private fun notifyChanged() {
+        revisionCounter.incrementAndGet()
+        listeners.forEach { runCatching { it() } }
+    }
+
     fun register(plugin: CinemaScenePlugin) {
         val canonicalId = normalizeSceneId(plugin.id)
         plugins[canonicalId] = plugin
+        notifyChanged()
     }
 
     fun unregister(sceneId: String): Boolean {
         val canonicalId = normalizeSceneId(sceneId)
         if (canonicalId == SCENE_ID_PASSTHROUGH) return false
-        return plugins.remove(canonicalId) != null
+        val removed = plugins.remove(canonicalId) != null
+        if (removed) notifyChanged()
+        return removed
     }
 
     fun find(sceneId: String?): CinemaScenePlugin? {

@@ -86,6 +86,13 @@ import dev.njzy.purevideo.core.scene.CinemaSceneRegistry
 import dev.njzy.purevideo.core.scene.ResolvedCinemaSceneState
 import dev.njzy.purevideo.core.scene.StageOrigin
 import dev.njzy.purevideo.core.scene.applySceneSelectionToPrefs
+import dev.njzy.purevideo.core.scene.director.DirectorCue
+import dev.njzy.purevideo.core.scene.director.MatchedDirectorScript
+import dev.njzy.purevideo.core.scene.director.SceneDirectorEngine
+import dev.njzy.purevideo.core.scene.director.resolveChapterTitleAt
+import dev.njzy.purevideo.core.scene.external.DeclarativeGlbScenePlugin
+import dev.njzy.purevideo.core.scene.external.SceneLightingRuntimeOverride
+import dev.njzy.purevideo.core.scene.external.SceneModelPreloadCache
 import dev.njzy.purevideo.core.scene.projectSceneFallbackPrefs
 import dev.njzy.purevideo.core.scene.resolveEffectiveSceneState
 import dev.njzy.purevideo.core.scene.updateSceneParamInPrefs
@@ -196,14 +203,33 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
             if (pluginLiveChatDefault) base.copy(dm = true) else base
         }
     )
-    // Session-local Stage scene fallback state (never mutates user's saved scene preference)
+    // Session-local Stage scene fallback & movie-director override state (never clobbers Vault user defaults)
     internal var sceneStageUnavailable by mutableStateOf(false)
     internal var sceneSceneryUnavailable by mutableStateOf(false)
     internal var sceneDynamicLightUnavailable by mutableStateOf(false)
     internal var stageOrigin: StageOrigin? = null
+    internal var directorOverrideSceneId by mutableStateOf<String?>(null)
+    internal var directorOverrideSceneParams by mutableStateOf<Map<String, String>>(emptyMap())
+    internal var directorLightingOverride by mutableStateOf<SceneLightingRuntimeOverride?>(null)
+    internal var activeDirectorMatch by mutableStateOf<MatchedDirectorScript?>(null)
+    internal var directorUserOverrode by mutableStateOf(false)
+    internal var directorEngine: SceneDirectorEngine? = null
     internal val resolvedScene: ResolvedCinemaSceneState by derivedStateOf {
+        // Touch registry revision so hot install/uninstall of `.pvscene.zip` recomposes immediately.
+        l.sceneRegistryRevision
+        val overrideId = directorOverrideSceneId
+        val inputPrefs =
+            if (!overrideId.isNullOrBlank()) {
+                var merged = applySceneSelectionToPrefs(p, overrideId, registry = CinemaSceneRegistry.default)
+                directorOverrideSceneParams.forEach { (k, v) ->
+                    merged = updateSceneParamInPrefs(merged, overrideId, k, v, registry = CinemaSceneRegistry.default)
+                }
+                merged
+            } else {
+                p
+            }
         resolveEffectiveSceneState(
-            p = p,
+            p = inputPrefs,
             registry = CinemaSceneRegistry.default,
             stageUnavailable = sceneStageUnavailable,
             sceneryUnavailable = sceneSceneryUnavailable,
@@ -215,6 +241,14 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
     }
 
     internal fun selectScene(sceneId: String, rememberedDim: Float = 0.60f) {
+        // User manual selection immediately takes sovereignty over automatic director switches for this session.
+        if (directorEngine != null) {
+            directorEngine?.onUserManualSceneChange()
+            directorUserOverrode = true
+        }
+        directorOverrideSceneId = null
+        directorOverrideSceneParams = emptyMap()
+        directorLightingOverride = null
         val nextPlugin = CinemaSceneRegistry.default.resolveOrFallback(sceneId, nativeSurface = p.native)
         if (!nextPlugin.metadata.ownsScreenGeometry) {
             stageOrigin = null
@@ -234,15 +268,59 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
 
     internal fun updateSceneParam(sceneId: String, key: String, value: String) {
         sceneDynamicLightUnavailable = false
-        p =
-            updateSceneParamInPrefs(
-                p = p,
-                sceneId = sceneId,
-                key = key,
-                value = value,
-                registry = CinemaSceneRegistry.default,
-            )
+        if (directorOverrideSceneId == sceneId) {
+            val next = LinkedHashMap(directorOverrideSceneParams)
+            next[key] = value
+            directorOverrideSceneParams = next
+        } else {
+            p =
+                updateSceneParamInPrefs(
+                    p = p,
+                    sceneId = sceneId,
+                    key = key,
+                    value = value,
+                    registry = CinemaSceneRegistry.default,
+                )
+        }
         touch()
+    }
+
+    internal fun applyDirectorCue(cue: DirectorCue) {
+        val nextPlugin = CinemaSceneRegistry.default.find(cue.canonicalSceneId) ?: return
+        if (p.native && !nextPlugin.metadata.supportsNativeSurface) return
+        if (!nextPlugin.metadata.ownsScreenGeometry) {
+            stageOrigin = null
+        }
+        sceneStageUnavailable = false
+        sceneSceneryUnavailable = false
+        sceneDynamicLightUnavailable = false
+        directorOverrideSceneId = nextPlugin.id
+        directorOverrideSceneParams = cue.effectiveSceneParams()
+        directorLightingOverride =
+            cue.lighting?.let {
+                SceneLightingRuntimeOverride(
+                    gainMultiplier = it.gain ?: 1f,
+                    tintHex = it.tintHex,
+                )
+            }
+        flashShortcutHud("导演轨 · ${nextPlugin.metadata.title}")
+    }
+
+    internal fun setSceneDirectorEnabled(enabled: Boolean) {
+        p = p.copy(sceneDirectorEnabled = enabled)
+        l.updateSceneDirectorEnabled(enabled)
+        directorEngine?.setEnabled(enabled)
+        if (!enabled) {
+            directorOverrideSceneId = null
+            directorOverrideSceneParams = emptyMap()
+            directorLightingOverride = null
+        }
+    }
+
+    internal fun resumeSceneDirectorAuto() {
+        directorUserOverrode = false
+        directorEngine?.resumeAutoControl()
+        flashShortcutHud("已恢复导演轨自动切厅")
     }
     var autoStereo by mutableStateOf(
         detectStereoOnOpen(
@@ -1281,6 +1359,23 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
     var gestureHudState by mutableStateOf<SpatialGestureHudState>(SpatialGestureHudState.Hidden)
     var gestureTempSpeed by mutableStateOf<Float?>(null)
     var gestureTickSignal by mutableIntStateOf(0)
+    var dismissedSkipIds by mutableStateOf<Set<String>>(emptySet())
+    internal var screenOverlayHudState by mutableStateOf(ScreenOverlayHudState())
+
+    fun triggerSkipSegment(segment: SkipSegment) {
+        dismissedSkipIds = dismissedSkipIds + segment.id
+        val skipAutoNext = autoNextCandidate
+        if (
+            shouldSkipOutroAdvanceToNextEpisode(
+                segment = segment,
+                hasAutoNextCandidate = skipAutoNext != null,
+            ) && skipAutoNext != null
+        ) {
+            playAutoNext(skipAutoNext)
+        } else {
+            seek(segment.targetMs, summonControls = false)
+        }
+    }
     private var lastGestureDxDp = 0f
     private var lastGestureUpwardDp = 0f
 
@@ -3618,8 +3713,8 @@ class Session(val l: Library, initialTarget: PlaybackTarget) {
                 onError = { msg ->
                     handleRecoverableError(msg)
                 },
-                initialFeatherNorm = mvcFeatherNorm(p),
-                initialCornerNorm = cornerNormForLevel(p.corner),
+                initialFeatherNorm = resolveEffectiveScreenFrameStyle(p, resolvedScene.ownsScreenGeometry).mvcFeatherNorm,
+                initialCornerNorm = resolveEffectiveScreenFrameStyle(p, resolvedScene.ownsScreenGeometry).cornerNorm,
                 initialAutoCrop = isAutoCropEnabledForMode(p, isMvc3d = true) && p.aspect == 0,
                 initialManualCropTop = computeManualVerticalCrop(ratio, p.aspect, p.mode),
                 initialManualCropBottom = computeManualVerticalCrop(ratio, p.aspect, p.mode),
@@ -3925,8 +4020,9 @@ fun Cinema(l: Library, t: PlaybackTarget) {
         }
     }
     LaunchedEffect(a.mvc, p.swap) { a.mvc?.setSwapEyes(p.swap) }
-    LaunchedEffect(a.mvc, p.feather, p.corner) {
-        a.mvc?.setEdgeFeather(mvcFeatherNorm(p), cornerNormForLevel(p.corner))
+    LaunchedEffect(a.mvc, p.feather, p.corner, activeScene.ownsScreenGeometry) {
+        val mvcFrameStyle = resolveEffectiveScreenFrameStyle(p, activeScene.ownsScreenGeometry)
+        a.mvc?.setEdgeFeather(mvcFrameStyle.mvcFeatherNorm, mvcFrameStyle.cornerNorm)
     }
     val manualCropFrac = computeManualVerticalCrop(a.ratio, p.aspect, p.mode)
     val autoCropActive = isAutoCropEnabledForMode(p, a.isMvc3d)
@@ -4592,7 +4688,7 @@ fun Cinema(l: Library, t: PlaybackTarget) {
             allow2dAutoCrop = true,
             aiStereoSeekEpoch = a.aiStereoSeekEpoch,
             resolvedScene = activeScene,
-            stageSceneSession = a.takeIf { activeScene.ownsScreenGeometry },
+            stageSceneSession = a.takeIf { activeScene.ownsScreenGeometry || CinemaSceneHost.isHoldingStage(a) },
             onDetectedBars = { leftF, topF, rightF, botF ->
                 if (isAutoCropEnabledForMode(a.p, a.isMvc3d) && a.p.aspect == 0) {
                     if (
@@ -4727,7 +4823,9 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                 }
             }
         }
-        var dismissedSkipIds by remember(a.t.key, a.t.session) { mutableStateOf<Set<String>>(emptySet()) }
+        LaunchedEffect(a.t.key, a.t.session) {
+            a.dismissedSkipIds = emptySet()
+        }
         val visibleSkipSeg by
             remember(a, a.t.key, a.t.session, activeChapters, activeMediaSegments) {
                 derivedStateOf {
@@ -4743,7 +4841,7 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                             chapters = activeChapters,
                             mediaSegments = activeMediaSegments,
                             communitySegments = communitySkipSegments,
-                        )?.takeIf { it.id !in dismissedSkipIds }
+                        )?.takeIf { it.id !in a.dismissedSkipIds }
                     } else null
                 }
             }
@@ -4766,6 +4864,85 @@ fun Cinema(l: Library, t: PlaybackTarget) {
         LaunchedEffect(a.t.key, a.t.session, nextEpisodeExternalIds, shouldPrefetchNextSkip) {
             if (shouldPrefetchNextSkip && nextEpisodeExternalIds != null) {
                 fetchCommunitySkipSegments(nextEpisodeExternalIds)
+            }
+        }
+
+        // Movie & timeline dynamic scene director (`.pvdirector.json`):
+        // Matches IMDb > TMDB > Title, preloads next `.glb` at T-15s, debounces scrubbing by 600ms,
+        // honors user manual scene override, and degrades gracefully if a referenced scene is missing.
+        LaunchedEffect(a.t.key, a.t.session, activeExternalIds, a.t.isLive, a.l.installedDirectors) {
+            if (a.t.isLive) {
+                a.activeDirectorMatch = null
+                a.directorEngine = null
+                a.directorOverrideSceneId = null
+                a.directorOverrideSceneParams = emptyMap()
+                a.directorLightingOverride = null
+                return@LaunchedEffect
+            }
+            val matched = a.l.sceneDirectors.findBestMatch(activeExternalIds, a.t.item.name)
+            a.activeDirectorMatch = matched
+            a.directorUserOverrode = false
+            a.directorEngine =
+                matched?.let {
+                    SceneDirectorEngine(
+                        script = it.spec,
+                        initialEnabled = a.p.sceneDirectorEnabled,
+                    )
+                }
+            if (matched == null) {
+                a.directorOverrideSceneId = null
+                a.directorOverrideSceneParams = emptyMap()
+                a.directorLightingOverride = null
+            }
+        }
+
+        LaunchedEffect(
+            a.t.key,
+            a.t.session,
+            a.activeDirectorMatch,
+            a.p.sceneDirectorEnabled,
+            a.directorUserOverrode,
+            a.l.sceneRegistryRevision,
+            a.p.native,
+        ) {
+            val engine = a.directorEngine ?: return@LaunchedEffect
+            engine.setEnabled(a.p.sceneDirectorEnabled)
+            if (!a.p.sceneDirectorEnabled || a.directorUserOverrode || a.t.isLive) return@LaunchedEffect
+            while (true) {
+                if (a.error.isEmpty() && !a.loading) {
+                    val isScrubbing =
+                        a.timeline.candidate != null ||
+                            a.gesturePhase == SpatialGesturePhase.HORIZONTAL_SCRUB
+                    val chapterTitle = resolveChapterTitleAt(activeChapters, a.time)
+                    val installedSceneIds =
+                        CinemaSceneRegistry.default
+                            .listForSurface(a.p.native)
+                            .map { it.id }
+                            .toSet()
+                    val eval =
+                        engine.evaluate(
+                            positionMs = a.time,
+                            chapterTitle = chapterTitle,
+                            nowMs = elapsedRealtime(),
+                            isScrubbing = isScrubbing,
+                            installedSceneIds = installedSceneIds,
+                        )
+                    eval.preloadSceneId?.let { nextId ->
+                        val plugin = CinemaSceneRegistry.default.find(nextId) as? DeclarativeGlbScenePlugin
+                        if (plugin != null) {
+                            launch(Dispatchers.IO) {
+                                SceneModelPreloadCache.preload(plugin.id, plugin.modelSource)
+                            }
+                        }
+                    }
+                    eval.missingSceneId?.let { missingId ->
+                        a.flashShortcutHud("导演轨所需影厅 ($missingId) 未安装，已保持当前影厅")
+                    }
+                    eval.switchToCue?.let { cue ->
+                        a.applyDirectorCue(cue)
+                    }
+                }
+                delay(200L)
             }
         }
 
@@ -4797,63 +4974,6 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                 label = "onScreenDanmakuGestureDim",
             )
 
-        Box(
-            Modifier.align(Alignment.Center)
-                .size(fittedRect.width.dp, fittedRect.height.dp)
-                .clipToBounds()
-        ) {
-            if (CinemaSceneHost.useWindowCaptions(a)) {
-                Captions(
-                    a = a,
-                    videoW = fittedRect.width.dp,
-                    videoH = fittedRect.height.dp,
-                    cropTopFrac = effectiveCropTop,
-                    cropBottomFrac = effectiveCropBottom,
-                    danmakuAlphaMultiplier = onScreenDanmakuAlphaMult,
-                )
-            }
-            val renderToast = activeToastSpec
-            if (renderToast != null && toastAlpha > 0.01f) {
-                CinemaActivationToast(
-                    hdrKind = renderToast.hdrKind,
-                    hasAtmos = renderToast.hasAtmos,
-                    isMvc3d = renderToast.isMvc3d,
-                    modifier =
-                        Modifier.align(Alignment.TopEnd)
-                            .padding(top = 22.dp, end = 26.dp)
-                            .zOffset { 14.dp.toPx() }
-                            .graphicsLayer { alpha = toastAlpha },
-                )
-            }
-            val activeSkipSeg = visibleSkipSeg
-            if (activeSkipSeg != null) {
-                Box(
-                    Modifier.align(Alignment.BottomEnd)
-                        .padding(end = 16.dp, bottom = 16.dp)
-                        .zOffset { 16.dp.toPx() }
-                        .padding(10.dp)
-                ) {
-                    Pill(
-                        name = activeSkipSeg.label,
-                        icon = PVIcons.SkipNext,
-                        compact = true,
-                    ) {
-                        dismissedSkipIds = dismissedSkipIds + activeSkipSeg.id
-                        val skipAutoNext = a.autoNextCandidate
-                        if (
-                            shouldSkipOutroAdvanceToNextEpisode(
-                                segment = activeSkipSeg,
-                                hasAutoNextCandidate = skipAutoNext != null,
-                            ) && skipAutoNext != null
-                        ) {
-                            a.playAutoNext(skipAutoNext)
-                        } else {
-                            a.seek(activeSkipSeg.targetMs, summonControls = false)
-                        }
-                    }
-                }
-            }
-        }
         val liveHudLabel =
             formatBufferingHudLabel(
                 kind = a.bufferingHudKind,
@@ -4876,16 +4996,6 @@ fun Cinema(l: Library, t: PlaybackTarget) {
                     ),
                 label = "bufferingHudAlpha",
             )
-        if (bufferingHudAlpha > 0.01f) {
-            ObsidianBufferingCapsule(
-                label = liveHudLabel.ifBlank { lastVisibleHudLabel },
-                frosted = true,
-                modifier =
-                    Modifier.align(Alignment.Center)
-                        .zOffset { 16.dp.toPx() }
-                        .graphicsLayer { alpha = bufferingHudAlpha },
-            )
-        }
         val bottomBarVisuallyOpen =
             (a.visible && !a.barIdle) ||
                 hasBlockingPlayerDrawer(a.panel, a.leftPanel, a.isPersistentDualWings) ||
@@ -4911,59 +5021,45 @@ fun Cinema(l: Library, t: PlaybackTarget) {
         val suppressCenterShortcutHud =
             effectiveGestureHudState !is SpatialGestureHudState.Hidden &&
                 preferredGestureHudPos == GestureHudPosition.CENTER_SCREEN
-        if (a.skip != 0L) {
-            ObsidianSkipCapsule(
-                text = (if (a.skip > 0) "+" else "") + "${a.skip / 1000}s",
-                frosted = true,
-                modifier = Modifier.align(Alignment.Center).zOffset { 14.dp.toPx() },
+        val nextScreenOverlayHudState =
+            ScreenOverlayHudState(
+                toastSpec = activeToastSpec,
+                toastAlpha = toastAlpha,
+                skipSegment = visibleSkipSeg,
+                bufferingAlpha = bufferingHudAlpha,
+                bufferingLabel = liveHudLabel.ifBlank { lastVisibleHudLabel },
+                skipDeltaMs = a.skip,
+                shortcutHudText = a.shortcutHudText,
+                suppressCenterShortcutHud = suppressCenterShortcutHud,
+                autoNextCountdownSec = if (a.error.isEmpty()) a.autoNextCountdownSec else 0,
+                autoNextCandidate = if (a.error.isEmpty()) a.autoNextCandidate else null,
+                onScreenDanmakuAlphaMult = onScreenDanmakuAlphaMult,
             )
-        } else if (a.shortcutHudText.isNotEmpty() && !suppressCenterShortcutHud) {
-            ObsidianSkipCapsule(
-                text = a.shortcutHudText,
-                frosted = true,
-                modifier = Modifier.align(Alignment.Center).zOffset { 14.dp.toPx() },
-            )
+        SideEffect {
+            if (a.screenOverlayHudState != nextScreenOverlayHudState) {
+                a.screenOverlayHudState = nextScreenOverlayHudState
+            }
         }
-        val autoNextCard = a.autoNextCandidate
-        if (a.autoNextCountdownSec > 0 && autoNextCard != null && a.error.isEmpty()) {
-            Box(
-                Modifier.align(Alignment.BottomEnd)
-                    .padding(end = 28.dp, bottom = 28.dp)
-                    .zOffset { 18.dp.toPx() }
-                    .frostedGlassIsland(RoundedCornerShape(20.dp), PVColors.navIslandGradient)
-                    .padding(horizontal = 18.dp, vertical = 14.dp)
-            ) {
-                Column(
-                    modifier = Modifier.widthIn(min = 240.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    PVText(
-                        "${autoNextCard.countdownTitlePrefix} · ${a.autoNextCountdownSec}s",
-                        style = PicoTheme.typography.labelMedium.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
-                        color = PVColors.accent,
-                    )
-                    PVText(
-                        listOf(autoNextCard.entry.subtitle, autoNextCard.entry.name)
-                            .filter { it.isNotBlank() }
-                            .joinToString(" · "),
-                        style = PicoTheme.typography.titleSmall.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
-                        color = Color.White,
-                        maxLines = 1,
-                        modifier = Modifier.widthIn(max = 360.dp),
-                    )
-                    Row(
-                        modifier = Modifier.align(Alignment.End),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Pill("取消", compact = true) {
-                            a.dismissAutoNext()
-                        }
-                        Pill("立即播放", icons.PlayArrow, white = true, compact = true) {
-                            a.playAutoNext(autoNextCard)
-                        }
-                    }
-                }
+
+        Box(
+            Modifier.align(Alignment.Center)
+                .size(fittedRect.width.dp, fittedRect.height.dp)
+                .clipToBounds()
+        ) {
+            if (CinemaSceneHost.useWindowCaptions(a)) {
+                Captions(
+                    a = a,
+                    videoW = fittedRect.width.dp,
+                    videoH = fittedRect.height.dp,
+                    cropTopFrac = effectiveCropTop,
+                    cropBottomFrac = effectiveCropBottom,
+                    danmakuAlphaMultiplier = onScreenDanmakuAlphaMult,
+                )
+                ScreenInteriorHudOverlays(
+                    a = a,
+                    state = nextScreenOverlayHudState,
+                    inStagePanel = false,
+                )
             }
         }
         if (a.visible || hasBlockingPlayerDrawer(a.panel, a.leftPanel, a.isPersistentDualWings)) {
@@ -5155,7 +5251,11 @@ fun Cinema(l: Library, t: PlaybackTarget) {
 }
 
 @Composable
-internal fun AboveScreenDanmaku(a: Session, videoHeightDp: Float) {
+internal fun AboveScreenDanmaku(
+    a: Session,
+    videoHeightDp: Float,
+    singleRowOnly: Boolean = false,
+) {
     BiliDanmakuOverlay(
         a = a,
         areaRatioOverride = 1f,
@@ -5164,6 +5264,10 @@ internal fun AboveScreenDanmaku(a: Session, videoHeightDp: Float) {
         alignBottomUp = true,
         highContrastFloating = true,
         edgeFadeFraction = 0.09f,
+        maxLanes = if (singleRowOnly) 1 else null,
+        dmScaleCap =
+            if (singleRowOnly) dev.njzy.purevideo.core.scene.STAGE_SINGLE_ROW_DANMAKU_MAX_DM_SCALE
+            else null,
     )
 }
 
@@ -5304,5 +5408,145 @@ fun Captions(
             applyInternalZOffset = !inStagePanel,
             alphaMultiplier = danmakuAlphaMultiplier,
         )
+    }
+}
+
+/**
+ * Immutable snapshot of all screen-interior HUD overlays (activation badges, skip-intro/outro pill,
+ * buffering capsule, seek/shortcut toast, auto-next countdown card) shared cleanly between
+ * near-window `Box(fittedRect)` in Passthrough/Dimmed/Pure Black and the 1:1 Stage `AttachmentPanel`
+ * in 3D Stage theaters so overlays stay locked to the actual movie screen across all 6 seats.
+ */
+internal data class ScreenOverlayHudState(
+    val toastSpec: PlaybackActivationToast? = null,
+    val toastAlpha: Float = 0f,
+    val skipSegment: SkipSegment? = null,
+    val bufferingAlpha: Float = 0f,
+    val bufferingLabel: String = "",
+    val skipDeltaMs: Long = 0L,
+    val shortcutHudText: String = "",
+    val suppressCenterShortcutHud: Boolean = false,
+    val autoNextCountdownSec: Int = 0,
+    val autoNextCandidate: AutoNextCandidate? = null,
+    val onScreenDanmakuAlphaMult: Float = 1f,
+) {
+    val hasAnyVisibleOverlay: Boolean
+        get() =
+            (toastSpec != null && toastAlpha > 0.01f) ||
+                skipSegment != null ||
+                bufferingAlpha > 0.01f ||
+                skipDeltaMs != 0L ||
+                (shortcutHudText.isNotEmpty() && !suppressCenterShortcutHud) ||
+                (autoNextCountdownSec > 0 && autoNextCandidate != null)
+}
+
+@Composable
+internal fun ScreenInteriorHudOverlays(
+    a: Session,
+    state: ScreenOverlayHudState,
+    inStagePanel: Boolean,
+) {
+    val toastZDp = if (inStagePanel) 1.5f else 14f
+    val bufferingZDp = if (inStagePanel) 1.5f else 16f
+    val skipCapsuleZDp = if (inStagePanel) 1.5f else 14f
+    val skipPillZDp = if (inStagePanel) 1.5f else 16f
+    val autoNextZDp = if (inStagePanel) 1.5f else 18f
+
+    Box(Modifier.fillMaxSize()) {
+        val renderToast = state.toastSpec
+        if (renderToast != null && state.toastAlpha > 0.01f) {
+            CinemaActivationToast(
+                hdrKind = renderToast.hdrKind,
+                hasAtmos = renderToast.hasAtmos,
+                isMvc3d = renderToast.isMvc3d,
+                modifier =
+                    Modifier.align(Alignment.TopEnd)
+                        .padding(top = 22.dp, end = 26.dp)
+                        .zOffset { toastZDp.dp.toPx() }
+                        .graphicsLayer { alpha = state.toastAlpha },
+            )
+        }
+        val activeSkipSeg = state.skipSegment
+        if (activeSkipSeg != null) {
+            Box(
+                Modifier.align(Alignment.BottomEnd)
+                    .padding(end = 16.dp, bottom = 16.dp)
+                    .zOffset { skipPillZDp.dp.toPx() }
+                    .padding(10.dp)
+            ) {
+                Pill(
+                    name = activeSkipSeg.label,
+                    icon = PVIcons.SkipNext,
+                    compact = true,
+                ) {
+                    a.triggerSkipSegment(activeSkipSeg)
+                }
+            }
+        }
+        if (state.bufferingAlpha > 0.01f) {
+            ObsidianBufferingCapsule(
+                label = state.bufferingLabel,
+                frosted = true,
+                modifier =
+                    Modifier.align(Alignment.Center)
+                        .zOffset { bufferingZDp.dp.toPx() }
+                        .graphicsLayer { alpha = state.bufferingAlpha },
+            )
+        }
+        if (state.skipDeltaMs != 0L) {
+            ObsidianSkipCapsule(
+                text = (if (state.skipDeltaMs > 0) "+" else "") + "${state.skipDeltaMs / 1000}s",
+                frosted = true,
+                modifier = Modifier.align(Alignment.Center).zOffset { skipCapsuleZDp.dp.toPx() },
+            )
+        } else if (state.shortcutHudText.isNotEmpty() && !state.suppressCenterShortcutHud) {
+            ObsidianSkipCapsule(
+                text = state.shortcutHudText,
+                frosted = true,
+                modifier = Modifier.align(Alignment.Center).zOffset { skipCapsuleZDp.dp.toPx() },
+            )
+        }
+        val autoNextCard = state.autoNextCandidate
+        if (state.autoNextCountdownSec > 0 && autoNextCard != null) {
+            Box(
+                Modifier.align(Alignment.BottomEnd)
+                    .padding(end = 28.dp, bottom = 28.dp)
+                    .zOffset { autoNextZDp.dp.toPx() }
+                    .frostedGlassIsland(RoundedCornerShape(20.dp), PVColors.navIslandGradient)
+                    .padding(horizontal = 18.dp, vertical = 14.dp)
+            ) {
+                Column(
+                    modifier = Modifier.widthIn(min = 240.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    PVText(
+                        "${autoNextCard.countdownTitlePrefix} · ${state.autoNextCountdownSec}s",
+                        style = PicoTheme.typography.labelMedium.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+                        color = PVColors.accent,
+                    )
+                    PVText(
+                        listOf(autoNextCard.entry.subtitle, autoNextCard.entry.name)
+                            .filter { it.isNotBlank() }
+                            .joinToString(" · "),
+                        style = PicoTheme.typography.titleSmall.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+                        color = Color.White,
+                        maxLines = 1,
+                        modifier = Modifier.widthIn(max = 360.dp),
+                    )
+                    Row(
+                        modifier = Modifier.align(Alignment.End),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Pill("取消", compact = true) {
+                            a.dismissAutoNext()
+                        }
+                        Pill("立即播放", icons.PlayArrow, white = true, compact = true) {
+                            a.playAutoNext(autoNextCard)
+                        }
+                    }
+                }
+            }
+        }
     }
 }

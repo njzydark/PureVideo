@@ -6,12 +6,14 @@ import dev.njzy.purevideo.core.scene.CinemaSceneMetadata
 import dev.njzy.purevideo.core.scene.CinemaScenePlugin
 import dev.njzy.purevideo.core.scene.PARAM_SHOW_HANDS
 import dev.njzy.purevideo.core.scene.SCENE_ID_GRAND_CINEMA
+import dev.njzy.purevideo.core.scene.SCENE_LIGHT_LOOP_INTERVAL_MS
 import dev.njzy.purevideo.core.scene.SceneControlPlacement
 import dev.njzy.purevideo.core.scene.SceneControlSpec
 import dev.njzy.purevideo.core.scene.SceneIconKey
 import dev.njzy.purevideo.core.scene.SceneStageBackdrop
 import dev.njzy.purevideo.core.scene.StageScenePresenter
 import dev.njzy.purevideo.core.scene.StageScreenPlacement
+import dev.njzy.purevideo.core.scene.computeStageAboveDanmakuMinTopClearanceMeters
 import dev.njzy.purevideo.core.scene.sceneBool
 import dev.njzy.purevideo.ui.AmbientField
 import kotlinx.coroutines.Dispatchers
@@ -39,6 +41,7 @@ class GrandCinemaScenePlugin : CinemaScenePlugin {
             requiresStage = true,
             ownsScreenGeometry = true,
             supportsDynamicLighting = true,
+            prefersSingleRowAboveDanmaku = true,
             stageBackdrop = SceneStageBackdrop.PURE_BLACK_SEAL,
             supportsNativeSurface = false,
             sortOrder = 30,
@@ -61,8 +64,8 @@ class GrandCinemaScenePlugin : CinemaScenePlugin {
                     ),
                     SceneControlSpec.Segmented(
                         key = PARAM_GRAND_CINEMA_ROW,
-                        title = "排位",
-                        sectionHeader = "座位",
+                        title = "排",
+                        sectionHeader = "排",
                         options =
                             GrandCinemaSeat.entries.map {
                                 SceneControlSpec.Segmented.Option(it.paramValue, it.label)
@@ -113,14 +116,38 @@ class GrandCinemaScenePlugin : CinemaScenePlugin {
 }
 
 internal class GrandCinemaStagePresenter : StageScenePresenter {
+    override val originEyeHeightOffsetMeters: Float = 0f
+    override val prefersSingleRowAboveDanmaku: Boolean = true
+
     @Volatile private var activeSurfaces: GrandCinemaSurfaces? = null
+    @Volatile private var visibilityAlpha: Float = 1f
+    @Volatile private var opaqueBackdropSealed: Boolean = true
     private var lastGeometry: GrandCinemaRoomGeometry =
         grandCinemaRoom(GrandCinemaSeat.MIDDLE, 16f / 9f, GrandCinemaLevel.FLOOR)
 
-    override fun computePlacement(params: Map<String, String>, videoAspect: Float): StageScreenPlacement {
+    override fun computePlacement(params: Map<String, String>, videoAspect: Float): StageScreenPlacement =
+        computePlacement(params, videoAspect, aboveDanmakuDmScale = null)
+
+    override fun computePlacement(
+        params: Map<String, String>,
+        videoAspect: Float,
+        aboveDanmakuDmScale: Float?,
+    ): StageScreenPlacement {
         val seat = GrandCinemaSeat.fromParam(params[PARAM_GRAND_CINEMA_ROW])
         val level = GrandCinemaLevel.fromParam(params[PARAM_GRAND_CINEMA_LEVEL])
-        val geometry = grandCinemaRoom(seat, videoAspect, level)
+        val base = grandCinemaRoom(seat, videoAspect, level)
+        val geometry =
+            if (aboveDanmakuDmScale != null) {
+                val minTop =
+                    computeStageAboveDanmakuMinTopClearanceMeters(
+                        screenWidth = base.screenWidth,
+                        screenHeight = base.screenHeight,
+                        dmScale = aboveDanmakuDmScale,
+                    )
+                grandCinemaRoom(seat, videoAspect, level, minTopClearance = minTop)
+            } else {
+                base
+            }
         lastGeometry = geometry
         return geometry.toStagePlacement()
     }
@@ -137,27 +164,45 @@ internal class GrandCinemaStagePresenter : StageScenePresenter {
         val seat = GrandCinemaSeat.fromParam(params[PARAM_GRAND_CINEMA_ROW])
         val level = GrandCinemaLevel.fromParam(params[PARAM_GRAND_CINEMA_LEVEL])
         val aspect = if (placement.screenHeight > 0f) placement.screenWidth / placement.screenHeight else 16f / 9f
-        val geometry = grandCinemaRoom(seat, aspect, level)
+        val requestedTopClearance =
+            (placement.ceilingY - placement.screenY - placement.screenHeight * 0.5f)
+                .takeIf { it.isFinite() && it > CINEMA_TOP_CLEARANCE }
+                ?: CINEMA_TOP_CLEARANCE
+        val geometry = grandCinemaRoom(seat, aspect, level, minTopClearance = requestedTopClearance)
         lastGeometry = geometry
 
-        val (floor, ceiling) =
+        val (floorBitmaps, ceilingBitmaps, sideWingBitmap) =
             withContext(Dispatchers.Default) {
-                GrandCinemaTextures.surface(ceiling = false, dynamic = dynamicLighting) to
-                    GrandCinemaTextures.surface(ceiling = true, dynamic = dynamicLighting)
+                val floors =
+                    if (dynamicLighting) GrandCinemaTextures.dynamicStrips(ceiling = false)
+                    else listOf(GrandCinemaTextures.surface(ceiling = false, dynamic = false, geometry = geometry))
+                val ceilings =
+                    if (dynamicLighting) GrandCinemaTextures.dynamicStrips(ceiling = true)
+                    else listOf(GrandCinemaTextures.surface(ceiling = true, dynamic = false, geometry = geometry))
+                Triple(floors, ceilings, GrandCinemaTextures.sideWingMask())
             }
         val surfaces = GrandCinemaSurfaces()
         try {
-            surfaces.mount(sceneryParent, geometry, floor, ceiling, dynamicLighting)
-            surfaces.matchWidth(geometry.screenWidth)
+            surfaces.mount(
+                parent = sceneryParent,
+                geometry = geometry,
+                floorBitmaps = floorBitmaps,
+                ceilingBitmaps = ceilingBitmaps,
+                sideWingBitmap = sideWingBitmap,
+                dynamic = dynamicLighting,
+            )
+            surfaces.matchGeometry(geometry.screenWidth, geometry.ceilingY - geometry.floorY)
             if (dynamicLighting) {
                 surfaces.setLight(GrandCinemaLightFilter.idle)
             }
+            surfaces.setVisibilityAlpha(visibilityAlpha, opaqueBackdropSealed)
         } catch (error: Exception) {
             surfaces.close()
             throw error
         } finally {
-            floor.recycle()
-            ceiling.recycle()
+            floorBitmaps.forEach { it.recycle() }
+            ceilingBitmaps.forEach { it.recycle() }
+            sideWingBitmap.recycle()
         }
         activeSurfaces = surfaces
         return AutoCloseable {
@@ -167,7 +212,18 @@ internal class GrandCinemaStagePresenter : StageScenePresenter {
     }
 
     override fun onScreenWidthChanged(screenWidthMeters: Float) {
-        activeSurfaces?.matchWidth(screenWidthMeters)
+        activeSurfaces?.matchGeometry(screenWidthMeters, lastGeometry.ceilingY - lastGeometry.floorY)
+    }
+
+    override fun onRoomGeometryChanged(screenWidthMeters: Float, roomHeightMeters: Float) {
+        activeSurfaces?.matchGeometry(screenWidthMeters, roomHeightMeters)
+    }
+
+    override fun setSceneryVisibilityAlpha(alpha: Float, opaqueBackdropSealed: Boolean) {
+        val clamped = if (alpha.isFinite()) alpha.coerceIn(0f, 1f) else 1f
+        visibilityAlpha = clamped
+        this.opaqueBackdropSealed = opaqueBackdropSealed
+        activeSurfaces?.setVisibilityAlpha(clamped, opaqueBackdropSealed)
     }
 
     override suspend fun runDynamicLightingLoop(
@@ -188,7 +244,7 @@ internal class GrandCinemaStagePresenter : StageScenePresenter {
             if (next != null) {
                 activeSurfaces?.setLight(next)
             }
-            delay(40L)
+            delay(SCENE_LIGHT_LOOP_INTERVAL_MS)
         }
     }
 

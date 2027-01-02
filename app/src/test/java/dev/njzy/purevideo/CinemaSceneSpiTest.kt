@@ -46,12 +46,12 @@ class CinemaSceneSpiTest {
                             ),
                             SceneControlSpec.Segmented(
                                 key = "seat",
-                                title = "座位",
+                                title = "排",
                                 options =
                                     listOf(
-                                        SceneControlSpec.Segmented.Option("front", "前排"),
-                                        SceneControlSpec.Segmented.Option("mid", "中排"),
-                                        SceneControlSpec.Segmented.Option("back", "后排"),
+                                        SceneControlSpec.Segmented.Option("front", "前"),
+                                        SceneControlSpec.Segmented.Option("mid", "中"),
+                                        SceneControlSpec.Segmented.Option("back", "后"),
                                     ),
                                 defaultValue = "mid",
                             ),
@@ -640,7 +640,73 @@ class CinemaSceneSpiTest {
         assertTrue(shouldSyncStageOrigin(base, StageOrigin(x = 0.24f, z = -0.3f, yaw = base.yaw)))
         // Yaw exceeds 0.014 rad across ±π wrap -> MUST trigger sync
         assertTrue(shouldSyncStageOrigin(base, StageOrigin(x = base.x, z = base.z, yaw = -pi + 0.02f)))
+        // Eye height Y exceeds 3 cm -> MUST trigger sync; inside 3 cm -> NO sync
+        assertFalse(shouldSyncStageOrigin(base.copy(y = 1.30f), base.copy(y = 1.32f)))
+        assertTrue(shouldSyncStageOrigin(base.copy(y = 1.30f), base.copy(y = 1.35f)))
         // Non-finite target never triggers sync
         assertFalse(shouldSyncStageOrigin(base, StageOrigin(x = Float.NaN, z = 0f, yaw = 0f)))
+        assertFalse(shouldSyncStageOrigin(base, base.copy(y = Float.NaN)))
+    }
+
+    @Test
+    fun computeEyeToWindowStageOriginSample_centersEyeAtZeroAndKeepsControlBarCollinearEvenWith8DegWindowYaw() {
+        // Real couch eye pose (0.35, 1.24, 0.22) looking toward a 2D window at (-0.18, 1.26, -1.52)
+        // whose own local panel yaw is skewed +8° off-axis. Because eye -> windowCenter defines the
+        // axis directly, the viewer sits at exact 0.00 m center and the control bar is 0.00° collinear!
+        val eyeX = 0.35f
+        val eyeY = 1.24f
+        val eyeZ = 0.22f
+        val winX = -0.18f
+        val winY = 1.26f
+        val winZ = -1.52f
+        val sample =
+            checkNotNull(
+                computeEyeToWindowStageOriginSample(
+                    eyeX = eyeX,
+                    eyeY = eyeY,
+                    eyeZ = eyeZ,
+                    windowX = winX,
+                    windowY = winY,
+                    windowZ = winZ,
+                )
+            )
+        // 1. Viewer eye sits at EXACT (0.00, 0.00, 0.00) in reference space (origin == eye)
+        assertEquals(eyeX, sample.origin.x, 1e-6f)
+        assertEquals(eyeY, sample.origin.y, 1e-6f)
+        assertEquals(eyeZ, sample.origin.z, 1e-6f)
+
+        // 2. Ray along reference -Z axis passes through windowCenter with 0.00 m lateral offset (0.00° bar skew)
+        val horizDist = kotlin.math.hypot(winX - eyeX, winZ - eyeZ)
+        assertEquals(horizDist, sample.seatDistanceMeters, 1e-5f)
+        val rayAtWindowX = sample.origin.x - sin(sample.origin.yaw) * horizDist
+        val rayAtWindowZ = sample.origin.z - cos(sample.origin.yaw) * horizDist
+        assertEquals(winX, rayAtWindowX, 1e-5f)
+        assertEquals(winZ, rayAtWindowZ, 1e-5f)
+
+        // 3. Even 16.5 m giant screen stays collinear with eye -> windowCenter (zero 8°-amplified drift)
+        val screenX = sample.origin.x - sin(sample.origin.yaw) * 16.5f
+        val screenZ = sample.origin.z - cos(sample.origin.yaw) * 16.5f
+        val cross2D = (winX - eyeX) * (screenZ - eyeZ) - (winZ - eyeZ) * (screenX - eyeX)
+        assertEquals("eye, windowCenter, and 16.5 m screen must be strictly collinear", 0f, cross2D, 1e-4f)
+
+        // 4. Too-close horizontal distance (< 0.35 m) or non-finite inputs cleanly return null for fallback
+        assertNull(computeEyeToWindowStageOriginSample(0f, 1.5f, 0f, 0.1f, 1.5f, -0.2f))
+        assertNull(computeEyeToWindowStageOriginSample(Float.NaN, 1.5f, 0f, 0f, 1.5f, -1.8f))
+
+        // 5. Presenter eye-height offset shifts floor-datum GLB placement (-1.60 m) while keeping GrandCinema (0 m) unchanged
+        val glbPlacement =
+            StageScreenPlacement(
+                screenWidth = 14f,
+                screenHeight = 5.86f,
+                screenY = 3.53f,
+                screenZ = -10f,
+                floorY = 0f,
+                ceilingY = 7.06f,
+            )
+        val shifted = applyPresenterEyeHeightOffset(glbPlacement, -1.60f)
+        assertEquals(1.93f, shifted.screenY, 1e-5f)
+        assertEquals(-1.60f, shifted.floorY, 1e-5f)
+        assertEquals(5.46f, shifted.ceilingY, 1e-5f)
+        assertEquals(glbPlacement, applyPresenterEyeHeightOffset(glbPlacement, 0f))
     }
 }

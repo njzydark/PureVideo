@@ -57,6 +57,21 @@ internal fun lightSampleSize(stereoLayout: Int): IntSize =
         AmbientField.GRID_H * (if (stereoLayout == 2) 2 else 4),
     )
 
+internal const val NATIVE_LIGHT_DEFAULT_INTERVAL_MS = 125L
+internal const val NATIVE_LIGHT_THEATER_INTERVAL_MS = 33L
+
+/**
+ * Selects single-flight `PixelCopy` cadence:
+ * - Stage-owning theater with dynamic lighting: `33 ms` (~30 Hz) to track fast white credits/edges with zero lag.
+ * - Passthrough window glow (`PhotonGlow`): `125 ms` (~8 Hz) for low power.
+ */
+internal fun resolveNativeLightSampleIntervalMs(
+    sceneOwnsScreenGeometry: Boolean,
+    sceneDynamicLightingActive: Boolean,
+): Long =
+    if (sceneOwnsScreenGeometry && sceneDynamicLightingActive) NATIVE_LIGHT_THEATER_INTERVAL_MS
+    else NATIVE_LIGHT_DEFAULT_INTERVAL_MS
+
 internal suspend fun sampleNativeLight(
     surface: Surface,
     stereoLayout: Int,
@@ -64,6 +79,7 @@ internal suspend fun sampleNativeLight(
     top: Float,
     right: Float,
     bottom: Float,
+    sampleIntervalMs: Long = NATIVE_LIGHT_DEFAULT_INTERVAL_MS,
     publish: (AmbientField) -> Unit,
 ) {
     val full = lightSampleSize(0)
@@ -71,6 +87,7 @@ internal suspend fun sampleNativeLight(
     val bitmap = Bitmap.createBitmap(full.width, full.height, Bitmap.Config.ARGB_8888)
     val pixels = IntArray(width * height)
     val rgba = ByteArray(pixels.size * 4)
+    val successDelayMs = sampleIntervalMs.coerceAtLeast(16L)
     // One PixelCopy in flight at a time. Cancellation may precede its callback, so never recycle a pending bitmap.
     var errors = 0
     while (currentCoroutineContext().isActive && surface.isValid) {
@@ -94,6 +111,6 @@ internal suspend fun sampleNativeLight(
         } else if (result != PixelCopy.ERROR_SOURCE_NO_DATA && ++errors >= 3) {
             return
         }
-        delay(if (result == PixelCopy.SUCCESS) 125L else 250L)
+        delay(if (result == PixelCopy.SUCCESS) successDelayMs else 250L)
     }
 }
