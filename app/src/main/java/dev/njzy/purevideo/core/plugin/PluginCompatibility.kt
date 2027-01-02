@@ -9,6 +9,8 @@ const val HOST_CAP_STAGE_SCENE = "stage_scene"
 const val HOST_CAP_NATIVE_LIGHT_SAMPLER = "native_light_sampler"
 const val HOST_CAP_DUAL_WINGS = "dual_wings"
 const val HOST_CAP_SPATIAL_GESTURES = "spatial_gestures"
+const val HOST_CAP_GLB_SCENE = "glb_scene"
+const val HOST_CAP_SCENE_DIRECTOR = "scene_director"
 
 /** Canonical set of host capabilities advertised by this PureVideo runtime build. */
 val DEFAULT_HOST_CAPABILITIES: Set<String> =
@@ -19,6 +21,8 @@ val DEFAULT_HOST_CAPABILITIES: Set<String> =
         HOST_CAP_NATIVE_LIGHT_SAMPLER,
         HOST_CAP_DUAL_WINGS,
         HOST_CAP_SPATIAL_GESTURES,
+        HOST_CAP_GLB_SCENE,
+        HOST_CAP_SCENE_DIRECTOR,
     )
 
 /**
@@ -44,6 +48,8 @@ fun formatHostCapabilityLabel(capability: String): String =
         HOST_CAP_NATIVE_LIGHT_SAMPLER -> "原生画面取色 ($HOST_CAP_NATIVE_LIGHT_SAMPLER)"
         HOST_CAP_DUAL_WINGS -> "空间双翼 ($HOST_CAP_DUAL_WINGS)"
         HOST_CAP_SPATIAL_GESTURES -> "银幕快捷手势 ($HOST_CAP_SPATIAL_GESTURES)"
+        HOST_CAP_GLB_SCENE -> "3D GLB 影厅引擎 ($HOST_CAP_GLB_SCENE)"
+        HOST_CAP_SCENE_DIRECTOR -> "影片导演轨 ($HOST_CAP_SCENE_DIRECTOR)"
         else -> capability.trim()
     }
 

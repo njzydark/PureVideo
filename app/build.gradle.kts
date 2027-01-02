@@ -260,6 +260,10 @@ android {
         }
     }
 
+    androidResources {
+        noCompress += listOf("glb", "usdz")
+    }
+
     packaging {
         jniLibs {
             keepDebugSymbols += "**/*.so"
