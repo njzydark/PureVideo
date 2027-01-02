@@ -6,7 +6,14 @@ import dev.njzy.purevideo.core.model.Kind
 import dev.njzy.purevideo.core.model.ON_SCREEN_DANMAKU_ANTI_Z_FIGHT_FLOOR_DP
 import dev.njzy.purevideo.core.model.Prefs
 import dev.njzy.purevideo.core.scene.STAGE_CAPTION_MIN_Z_CLEARANCE_METERS
+import dev.njzy.purevideo.core.scene.STAGE_SINGLE_ROW_DANMAKU_GAP_METERS
+import dev.njzy.purevideo.core.scene.STAGE_SINGLE_ROW_DANMAKU_MAX_DM_SCALE
+import dev.njzy.purevideo.core.scene.STAGE_SINGLE_ROW_DANMAKU_MAX_TOP_CLEARANCE_METERS
+import dev.njzy.purevideo.core.scene.computeSingleRowAboveDanmakuHeightDp
+import dev.njzy.purevideo.core.scene.computeStageAboveDanmakuMinTopClearanceMeters
 import dev.njzy.purevideo.core.scene.computeStageAboveDanmakuStripLayout
+import dev.njzy.purevideo.core.source.Dan
+import dev.njzy.purevideo.ui.DanmakuScheduler
 import dev.njzy.purevideo.ui.danmakuOverlayPosition
 import dev.njzy.purevideo.ui.resolveDanmakuOverlayPosition
 import org.junit.Assert.assertEquals
@@ -71,5 +78,110 @@ class GrandCinemaDanmakuTest {
         assertEquals(base.y, tilted.y, 0f)
         assertEquals(35f, tilted.tiltDegrees, 0f)
         assertEquals(room.screenHeight * 24f / 720f, tilted.z - base.z, 1e-5f)
+    }
+
+    @Test
+    fun singleRowAboveScreenClearance_preservesDefaultAndLiftsCeilingCleanlyWithinCap() {
+        val plugin = GrandCinemaScenePlugin()
+        assertTrue(plugin.metadata.prefersSingleRowAboveDanmaku)
+        val presenter = checkNotNull(plugin.createStagePresenter())
+        assertTrue(presenter.prefersSingleRowAboveDanmaku)
+
+        // 1. Without above-screen danmaku (aboveDanmakuDmScale == null), ceiling clearance stays exact 0.26 m
+        for (aspect in listOf(16f / 9f, 2.39f, 4f / 3f)) {
+            val pDefault = presenter.computePlacement(emptyMap(), aspect, aboveDanmakuDmScale = null)
+            val topReveal = pDefault.ceilingY - (pDefault.screenY + pDefault.screenHeight * 0.5f)
+            assertEquals("Default top clearance must stay exact 0.26 m for aspect=$aspect", CINEMA_TOP_CLEARANCE, topReveal, 1e-5f)
+        }
+
+        // 2. With above-screen danmaku enabled: 16:9 ~0.58 m, 2.39:1 ~0.55 m, dmScale=1.6 clamped <= 0.72 m
+        val hd = presenter.computePlacement(emptyMap(), 16f / 9f, aboveDanmakuDmScale = 1.0f)
+        val hdTop = hd.ceilingY - (hd.screenY + hd.screenHeight * 0.5f)
+        assertTrue("16:9 dmScale=1.0 clearance should be ~0.58 m, got $hdTop", hdTop in 0.55f..0.60f)
+
+        val scope = presenter.computePlacement(emptyMap(), 2.39f, aboveDanmakuDmScale = 1.0f)
+        val scopeTop = scope.ceilingY - (scope.screenY + scope.screenHeight * 0.5f)
+        assertTrue("2.39:1 dmScale=1.0 clearance should be ~0.55 m, got $scopeTop", scopeTop in 0.52f..0.58f)
+
+        val hugeScale = presenter.computePlacement(emptyMap(), 16f / 9f, aboveDanmakuDmScale = 1.6f)
+        val hugeTop = hugeScale.ceilingY - (hugeScale.screenY + hugeScale.screenHeight * 0.5f)
+        assertTrue("dmScale=1.6 clearance must clamp <= 0.72 m, got $hugeTop", hugeTop <= STAGE_SINGLE_ROW_DANMAKU_MAX_TOP_CLEARANCE_METERS + 1e-5f)
+        // dmScale=1.6 must match dmScale=1.25 cap identically
+        val cappedScale = presenter.computePlacement(emptyMap(), 16f / 9f, aboveDanmakuDmScale = STAGE_SINGLE_ROW_DANMAKU_MAX_DM_SCALE)
+        assertEquals(cappedScale.ceilingY, hugeScale.ceilingY, 1e-5f)
+
+        // 3. Single-row strip height is >= 38 dp (zero glyph clipping) with 4 cm gaps below & above
+        for (aspect in listOf(16f / 9f, 2.39f)) {
+            val placement = presenter.computePlacement(emptyMap(), aspect, aboveDanmakuDmScale = 1.0f)
+            val videoH = minOf(1280f, 1280f * aspect) / aspect
+            val strip =
+                computeStageAboveDanmakuStripLayout(
+                    placement = placement,
+                    videoHeightDp = videoH,
+                    p = above.copy(dmScale = 1.0f, area = 1f),
+                    singleRowOnly = true,
+                )
+            val metersPerDp = placement.screenHeight / videoH
+            assertEquals(computeSingleRowAboveDanmakuHeightDp(videoH, 1.0f), strip.heightDp, 1e-4f)
+            assertTrue("Single-row strip heightDp must be >= 38 dp, got ${strip.heightDp}", strip.heightDp >= 38f)
+            val bottomY = strip.y + placement.floorY
+            assertEquals(placement.screenY + placement.screenHeight * 0.5f + STAGE_SINGLE_ROW_DANMAKU_GAP_METERS, bottomY, 1e-5f)
+            assertEquals(
+                placement.ceilingY - STAGE_SINGLE_ROW_DANMAKU_GAP_METERS,
+                bottomY + strip.heightDp * metersPerDp,
+                1e-4f,
+            )
+            // Helper directly matches clearance calculation
+            assertEquals(
+                placement.ceilingY - (placement.screenY + placement.screenHeight * 0.5f),
+                computeStageAboveDanmakuMinTopClearanceMeters(placement.screenWidth, placement.screenHeight, 1.0f),
+                1e-5f,
+            )
+        }
+    }
+
+    @Test
+    fun danmakuScheduler_singleRowCapRestrictsToLaneZeroWithoutOverlapOrOutOfBounds() {
+        val scheduler = DanmakuScheduler()
+        // Dense burst of 20 simultaneous comments (scroll + top + bottom modes)
+        val burst =
+            (0 until 20).map { idx ->
+                Dan(
+                    at = 1_000L + idx * 10L,
+                    mode = if (idx % 3 == 0) 5 else if (idx % 3 == 1) 4 else 1,
+                    color = 0xFFFFFF,
+                    size = 25,
+                    text = "高能弹幕测试 #$idx",
+                )
+            }
+        scheduler.setDanmakuList(burst, resetActive = true)
+        val videoH = 720f
+        val stripH = computeSingleRowAboveDanmakuHeightDp(videoH, dmScale = 1.6f) * 2f // @2x px
+        val refH = videoH * 2f
+
+        scheduler.step(
+            nowMs = 1_500.0,
+            videoW = 2560f,
+            videoH = stripH,
+            areaRatio = 1f,
+            speed = 1f,
+            dmScale = 1.6f,
+            measureWidthAtFontPx = { text, fontPx -> text.length * fontPx * 0.9f },
+            fontRefHeightPx = refH,
+            alignBottomUp = true,
+            maxLanes = 1,
+            dmScaleCap = STAGE_SINGLE_ROW_DANMAKU_MAX_DM_SCALE,
+        )
+
+        assertTrue("Expected at least 1 active danmaku in single-row lane", scheduler.activeScrollItems.isNotEmpty())
+        assertTrue("Top static track must remain empty in alignBottomUp mode", scheduler.activeTopItems.isEmpty())
+        assertTrue("Bottom static track must remain empty in alignBottomUp mode", scheduler.activeBottomItems.isEmpty())
+        val expectedMaxLaneH = refH * (36f / 720f) * STAGE_SINGLE_ROW_DANMAKU_MAX_DM_SCALE
+        for (item in scheduler.activeScrollItems) {
+            assertEquals("Every item must stay strictly on lane 0", 0, item.lane)
+            assertEquals("dmScaleCap must clamp lane height to 1.25x", expectedMaxLaneH, item.laneHeight, 0.5f)
+            assertTrue("topY must stay >= 0", item.topY >= 0f)
+            assertTrue("Item bottom must fit inside strip height", item.topY + item.laneHeight <= stripH + 0.5f)
+        }
     }
 }

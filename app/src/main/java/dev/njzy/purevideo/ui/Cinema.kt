@@ -5251,7 +5251,11 @@ fun Cinema(l: Library, t: PlaybackTarget) {
 }
 
 @Composable
-internal fun AboveScreenDanmaku(a: Session, videoHeightDp: Float) {
+internal fun AboveScreenDanmaku(
+    a: Session,
+    videoHeightDp: Float,
+    singleRowOnly: Boolean = false,
+) {
     BiliDanmakuOverlay(
         a = a,
         areaRatioOverride = 1f,
@@ -5260,6 +5264,10 @@ internal fun AboveScreenDanmaku(a: Session, videoHeightDp: Float) {
         alignBottomUp = true,
         highContrastFloating = true,
         edgeFadeFraction = 0.09f,
+        maxLanes = if (singleRowOnly) 1 else null,
+        dmScaleCap =
+            if (singleRowOnly) dev.njzy.purevideo.core.scene.STAGE_SINGLE_ROW_DANMAKU_MAX_DM_SCALE
+            else null,
     )
 }
 

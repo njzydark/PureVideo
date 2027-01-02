@@ -1,5 +1,6 @@
 package dev.njzy.purevideo.plugin.scene.grandcinema
 
+import dev.njzy.purevideo.core.scene.STAGE_SINGLE_ROW_DANMAKU_MAX_TOP_CLEARANCE_METERS
 import dev.njzy.purevideo.core.scene.StageScreenPlacement
 
 /**
@@ -78,14 +79,21 @@ internal fun grandCinemaRoom(
     seat: GrandCinemaSeat,
     aspect: Float,
     level: GrandCinemaLevel = GrandCinemaLevel.FLOOR,
+    minTopClearance: Float = CINEMA_TOP_CLEARANCE,
 ): GrandCinemaRoomGeometry {
     val ratio = if (aspect.isFinite() && aspect > 0f) aspect else 16f / 9f
     val screenWidth = minOf(CINEMA_FRAME_WIDTH, CINEMA_MAX_HEIGHT * ratio)
     val screenHeight = minOf(CINEMA_MAX_HEIGHT, CINEMA_FRAME_WIDTH / ratio)
     val screenZ = -seat.distance
     val floorY = level.floorY
+    val topClearance =
+        maxOf(
+            CINEMA_TOP_CLEARANCE,
+            (if (minTopClearance.isFinite()) minTopClearance else CINEMA_TOP_CLEARANCE)
+                .coerceAtMost(STAGE_SINGLE_ROW_DANMAKU_MAX_TOP_CLEARANCE_METERS),
+        )
     val screenY = floorY + CINEMA_BOTTOM_CLEARANCE + screenHeight * 0.5f
-    val ceilingY = floorY + CINEMA_BOTTOM_CLEARANCE + screenHeight + CINEMA_TOP_CLEARANCE
+    val ceilingY = floorY + CINEMA_BOTTOM_CLEARANCE + screenHeight + topClearance
     return GrandCinemaRoomGeometry(
         screenWidth = screenWidth,
         screenHeight = screenHeight,

@@ -12,6 +12,7 @@ import dev.njzy.purevideo.core.scene.SceneIconKey
 import dev.njzy.purevideo.core.scene.SceneStageBackdrop
 import dev.njzy.purevideo.core.scene.StageScenePresenter
 import dev.njzy.purevideo.core.scene.StageScreenPlacement
+import dev.njzy.purevideo.core.scene.computeStageAboveDanmakuMinTopClearanceMeters
 import dev.njzy.purevideo.core.scene.sceneBool
 import dev.njzy.purevideo.ui.AmbientField
 import kotlinx.coroutines.Dispatchers
@@ -39,6 +40,7 @@ class GrandCinemaScenePlugin : CinemaScenePlugin {
             requiresStage = true,
             ownsScreenGeometry = true,
             supportsDynamicLighting = true,
+            prefersSingleRowAboveDanmaku = true,
             stageBackdrop = SceneStageBackdrop.PURE_BLACK_SEAL,
             supportsNativeSurface = false,
             sortOrder = 30,
@@ -113,16 +115,37 @@ class GrandCinemaScenePlugin : CinemaScenePlugin {
 }
 
 internal class GrandCinemaStagePresenter : StageScenePresenter {
+    override val prefersSingleRowAboveDanmaku: Boolean = true
+
     @Volatile private var activeSurfaces: GrandCinemaSurfaces? = null
     @Volatile private var visibilityAlpha: Float = 1f
     @Volatile private var opaqueBackdropSealed: Boolean = true
     private var lastGeometry: GrandCinemaRoomGeometry =
         grandCinemaRoom(GrandCinemaSeat.MIDDLE, 16f / 9f, GrandCinemaLevel.FLOOR)
 
-    override fun computePlacement(params: Map<String, String>, videoAspect: Float): StageScreenPlacement {
+    override fun computePlacement(params: Map<String, String>, videoAspect: Float): StageScreenPlacement =
+        computePlacement(params, videoAspect, aboveDanmakuDmScale = null)
+
+    override fun computePlacement(
+        params: Map<String, String>,
+        videoAspect: Float,
+        aboveDanmakuDmScale: Float?,
+    ): StageScreenPlacement {
         val seat = GrandCinemaSeat.fromParam(params[PARAM_GRAND_CINEMA_ROW])
         val level = GrandCinemaLevel.fromParam(params[PARAM_GRAND_CINEMA_LEVEL])
-        val geometry = grandCinemaRoom(seat, videoAspect, level)
+        val base = grandCinemaRoom(seat, videoAspect, level)
+        val geometry =
+            if (aboveDanmakuDmScale != null) {
+                val minTop =
+                    computeStageAboveDanmakuMinTopClearanceMeters(
+                        screenWidth = base.screenWidth,
+                        screenHeight = base.screenHeight,
+                        dmScale = aboveDanmakuDmScale,
+                    )
+                grandCinemaRoom(seat, videoAspect, level, minTopClearance = minTop)
+            } else {
+                base
+            }
         lastGeometry = geometry
         return geometry.toStagePlacement()
     }
@@ -139,7 +162,11 @@ internal class GrandCinemaStagePresenter : StageScenePresenter {
         val seat = GrandCinemaSeat.fromParam(params[PARAM_GRAND_CINEMA_ROW])
         val level = GrandCinemaLevel.fromParam(params[PARAM_GRAND_CINEMA_LEVEL])
         val aspect = if (placement.screenHeight > 0f) placement.screenWidth / placement.screenHeight else 16f / 9f
-        val geometry = grandCinemaRoom(seat, aspect, level)
+        val requestedTopClearance =
+            (placement.ceilingY - placement.screenY - placement.screenHeight * 0.5f)
+                .takeIf { it.isFinite() && it > CINEMA_TOP_CLEARANCE }
+                ?: CINEMA_TOP_CLEARANCE
+        val geometry = grandCinemaRoom(seat, aspect, level, minTopClearance = requestedTopClearance)
         lastGeometry = geometry
 
         val (floorBmp, ceilingBmp) =
@@ -177,6 +204,10 @@ internal class GrandCinemaStagePresenter : StageScenePresenter {
 
     override fun onScreenWidthChanged(screenWidthMeters: Float) {
         activeSurfaces?.matchGeometry(screenWidthMeters, lastGeometry.ceilingY - lastGeometry.floorY)
+    }
+
+    override fun onRoomGeometryChanged(screenWidthMeters: Float, roomHeightMeters: Float) {
+        activeSurfaces?.matchGeometry(screenWidthMeters, roomHeightMeters)
     }
 
     override fun setSceneryVisibilityAlpha(alpha: Float, opaqueBackdropSealed: Boolean) {

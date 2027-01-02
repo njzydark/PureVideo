@@ -2221,6 +2221,9 @@ fun Adjust(a: Session, offsets: PlayerAugmentOffsets) {
                                     a.setDanmakuMode(DanmakuDisplayMode.fromPref(idx))
                                 },
                             )
+                            val singleRowAboveStage =
+                                a.resolvedScene.ownsScreenGeometry &&
+                                    a.resolvedScene.plugin.metadata.prefersSingleRowAboveDanmaku
                             if (dmMode != DanmakuDisplayMode.SIDEBAR) {
                                 val dmPos = DanmakuPosition.fromPref(p.dmPosition)
                                 ObsidianSectionHeader("弹幕位置")
@@ -2233,9 +2236,13 @@ fun Adjust(a: Session, offsets: PlayerAugmentOffsets) {
                                     },
                                 )
                                 PVText(
-                                    if (dmPos == DanmakuPosition.ABOVE_SCREEN)
-                                        "独立悬浮在银幕正上方，完全不遮挡视频画面"
-                                    else "贴合视频画面平面播放，可按需调节下方立体景深",
+                                    when {
+                                        dmPos == DanmakuPosition.ABOVE_SCREEN && singleRowAboveStage ->
+                                            "巨幕影厅已自动微调顶部净空，以精简单行悬浮在银幕正上方"
+                                        dmPos == DanmakuPosition.ABOVE_SCREEN ->
+                                            "独立悬浮在银幕正上方，完全不遮挡视频画面"
+                                        else -> "贴合视频画面平面播放，可按需调节下方立体景深"
+                                    },
                                     style = PicoTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
                                     color = PVColors.textTertiary,
                                     maxLines = 2,
@@ -2250,13 +2257,26 @@ fun Adjust(a: Session, offsets: PlayerAugmentOffsets) {
                                 if (isAboveScreen) {
                                     val rows = computeAboveScreenDanmakuRowCount(p.area)
                                     SettingSliderRow(
-                                        label = if (a.resolvedScene.ownsScreenGeometry) "上方行数上限" else "上方行数",
-                                        valueText = "$rows 行",
+                                        label =
+                                            when {
+                                                singleRowAboveStage -> "上方行数（透视）"
+                                                a.resolvedScene.ownsScreenGeometry -> "上方行数上限"
+                                                else -> "上方行数"
+                                            },
+                                        valueText = if (singleRowAboveStage) "1 行 · 影厅" else "$rows 行",
                                         value = p.area.coerceIn(0.2f, 1f),
                                         range = 0.2f..1f,
                                     ) { v ->
                                         a.p = a.p.copy(area = v.coerceIn(0.2f, 1f))
                                         a.touch()
+                                    }
+                                    if (singleRowAboveStage) {
+                                        PVText(
+                                            "当前巨幕影厅固定精简单行（退出影厅恢复 $rows 行）",
+                                            style = PicoTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                                            color = PVColors.textTertiary,
+                                            maxLines = 2,
+                                        )
                                     }
                                 } else {
                                     slide("显示区域", p.area, 0.2f..1f) { a.p.copy(area = it) }

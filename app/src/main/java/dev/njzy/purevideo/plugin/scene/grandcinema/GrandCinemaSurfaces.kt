@@ -23,6 +23,7 @@ import com.pico.spatial.core.ecs.resource.UnlitMaterial
 import com.pico.spatial.core.math.Color4
 import com.pico.spatial.core.math.Vector2
 import com.pico.spatial.core.math.Vector3
+import dev.njzy.purevideo.core.scene.STAGE_SINGLE_ROW_DANMAKU_MAX_TOP_CLEARANCE_METERS
 import dev.njzy.purevideo.ui.Rgb
 import kotlin.math.pow
 
@@ -211,8 +212,16 @@ internal class GrandCinemaSurfaces : AutoCloseable {
             )
             setLight(GrandCinemaRoomLight.uniform(Rgb(0.115f, 0.122f, 0.134f)))
         }
-        // Matte pure-black front backing wall behind the giant screen frame (tall enough for max 7.45m height)
-        val frontWallH = maxOf(height, CINEMA_MAX_HEIGHT + CINEMA_BOTTOM_CLEARANCE + CINEMA_TOP_CLEARANCE + 0.4f)
+        // Matte pure-black front backing wall behind the giant screen frame (tall enough for max 7.45m
+        // height + max 0.72m above-screen danmaku ceiling clearance so no gap ever opens when lifted).
+        val frontWallH =
+            maxOf(
+                height,
+                CINEMA_MAX_HEIGHT +
+                    CINEMA_BOTTOM_CLEARANCE +
+                    maxOf(CINEMA_TOP_CLEARANCE, STAGE_SINGLE_ROW_DANMAKU_MAX_TOP_CLEARANCE_METERS) +
+                    0.4f,
+            )
         val fullFrontWall = own(MeshResource.createVideoPanel(CINEMA_FRAME_WIDTH + 6f, frontWallH, 0f))
         attachHorizontal(fullFrontWall, geometry.floorY + frontWallH * 0.5f, geometry.frontZ, additiveLightSurface = false)
     }

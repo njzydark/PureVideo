@@ -306,6 +306,7 @@ internal class StageVideoBridge(
     val video: Entity,
     vignette: Entity?,
     initialPresenter: StageScenePresenter,
+    private val onEnterSettledChanged: () -> Unit = {},
 ) {
     @Volatile var presenter: StageScenePresenter = initialPresenter
         private set
@@ -343,12 +344,24 @@ internal class StageVideoBridge(
     private var curMountRot: StageQuat = StageQuat.Identity
     private var lastMeshWidth: Float = 1f
     private var logicalScreenWidth = SpringAxisState(value = 0f, velocity = 0f)
+    private var logicalRoomHeight = SpringAxisState(value = 0f, velocity = 0f)
     private var lastReportedLogicalScreenWidth: Float = -1f
+    private var lastReportedLogicalRoomHeight: Float = -1f
     private var sceneryVisibilityAlpha: Float = 1f
     @Volatile private var opaqueBackdropSealed: Boolean = false
     @Volatile private var sceneryReady: Boolean = false
     @Volatile private var exiting: Boolean = false
-    private var hasCompletedInitialEnter: Boolean = false
+    @Volatile private var hasCompletedInitialEnter: Boolean = false
+
+    val isInitialEnterSettled: Boolean
+        get() = hasCompletedInitialEnter
+
+    private fun updateInitialEnterSettled(settled: Boolean) {
+        if (hasCompletedInitialEnter != settled) {
+            hasCompletedInitialEnter = settled
+            onEnterSettledChanged()
+        }
+    }
 
     private var currentDomeRadius = 20f
     private var cachedSeatDistanceMeters = DEFAULT_STAGE_WINDOW_SEAT_DISTANCE_METERS
@@ -395,14 +408,31 @@ internal class StageVideoBridge(
     }
 
     /**
-     * Reports ONLY the logical cinema screen width (`placement.screenWidth`) to the presenter so
-     * enter/exit mount scaling (`1.4 m <-> 13.24 m`) NEVER accordion-compresses floor/ceiling strips.
+     * Reports ONLY the logical cinema screen width (`placement.screenWidth`) and auditorium room
+     * height (`placement.ceilingY - placement.floorY`) to the presenter so enter/exit mount scaling
+     * (`1.4 m <-> 13.24 m`) NEVER accordion-compresses floor/ceiling strips while above-screen
+     * danmaku ceiling clearance glides smoothly via critically damped spring.
      */
-    private fun reportLogicalScreenWidth(screenWidthMeters: Float, force: Boolean = false) {
-        if (closed || !screenWidthMeters.isFinite() || screenWidthMeters <= 0f) return
-        if (force || abs(screenWidthMeters - lastReportedLogicalScreenWidth) > 0.005f) {
+    private fun reportLogicalRoomGeometry(
+        screenWidthMeters: Float,
+        roomHeightMeters: Float,
+        force: Boolean = false,
+    ) {
+        if (
+            closed ||
+                !screenWidthMeters.isFinite() ||
+                screenWidthMeters <= 0f ||
+                !roomHeightMeters.isFinite() ||
+                roomHeightMeters <= 0f
+        ) {
+            return
+        }
+        val widthChanged = abs(screenWidthMeters - lastReportedLogicalScreenWidth) > 0.005f
+        val heightChanged = abs(roomHeightMeters - lastReportedLogicalRoomHeight) > 0.004f
+        if (force || widthChanged || heightChanged) {
             lastReportedLogicalScreenWidth = screenWidthMeters
-            presenter.onScreenWidthChanged(screenWidthMeters)
+            lastReportedLogicalRoomHeight = roomHeightMeters
+            presenter.onRoomGeometryChanged(screenWidthMeters, roomHeightMeters)
         }
     }
 
@@ -635,7 +665,9 @@ internal class StageVideoBridge(
         check(!closed && video.valid && stage.curtain.scene != null)
         check(meshWidth.isFinite() && meshWidth > 0f)
         lastMeshWidth = meshWidth
+        val targetRoomHeight = (placement.ceilingY - placement.floorY).coerceAtLeast(1f)
         logicalScreenWidth = SpringAxisState(placement.screenWidth, 0f)
+        logicalRoomHeight = SpringAxisState(targetRoomHeight, 0f)
         currentDomeRadius = placement.domeRadius
         opaqueBackdropSealed = initialBackdropSealed
         sceneryReady = false
@@ -684,7 +716,7 @@ internal class StageVideoBridge(
             mountZ = SpringAxisState(startWindowPose.position.z - placement.screenZ, 0f)
             mountScale = SpringAxisState(1f, 0f)
             curMountRot = startWindowPose.rotation
-            hasCompletedInitialEnter = false
+            updateInitialEnterSettled(false)
             applySceneryAlpha(0f)
         } else {
             mountX = SpringAxisState(0f, 0f)
@@ -692,11 +724,11 @@ internal class StageVideoBridge(
             mountZ = SpringAxisState(0f, 0f)
             mountScale = SpringAxisState(targetScale, 0f)
             curMountRot = StageQuat.Identity
-            hasCompletedInitialEnter = true
+            updateInitialEnterSettled(true)
             applySceneryAlpha(1f)
         }
         applyMountTransform()
-        reportLogicalScreenWidth(placement.screenWidth, force = true)
+        reportLogicalRoomGeometry(placement.screenWidth, targetRoomHeight, force = true)
 
         for (panel in panels) {
             check(panel.valid && panel in window.entities)
@@ -742,8 +774,9 @@ internal class StageVideoBridge(
                     params = params,
                     dynamicLighting = dynamicLighting,
                 )
-            // Always match logical target cinema width (NEVER transient enter/exit mountScale * meshWidth!)
-            nextPresenter.onScreenWidthChanged(placement.screenWidth)
+            // Always match logical target cinema width & height (NEVER transient mountScale * meshWidth!)
+            val targetRoomHeight = (placement.ceilingY - placement.floorY).coerceAtLeast(1f)
+            nextPresenter.onRoomGeometryChanged(placement.screenWidth, targetRoomHeight)
             nextPresenter.setSceneryVisibilityAlpha(
                 alpha = mountAlpha,
                 opaqueBackdropSealed = opaqueBackdropSealed && !exiting,
@@ -760,7 +793,9 @@ internal class StageVideoBridge(
         presenter = nextPresenter
         scenery = next
         sceneryHandle = nextHandle
+        val targetRoomHeight = (placement.ceilingY - placement.floorY).coerceAtLeast(1f)
         lastReportedLogicalScreenWidth = placement.screenWidth
+        lastReportedLogicalRoomHeight = targetRoomHeight
         sceneryReady = true
         // Destroy old ECS entities BEFORE closing their GPU meshes/materials/textures.
         runCatching { oldEntity?.destroy() }
@@ -818,6 +853,7 @@ internal class StageVideoBridge(
         lastMeshWidth = meshWidth
 
         val targetScale = (placement.screenWidth / meshWidth).also { check(it.isFinite() && it > 0f) }
+        val targetRoomHeight = (placement.ceilingY - placement.floorY).coerceAtLeast(1f)
         val targetMountX = 0f
         val targetMountY = placement.screenY - placement.floorY
         val targetMountZ = 0f
@@ -831,9 +867,10 @@ internal class StageVideoBridge(
                 sceneryVisibilityAlpha < 0.99f
 
         if (isEnterGlide) {
-            // Keep scenery strips locked to full logical theater screen width from Frame 0 (no accordion!)
+            // Keep scenery strips & ceiling height locked to target theater dimensions from Frame 0 (no accordion!)
             logicalScreenWidth = SpringAxisState(placement.screenWidth, 0f)
-            reportLogicalScreenWidth(placement.screenWidth)
+            logicalRoomHeight = SpringAxisState(targetRoomHeight, 0f)
+            reportLogicalRoomGeometry(placement.screenWidth, targetRoomHeight)
         }
 
         val alreadySettled =
@@ -846,6 +883,7 @@ internal class StageVideoBridge(
                 isSpringAxisSettled(mountZ, targetMountZ) &&
                 isScaleAxisSettled(mountScale, targetScale) &&
                 isSpringAxisSettled(logicalScreenWidth, placement.screenWidth) &&
+                isSpringAxisSettled(logicalRoomHeight, targetRoomHeight) &&
                 stageQuatAngleRad(curMountRot, targetMountRot) <= STAGE_SETTLE_ROT_EPS_RAD
         if (alreadySettled) {
             pivotX = SpringAxisState(placement.screenX, 0f)
@@ -856,10 +894,11 @@ internal class StageVideoBridge(
             mountZ = SpringAxisState(targetMountZ, 0f)
             mountScale = SpringAxisState(targetScale, 0f)
             logicalScreenWidth = SpringAxisState(placement.screenWidth, 0f)
+            logicalRoomHeight = SpringAxisState(targetRoomHeight, 0f)
             curMountRot = targetMountRot
             applyPivotTransform()
             applyMountTransform()
-            reportLogicalScreenWidth(placement.screenWidth)
+            reportLogicalRoomGeometry(placement.screenWidth, targetRoomHeight)
             if (sceneryReady) applySceneryAlpha(1f)
             return
         }
@@ -890,16 +929,18 @@ internal class StageVideoBridge(
             SCENE_HOST_TAG,
             String.format(
                 Locale.US,
-                "transition[%s] start from=(%.2f,%.2f,%.2f,s=%.2f) to=(%.2f,%.2f,%.2f,s=%.2f) dur=%dms",
+                "transition[%s] start from=(%.2f,%.2f,%.2f,s=%.2f,roomH=%.2f) to=(%.2f,%.2f,%.2f,s=%.2f,roomH=%.2f) dur=%dms",
                 kind,
                 startWorldPos.x,
                 startWorldPos.y,
                 startWorldPos.z,
                 startScale,
+                logicalRoomHeight.value,
                 targetWorldPos.x,
                 targetWorldPos.y,
                 targetWorldPos.z,
                 targetScale,
+                targetRoomHeight,
                 (durationSec * 1000f).toInt(),
             ),
         )
@@ -935,10 +976,13 @@ internal class StageVideoBridge(
                 curMountRot = slerpStageQuat(rotStart, targetMountRot, rotProgress.value.coerceIn(0f, 1f))
 
                 if (!isEnterGlide) {
-                    // Only interpolate logical screen width for genuine in-theater aspect / hall switches
+                    // Smoothly spring logical screen width & room ceiling height for in-theater aspect,
+                    // hall switches, or above-screen danmaku clearance lift/lower!
                     logicalScreenWidth =
                         stepCriticallyDampedSpring(logicalScreenWidth, placement.screenWidth, durationSec, dtSec)
-                    reportLogicalScreenWidth(logicalScreenWidth.value)
+                    logicalRoomHeight =
+                        stepCriticallyDampedSpring(logicalRoomHeight, targetRoomHeight, durationSec, dtSec)
+                    reportLogicalRoomGeometry(logicalScreenWidth.value, logicalRoomHeight.value)
                 } else {
                     progressSpring = stepCriticallyDampedSpring(progressSpring, 1f, durationSec, dtSec)
                     if (!sceneryReady) {
@@ -965,7 +1009,9 @@ internal class StageVideoBridge(
                             isSpringAxisSettled(mountY, targetMountY) &&
                             isSpringAxisSettled(mountZ, targetMountZ) &&
                             isScaleAxisSettled(mountScale, targetScale) &&
-                            (isEnterGlide || isSpringAxisSettled(logicalScreenWidth, placement.screenWidth)) &&
+                            (isEnterGlide ||
+                                (isSpringAxisSettled(logicalScreenWidth, placement.screenWidth) &&
+                                    isSpringAxisSettled(logicalRoomHeight, targetRoomHeight))) &&
                             stageQuatAngleRad(curMountRot, targetMountRot) <= STAGE_SETTLE_ROT_EPS_RAD)
                 if (transformSettled) {
                     pivotX = SpringAxisState(placement.screenX, 0f)
@@ -976,11 +1022,12 @@ internal class StageVideoBridge(
                     mountZ = SpringAxisState(targetMountZ, 0f)
                     mountScale = SpringAxisState(targetScale, 0f)
                     logicalScreenWidth = SpringAxisState(placement.screenWidth, 0f)
+                    logicalRoomHeight = SpringAxisState(targetRoomHeight, 0f)
                     curMountRot = targetMountRot
                     applyPivotTransform()
                     applyMountTransform()
-                    reportLogicalScreenWidth(placement.screenWidth)
-                    hasCompletedInitialEnter = true
+                    reportLogicalRoomGeometry(placement.screenWidth, targetRoomHeight)
+                    updateInitialEnterSettled(true)
                     if (sceneryReady) {
                         applySceneryAlpha(1f)
                     } else {
@@ -996,7 +1043,7 @@ internal class StageVideoBridge(
                 SCENE_HOST_TAG,
                 String.format(
                     Locale.US,
-                    "transition[%s] end ms=%d frames=%d pos=(%.2f,%.2f,%.2f) scale=%.2f alpha=%.2f interrupted=%s",
+                    "transition[%s] end ms=%d frames=%d pos=(%.2f,%.2f,%.2f) scale=%.2f roomH=%.2f alpha=%.2f interrupted=%s",
                     kind,
                     SystemClock.elapsedRealtime() - startWallMs,
                     frames,
@@ -1004,6 +1051,7 @@ internal class StageVideoBridge(
                     endPos.y,
                     endPos.z,
                     mountScale.value,
+                    logicalRoomHeight.value,
                     sceneryVisibilityAlpha,
                     interrupted,
                 ),
@@ -1020,7 +1068,7 @@ internal class StageVideoBridge(
     suspend fun glideExitToWindow(): Boolean {
         if (closed) return false
         exiting = true
-        hasCompletedInitialEnter = false
+        updateInitialEnterSettled(false)
         // Immediately drop opaque black backing slabs on Frame 0 while keeping additive reflections alive to fade!
         applySceneryAlpha(sceneryVisibilityAlpha)
 
@@ -1443,13 +1491,26 @@ internal object CinemaSceneHost {
         // near window keeps videoEntity alive with zero black flash and zero audio interruption!
         val bridge =
             remember(host, window, video, vignette) {
-                StageVideoBridge(host, window, video, vignette, presenter)
+                StageVideoBridge(
+                    stage = host,
+                    window = window,
+                    video = video,
+                    vignette = vignette,
+                    initialPresenter = presenter,
+                    onEnterSettledChanged = { transitionStateTick++ },
+                )
             }
         var lastValidLayout by remember(bridge) { mutableStateOf<Layout?>(null) }
+        val aboveDanmakuDmScale =
+            if (resolveDanmakuOverlayPosition(session.supportsSpatialDanmaku, session.p) == DanmakuPosition.ABOVE_SCREEN) {
+                session.p.dmScale
+            } else {
+                null
+            }
         val currentLayout =
             if (wantsStage) {
                 Layout(
-                    placement = presenter.computePlacement(resolvedScene.params, width / height),
+                    placement = presenter.computePlacement(resolvedScene.params, width / height, aboveDanmakuDmScale),
                     meshWidth = width,
                     cropTop = cropTop,
                     cropBottom = cropBottom,
@@ -1705,16 +1766,25 @@ internal object CinemaSceneHost {
             )
 
         val key = remember(bridge, size, screenOverlay) { Any() }
-        // Hide overhead danmaku while exiting so it never floats in empty space as the screen glides back
+        val singleRowAboveDanmaku = bridge.presenter.prefersSingleRowAboveDanmaku
+        // Mount overhead danmaku ONLY after Enter Glide lands (and hide while exiting) so comments
+        // never float prematurely in empty space before the screen arrives or while flying back!
+        val showStageAboveDanmaku =
+            !exiting && bridge.isInitialEnterSettled && dm == DanmakuPosition.ABOVE_SCREEN
         val strip =
-            if (!exiting && dm == DanmakuPosition.ABOVE_SCREEN) {
-                computeStageAboveDanmakuStripLayout(g, h.value, a.p)
+            if (showStageAboveDanmaku) {
+                computeStageAboveDanmakuStripLayout(
+                    placement = g,
+                    videoHeightDp = h.value,
+                    p = a.p,
+                    singleRowOnly = singleRowAboveDanmaku,
+                )
             } else null
         val stripSize =
             strip?.takeIf { it.heightDp >= 12f }?.let {
                 IntSize(size.width, with(density) { it.heightDp.dp.roundToPx().coerceAtLeast(1) })
             }
-        val stripKey = remember(bridge, stripSize) { Any() }
+        val stripKey = remember(bridge, stripSize, singleRowAboveDanmaku) { Any() }
 
         val ctx = LocalContext.current
         val gestureHandlerState = rememberUpdatedState<ScreenGestureHandler?>(a.screenGestureHandler)
@@ -1760,7 +1830,7 @@ internal object CinemaSceneHost {
                 if (stripSize != null) {
                     AttachmentPanel(stripKey, stripSize, AttachmentPanelComponent.Alignment.BOTTOM_CENTER) {
                         Box(Modifier.fillMaxSize().graphicsLayer { alpha = 1f }) {
-                            AboveScreenDanmaku(a, h.value)
+                            AboveScreenDanmaku(a, h.value, singleRowOnly = singleRowAboveDanmaku)
                         }
                     }
                 }

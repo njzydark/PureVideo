@@ -206,6 +206,43 @@ data class StageScreenPlacement(
  */
 const val STAGE_CAPTION_MIN_Z_CLEARANCE_METERS = 0.02f
 const val STAGE_DANMAKU_CEILING_GAP_METERS = 0.05f
+const val STAGE_SINGLE_ROW_DANMAKU_MAX_DM_SCALE = 1.25f
+const val STAGE_SINGLE_ROW_DANMAKU_GAP_METERS = 0.04f
+const val STAGE_SINGLE_ROW_DANMAKU_MAX_TOP_CLEARANCE_METERS = 0.72f
+
+/**
+ * Pure JVM height (dp) for a dedicated single-row above-screen danmaku strip in fixed-screen
+ * theaters (`laneDp = safeH * (36 / 720) * clampedDmScale`, plus `12 dp` vertical breathing room
+ * so CJK glyphs, descenders, and high-contrast strokes never clip).
+ */
+fun computeSingleRowAboveDanmakuHeightDp(videoHeightDp: Float, dmScale: Float): Float {
+    val safeH = if (videoHeightDp.isFinite()) videoHeightDp.coerceAtLeast(1f) else 720f
+    val safeScale =
+        (if (dmScale.isFinite()) dmScale else 1f)
+            .coerceIn(0.65f, STAGE_SINGLE_ROW_DANMAKU_MAX_DM_SCALE)
+    val laneDp = safeH * (36f / 720f) * safeScale
+    return laneDp + 12f
+}
+
+/**
+ * Pure JVM minimum ceiling clearance (meters above the top edge of the giant screen) required to
+ * comfortably host a single-row above-screen danmaku strip with `4 cm` screen & ceiling gaps,
+ * hard-capped at [STAGE_SINGLE_ROW_DANMAKU_MAX_TOP_CLEARANCE_METERS] (`0.72 m`).
+ */
+fun computeStageAboveDanmakuMinTopClearanceMeters(
+    screenWidth: Float,
+    screenHeight: Float,
+    dmScale: Float,
+): Float {
+    val safeW = if (screenWidth.isFinite() && screenWidth > 0.1f) screenWidth else 13.24f
+    val safeH = if (screenHeight.isFinite() && screenHeight > 0.1f) screenHeight else 7.45f
+    val ratio = (safeW / safeH).coerceIn(0.4f, 4f)
+    val videoH = (minOf(1280f, 1280f * ratio) / ratio).coerceAtLeast(1f)
+    val metersPerDp = safeH / videoH
+    val rowHeightMeters = computeSingleRowAboveDanmakuHeightDp(videoH, dmScale) * metersPerDp
+    return (rowHeightMeters + 2f * STAGE_SINGLE_ROW_DANMAKU_GAP_METERS)
+        .coerceIn(0f, STAGE_SINGLE_ROW_DANMAKU_MAX_TOP_CLEARANCE_METERS)
+}
 
 /**
  * Computes physical Stage +Z offset (meters) for the caption/on-screen-danmaku `AttachmentPanel`,
@@ -242,19 +279,26 @@ fun computeStageAboveDanmakuStripLayout(
     placement: StageScreenPlacement,
     videoHeightDp: Float,
     p: Prefs,
+    singleRowOnly: Boolean = false,
 ): StageDanmakuStripLayout {
     val safeH = videoHeightDp.coerceAtLeast(1f)
     val metersPerDp = placement.screenHeight / safeH
-    val gap = STAGE_DANMAKU_CEILING_GAP_METERS
+    val gap = if (singleRowOnly) STAGE_SINGLE_ROW_DANMAKU_GAP_METERS else STAGE_DANMAKU_CEILING_GAP_METERS
     val bottom = placement.screenY + placement.screenHeight * 0.5f + gap
     val availableDp = ((placement.ceilingY - bottom - gap) / metersPerDp).coerceAtLeast(0f)
+    val desiredDp =
+        if (singleRowOnly) {
+            computeSingleRowAboveDanmakuHeightDp(safeH, p.dmScale)
+        } else {
+            computeAboveScreenDanmakuHeightDp(safeH, p.area)
+        }
     val baseAntiZFight =
         maxOf(
             STAGE_CAPTION_MIN_Z_CLEARANCE_METERS,
             ON_SCREEN_DANMAKU_ANTI_Z_FIGHT_FLOOR_DP * metersPerDp,
         )
     return StageDanmakuStripLayout(
-        heightDp = minOf(computeAboveScreenDanmakuHeightDp(safeH, p.area), availableDp),
+        heightDp = minOf(desiredDp, availableDp),
         y = bottom - placement.floorY,
         z = baseAntiZFight + resolveDanmakuZOffsetDp(p.dmDepth) * metersPerDp,
         tiltDegrees = resolveDanmakuTiltDeg(p.dmTilt),
@@ -268,7 +312,20 @@ fun computeStageAboveDanmakuStripLayout(
  * and `v1.0.56` spatial gestures; the presenter supplies ONLY geometry, scenery, and lighting.
  */
 interface StageScenePresenter {
+    /**
+     * When `true`, above-screen spatial danmaku (`ABOVE_SCREEN`) renders in a dedicated compact
+     * single-row slot and the presenter may gently raise its ceiling clearance to accommodate it.
+     */
+    val prefersSingleRowAboveDanmaku: Boolean
+        get() = false
+
     fun computePlacement(params: Map<String, String>, videoAspect: Float): StageScreenPlacement
+
+    fun computePlacement(
+        params: Map<String, String>,
+        videoAspect: Float,
+        aboveDanmakuDmScale: Float?,
+    ): StageScreenPlacement = computePlacement(params, videoAspect)
 
     fun transitionDurationMs(from: StageScreenPlacement, to: StageScreenPlacement): Long =
         (resolveStageSeatTransitionDurationSec(from, to) * 1000f).toLong()
@@ -299,6 +356,14 @@ interface StageScenePresenter {
     ): AutoCloseable
 
     fun onScreenWidthChanged(screenWidthMeters: Float)
+
+    /**
+     * Updates both logical screen width and auditorium room height (`ceilingY - floorY`), e.g.
+     * during smooth critically-damped ceiling lift/lower for above-screen danmaku.
+     */
+    fun onRoomGeometryChanged(screenWidthMeters: Float, roomHeightMeters: Float) {
+        onScreenWidthChanged(screenWidthMeters)
+    }
 
     suspend fun runDynamicLightingLoop(
         ambientFieldProvider: () -> AmbientField,

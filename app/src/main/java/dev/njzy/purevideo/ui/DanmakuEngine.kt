@@ -319,16 +319,20 @@ class DanmakuScheduler(
         measureWidthAtFontPx: (String, Float) -> Float,
         fontRefHeightPx: Float = videoH,
         alignBottomUp: Boolean = false,
+        maxLanes: Int? = null,
+        dmScaleCap: Float? = null,
     ) {
         val safeW = videoW.coerceAtLeast(1f)
         val safeH = videoH.coerceAtLeast(1f)
         val safeFontRefH = fontRefHeightPx.coerceAtLeast(1f)
         val safeSpeed = speed.coerceIn(0.4f, 3.0f)
-        val safeScale = dmScale.coerceIn(0.65f, 1.6f)
+        val maxScale = (dmScaleCap?.takeIf { it.isFinite() } ?: 1.6f).coerceIn(0.65f, 1.6f)
+        val safeScale = dmScale.coerceIn(0.65f, maxScale)
         val clampedArea = areaRatio.coerceIn(0.2f, 1f)
+        val laneCap = maxLanes?.coerceAtLeast(1)
 
         val layoutSig =
-            "${safeW.roundToInt()}x${safeH.roundToInt()}:${safeFontRefH.roundToInt()}:${if (alignBottomUp) 1 else 0}:${(clampedArea * 100).roundToInt()}:${(safeScale * 100).roundToInt()}:${(safeSpeed * 100).roundToInt()}"
+            "${safeW.roundToInt()}x${safeH.roundToInt()}:${safeFontRefH.roundToInt()}:${if (alignBottomUp) 1 else 0}:${laneCap ?: 0}:${(maxScale * 100).roundToInt()}:${(clampedArea * 100).roundToInt()}:${(safeScale * 100).roundToInt()}:${(safeSpeed * 100).roundToInt()}"
         val layoutChanged = lastLayoutSig.isNotEmpty() && lastLayoutSig != layoutSig
         lastLayoutSig = layoutSig
 
@@ -361,7 +365,8 @@ class DanmakuScheduler(
                 val areaBottom = (safeH * clampedArea).coerceAtMost((safeH - bottomMargin).coerceAtLeast(laneHeight))
                 (areaBottom - topMargin).coerceAtLeast(laneHeight)
             }
-        val scrollLanes = (usableH / laneHeight).toInt().coerceAtLeast(1)
+        val rawScrollLanes = (usableH / laneHeight).toInt().coerceAtLeast(1)
+        val scrollLanes = if (laneCap != null) min(rawScrollLanes, laneCap) else rawScrollLanes
         val bottomLanes =
             min(scrollLanes, ((safeH - bottomMargin - topMargin) / laneHeight).toInt().coerceAtLeast(1))
                 .coerceAtLeast(1)
@@ -432,7 +437,10 @@ class DanmakuScheduler(
             if (lane < 0) continue
 
             val rawTopY =
-                if (trackType == DanmakuTrackType.BOTTOM || alignBottomUp) {
+                if (laneCap == 1 && alignBottomUp) {
+                    // Vertically center the dedicated single row so strokes and descenders have equal padding.
+                    (safeH - laneHeight) * 0.5f
+                } else if (trackType == DanmakuTrackType.BOTTOM || alignBottomUp) {
                     safeH - bottomMargin - (lane + 1) * laneHeight
                 } else {
                     topMargin + lane * laneHeight
@@ -722,6 +730,8 @@ fun BiliDanmakuOverlay(
     highContrastFloating: Boolean = false,
     edgeFadeFraction: Float = 0f,
     alphaMultiplier: Float = 1f,
+    maxLanes: Int? = null,
+    dmScaleCap: Float? = null,
 ) {
     val p = a.p
     val dmMode = DanmakuDisplayMode.fromPref(p.dmMode)
@@ -841,6 +851,8 @@ fun BiliDanmakuOverlay(
             },
             fontRefHeightPx = referenceVideoHeightDp?.dp?.toPx() ?: size.height,
             alignBottomUp = alignBottomUp,
+            maxLanes = maxLanes,
+            dmScaleCap = dmScaleCap,
         )
 
         drawPaint.alpha = (p.dmAlpha * alphaMultiplier.coerceIn(0f, 1f) * 255f).roundToInt().coerceIn(0, 255)
