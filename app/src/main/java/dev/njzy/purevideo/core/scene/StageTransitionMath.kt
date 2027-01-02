@@ -16,7 +16,7 @@ const val STAGE_SPRING_MAX_DT_SEC = 0.05f
 const val STAGE_SPRING_FIRST_FRAME_DT_SEC = 1f / 90f
 const val STAGE_SEAT_NEAR_DURATION_SEC = 0.58f
 const val STAGE_SEAT_FAR_DURATION_SEC = 0.68f
-const val STAGE_SEAT_FAR_SPAN_METERS = 5.5f
+const val STAGE_SEAT_FAR_SPAN_METERS = 6.5f
 const val STAGE_ENTER_DURATION_SEC = 0.62f
 const val STAGE_EXIT_DURATION_SEC = 0.46f
 const val STAGE_EXIT_AWAIT_TIMEOUT_MS = 950L
@@ -214,8 +214,21 @@ data class StagePose(
 )
 
 /**
+ * Guards against PICO OS 6 returning stale `0.0 m` for cross-container `windowAnchor.convertPositionTo`
+ * Y when a Stage re-opens around an already-laid-out `WindowContainer` while `originY` holds the real
+ * HMD eye height (`~1.1–1.8 m`). Without this guard, Enter Glide would launch from floor level (`-eyeY`).
+ */
+fun sanitizeStageWindowY(sampledWindowY: Float, originY: Float): Float {
+    if (!sampledWindowY.isFinite()) return if (originY.isFinite()) originY else 0f
+    if (abs(sampledWindowY) < 0.05f && originY.isFinite() && abs(originY) > 0.5f) {
+        return originY
+    }
+    return sampledWindowY
+}
+
+/**
  * Converts a pose sampled in the Stage root space (`base`) into the aligned theater `reference`
- * space anchored at `(origin.x, 0, origin.z)` with horizontal yaw `origin.yaw`.
+ * space anchored at `(origin.x, origin.y, origin.z)` with horizontal yaw `origin.yaw`.
  */
 fun baseToReferencePose(
     posInBase: StageVec3,
@@ -223,7 +236,7 @@ fun baseToReferencePose(
     origin: StageOrigin,
 ): StagePose {
     val invRefRot = StageQuat.fromYawRad(-origin.yaw)
-    val delta = StageVec3(posInBase.x - origin.x, posInBase.y, posInBase.z - origin.z)
+    val delta = StageVec3(posInBase.x - origin.x, posInBase.y - origin.y, posInBase.z - origin.z)
     val posInRef = invRefRot.rotate(delta)
     val rotInRef = (invRefRot * rotInBase.normalized()).normalized()
     return StagePose(posInRef, rotInRef)
@@ -248,8 +261,8 @@ fun computeExitSceneryAlpha(progress: Float): Float =
 
 /**
  * Selects visionOS-aligned critically damped spring duration for seat/level/box switches:
- * - Adjacent rows or floor ↔ balcony (`<= 5.5 m` 3D span): `0.58 s`
- * - Large spans (`> 5.5 m`, e.g. front ↔ back 8.0 m): `0.68 s`
+ * - Adjacent rows or floor ↔ balcony (`<= 6.5 m` 3D span): `0.58 s`
+ * - Large spans (`> 6.5 m`, e.g. front ↔ back 9.5 m): `0.68 s`
  */
 fun resolveStageSeatTransitionDurationSec(
     from: StageScreenPlacement,

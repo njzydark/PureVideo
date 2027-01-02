@@ -16,13 +16,18 @@ import kotlin.math.hypot
 import kotlin.math.sin
 
 /**
- * Horizontal Stage origin locked once when entering a Stage-owning scene (re-aligned on system
- * Recenter). Eye height is intentionally excluded so floors never tilt when the viewer nods.
+ * Stage reference origin locked on entry and Recenter:
+ * - `(x, y, z)` anchors directly at the viewer's real eye height (`y`) and horizontal center `(x, z)`
+ *   so seated/standing height changes never shift vertical screen framing and the viewer sits at
+ *   exact `0.00 m` center.
+ * - `yaw` points horizontally along `eye -> windowCenter`, keeping the giant screen and bottom
+ *   control bar strictly collinear (`0.00°`) with zero floor pitch/roll tilt.
  */
 data class StageOrigin(
     val x: Float = 0f,
     val z: Float = 0f,
     val yaw: Float = 0f,
+    val y: Float = 0f,
 )
 
 fun computeStageOrigin(x: Float, z: Float, forwardX: Float, forwardZ: Float): StageOrigin? {
@@ -34,6 +39,7 @@ fun computeStageOrigin(x: Float, z: Float, forwardX: Float, forwardZ: Float): St
 const val DEFAULT_STAGE_WINDOW_SEAT_DISTANCE_METERS = 1.8f
 const val MIN_STAGE_WINDOW_SEAT_DISTANCE_METERS = 0.8f
 const val MAX_STAGE_WINDOW_SEAT_DISTANCE_METERS = 3.5f
+const val MIN_EYE_TO_WINDOW_HORIZONTAL_DISTANCE_METERS = 0.35f
 const val STAGE_ORIGIN_SYNC_POS_THRESHOLD_METERS = 0.03f
 const val STAGE_ORIGIN_SYNC_YAW_THRESHOLD_RAD = 0.014f
 
@@ -45,6 +51,52 @@ data class WindowAlignedStageOrigin(
     val origin: StageOrigin,
     val seatDistanceMeters: Float,
 )
+
+/**
+ * Computes an eye-centered, control-bar-collinear [StageOrigin] directly from the real HMD eye
+ * pose `(eyeX, eyeY, eyeZ)` and the player `WindowContainer` center `(windowX, windowY, windowZ)`:
+ * - Anchors `(x, y, z) = (eyeX, eyeY, eyeZ)` so the viewer ALWAYS sits at exact `0.00 m` lateral
+ *   center and exact eye height regardless of couch/chair posture or window yaw skew.
+ * - Aims horizontal `yaw = atan2(-fx, -fz)` strictly along `eye -> windowCenter`, guaranteeing the
+ *   bottom control bar stays `0.00°` centered along the eye-to-screen sightline even if the
+ *   2D window itself is yawed several degrees off-axis.
+ * - Returns `null` if coordinates are non-finite or horizontal distance `< 0.35 m` (caller falls
+ *   back cleanly to [computeWindowAlignedStageOriginSample]).
+ */
+fun computeEyeToWindowStageOriginSample(
+    eyeX: Float,
+    eyeY: Float,
+    eyeZ: Float,
+    windowX: Float,
+    windowY: Float,
+    windowZ: Float,
+    minHorizontalDistanceMeters: Float = MIN_EYE_TO_WINDOW_HORIZONTAL_DISTANCE_METERS,
+    minSeatDistanceMeters: Float = MIN_STAGE_WINDOW_SEAT_DISTANCE_METERS,
+    maxSeatDistanceMeters: Float = MAX_STAGE_WINDOW_SEAT_DISTANCE_METERS,
+): WindowAlignedStageOrigin? {
+    if (
+        !eyeX.isFinite() || !eyeY.isFinite() || !eyeZ.isFinite() ||
+            !windowX.isFinite() || !windowY.isFinite() || !windowZ.isFinite()
+    ) {
+        return null
+    }
+    val dx = windowX - eyeX
+    val dz = windowZ - eyeZ
+    val horizDist = hypot(dx, dz)
+    val safeMinHoriz = minHorizontalDistanceMeters.coerceAtLeast(0.05f)
+    if (!horizDist.isFinite() || horizDist < safeMinHoriz) return null
+
+    val fx = dx / horizDist
+    val fz = dz / horizDist
+    val rawYaw = atan2(-fx, -fz)
+    val yaw = if (rawYaw == 0f) 0f else rawYaw
+    val safeMin = minSeatDistanceMeters.coerceAtLeast(0.1f)
+    val safeMax = maxSeatDistanceMeters.coerceAtLeast(safeMin)
+    return WindowAlignedStageOrigin(
+        origin = StageOrigin(x = eyeX, z = eyeZ, yaw = yaw, y = eyeY),
+        seatDistanceMeters = horizDist.coerceIn(safeMin, safeMax),
+    )
+}
 
 /**
  * Computes a horizontal [StageOrigin] collinear with the player `WindowContainer`'s real pose in
@@ -163,14 +215,15 @@ fun shouldSyncStageOrigin(
     yawThresholdRad: Float = STAGE_ORIGIN_SYNC_YAW_THRESHOLD_RAD,
 ): Boolean {
     if (
-        !current.x.isFinite() || !current.z.isFinite() || !current.yaw.isFinite() ||
-            !target.x.isFinite() || !target.z.isFinite() || !target.yaw.isFinite()
+        !current.x.isFinite() || !current.y.isFinite() || !current.z.isFinite() || !current.yaw.isFinite() ||
+            !target.x.isFinite() || !target.y.isFinite() || !target.z.isFinite() || !target.yaw.isFinite()
     ) {
         return false
     }
     val posDelta = hypot(target.x - current.x, target.z - current.z)
+    val yDelta = abs(target.y - current.y)
     val yawDelta = angularDiffRad(current.yaw, target.yaw)
-    return posDelta > posThresholdMeters || yawDelta > yawThresholdRad
+    return posDelta > posThresholdMeters || yDelta > posThresholdMeters || yawDelta > yawThresholdRad
 }
 
 /**
@@ -306,12 +359,41 @@ fun computeStageAboveDanmakuStripLayout(
 }
 
 /**
+ * Translates a floor-datum placement (`y = 0` at auditorium floor) into eye-relative Stage
+ * reference coordinates (`y = 0` at real HMD eye height) using [StageScenePresenter.originEyeHeightOffsetMeters].
+ */
+fun applyPresenterEyeHeightOffset(
+    placement: StageScreenPlacement,
+    originEyeHeightOffsetMeters: Float,
+): StageScreenPlacement {
+    if (!originEyeHeightOffsetMeters.isFinite() || abs(originEyeHeightOffsetMeters) < 1e-6f) {
+        return placement
+    }
+    return placement.copy(
+        screenY = placement.screenY + originEyeHeightOffsetMeters,
+        floorY = placement.floorY + originEyeHeightOffsetMeters,
+        ceilingY = placement.ceilingY + originEyeHeightOffsetMeters,
+    )
+}
+
+/**
  * Stage presenter SPI implemented by Stage-owning scene plugins (`builtin.grand_cinema` in M2,
  * external `.pvscene.zip` loaders in M3). `CinemaSceneHost` owns the single Mixed Stage,
  * `videoEntity`/`vignetteEntity` borrow & return, HMD origin, Recenter, captions/danmaku overlays,
  * and `v1.0.56` spatial gestures; the presenter supplies ONLY geometry, scenery, and lighting.
  */
 interface StageScenePresenter {
+    /**
+     * Vertical datum offset (meters) mapping this presenter's placement coordinates onto the
+     * eye-anchored `StageOrigin(x, y = eye.y, z, yaw)`:
+     * - External `.glb` halls authored with floor at `y = 0` inherit `-1.60f` so seated/standing
+     *   eye height adapts automatically;
+     * - Presenters authored directly in eye-height relative coordinates (`y = 0` at eye level,
+     *   such as `builtin.grand_cinema`) override this to `0f`.
+     */
+    val originEyeHeightOffsetMeters: Float
+        get() = -1.60f
+
     /**
      * When `true`, above-screen spatial danmaku (`ABOVE_SCREEN`) renders in a dedicated compact
      * single-row slot and the presenter may gently raise its ceiling clearance to accommodate it.

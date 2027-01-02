@@ -60,9 +60,11 @@ import dev.njzy.purevideo.core.scene.StageScenePresenter
 import dev.njzy.purevideo.core.scene.StageScreenPlacement
 import dev.njzy.purevideo.core.scene.StageTransitionCoordinator
 import dev.njzy.purevideo.core.scene.StageVec3
+import dev.njzy.purevideo.core.scene.applyPresenterEyeHeightOffset
 import dev.njzy.purevideo.core.scene.baseToReferencePose
 import dev.njzy.purevideo.core.scene.computeEnterSceneryAlpha
 import dev.njzy.purevideo.core.scene.computeExitSceneryAlpha
+import dev.njzy.purevideo.core.scene.computeEyeToWindowStageOriginSample
 import dev.njzy.purevideo.core.scene.computeStageAboveDanmakuStripLayout
 import dev.njzy.purevideo.core.scene.computeStageCaptionZOffsetMeters
 import dev.njzy.purevideo.core.scene.computeStageOrigin
@@ -73,6 +75,7 @@ import dev.njzy.purevideo.core.scene.isScaleAxisSettled
 import dev.njzy.purevideo.core.scene.isSpringAxisSettled
 import dev.njzy.purevideo.core.scene.projectStagePoseHorizontalMeters
 import dev.njzy.purevideo.core.scene.resolveStageSeatTransitionDurationSec
+import dev.njzy.purevideo.core.scene.sanitizeStageWindowY
 import dev.njzy.purevideo.core.scene.shouldSyncStageOrigin
 import dev.njzy.purevideo.core.scene.slerpStageQuat
 import dev.njzy.purevideo.core.scene.stageQuatAngleRad
@@ -314,6 +317,7 @@ internal class StageVideoBridge(
         val source: String,
         val origin: StageOrigin,
         val winCenterX: Float? = null,
+        val winCenterY: Float? = null,
         val winCenterZ: Float? = null,
         val winYawDeg: Float? = null,
         val seatDistMeters: Float = DEFAULT_STAGE_WINDOW_SEAT_DISTANCE_METERS,
@@ -363,8 +367,9 @@ internal class StageVideoBridge(
         }
     }
 
-    private var currentDomeRadius = 20f
+    private var currentDomeRadius = 38f
     private var cachedSeatDistanceMeters = DEFAULT_STAGE_WINDOW_SEAT_DISTANCE_METERS
+    private var cachedEyePos: StageVec3? = null
     private var closed = false
     var currentOrigin: StageOrigin = StageOrigin()
         private set
@@ -377,7 +382,8 @@ internal class StageVideoBridge(
         val qBase =
             if (qBaseRaw != null) StageQuat(qBaseRaw.x, qBaseRaw.y, qBaseRaw.z, qBaseRaw.w).normalized()
             else StageQuat.fromYawRad(origin.yaw)
-        val pose = baseToReferencePose(StageVec3(pBase.x, pBase.y, pBase.z), qBase, origin)
+        val effectiveY = sanitizeStageWindowY(pBase.y, origin.y)
+        val pose = baseToReferencePose(StageVec3(pBase.x, effectiveY, pBase.z), qBase, origin)
         if (!pose.position.isFinite() || pose.position.length() > 12f || pose.position.z > 2.0f) {
             return null
         }
@@ -493,7 +499,11 @@ internal class StageVideoBridge(
     fun logAlignment(reason: String, obs: AlignmentObservation) {
         val winCenter =
             if (obs.winCenterX != null && obs.winCenterZ != null) {
-                String.format(Locale.US, "(%.3f,%.3f)", obs.winCenterX, obs.winCenterZ)
+                if (obs.winCenterY != null) {
+                    String.format(Locale.US, "(%.3f,%.3f,%.3f)", obs.winCenterX, obs.winCenterY, obs.winCenterZ)
+                } else {
+                    String.format(Locale.US, "(%.3f,%.3f)", obs.winCenterX, obs.winCenterZ)
+                }
             } else {
                 "n/a"
             }
@@ -503,13 +513,14 @@ internal class StageVideoBridge(
             SCENE_HOST_TAG,
             String.format(
                 Locale.US,
-                "align[%s] source=%s winCenter=%s winYawDeg=%s seatDist=%.2f origin=(%.3f,%.3f,yaw=%.1fdeg)",
+                "align[%s] source=%s winCenter=%s winYawDeg=%s seatDist=%.2f origin=(%.3f,%.3f,%.3f,yaw=%.1fdeg)",
                 reason,
                 obs.source,
                 winCenter,
                 winYaw,
                 obs.seatDistMeters,
                 obs.origin.x,
+                obs.origin.y,
                 obs.origin.z,
                 originYawDeg,
             ),
@@ -517,12 +528,14 @@ internal class StageVideoBridge(
     }
 
     /**
-     * Aligns the Stage origin directly to the player `WindowContainer` root entity (`windowAnchor`)
-     * so the giant cinema screen, bottom Controls `Augment`, side wings, and resize handles stay
-     * collinear with `0.0°` yaw mismatch.
+     * Aligns the Stage origin directly to the viewer's real HMD eye position aimed straight through
+     * the player `WindowContainer` center (`eye -> windowCenter`) so the viewer ALWAYS sits at
+     * exact `0.00 m` lateral center, exact eye height, and `0.00°` collinear with the bottom
+     * control bar (even when the 2D window itself is yawed off-axis).
      *
      * HMD eye position is sampled ONLY when [sampleHmdSeatDistance] is true (entry & Recenter) to
-     * refresh [cachedSeatDistanceMeters]; steady-state pose sync never reads HMD head micro-motion.
+     * refresh [cachedEyePos] and [cachedSeatDistanceMeters]; steady-state 120 ms window following
+     * reuses [cachedEyePos] -> live `windowCenter` with zero HMD polling and zero micro-jitter.
      */
     suspend fun sampleWindowAlignedOrigin(
         sampleHmdSeatDistance: Boolean,
@@ -534,6 +547,45 @@ internal class StageVideoBridge(
         val anchor = resolveLiveWindowAnchor() ?: return null
         val p0 = runCatching { anchor.convertPositionTo(Vector3(0f, 0f, 0f), base) }.getOrNull() ?: return null
 
+        if (sampleHmdSeatDistance) {
+            val sampledEye = sampleHmdPoseInStage(base, timeoutMs = if (reason == "entry") 150L else 100L)?.first
+            if (sampledEye != null && sampledEye.x.isFinite() && sampledEye.y.isFinite() && sampledEye.z.isFinite()) {
+                cachedEyePos = StageVec3(sampledEye.x, sampledEye.y, sampledEye.z)
+            }
+        }
+
+        // Primary path: eye-centered, control-bar-collinear origin (0.00 m center + 0.00° bar alignment)
+        val eye = cachedEyePos
+        if (eye != null) {
+            val eyeSample =
+                computeEyeToWindowStageOriginSample(
+                    eyeX = eye.x,
+                    eyeY = eye.y,
+                    eyeZ = eye.z,
+                    windowX = p0.x,
+                    windowY = p0.y,
+                    windowZ = p0.z,
+                )
+            if (eyeSample != null) {
+                if (sampleHmdSeatDistance) {
+                    cachedSeatDistanceMeters = eyeSample.seatDistanceMeters
+                }
+                val obs =
+                    AlignmentObservation(
+                        source = "eye_window",
+                        origin = eyeSample.origin,
+                        winCenterX = p0.x,
+                        winCenterY = p0.y,
+                        winCenterZ = p0.z,
+                        winYawDeg = Math.toDegrees(eyeSample.origin.yaw.toDouble()).toFloat(),
+                        seatDistMeters = eyeSample.seatDistanceMeters,
+                    )
+                if (logOnSample) logAlignment(reason, obs)
+                return obs
+            }
+        }
+
+        // Fallback when HMD eye is unavailable or < 0.35 m from window: window-pose aligned + windowY eye height
         val rot = runCatching { anchor.convertRotationTo(Quat(0f, 0f, 0f, 1f), base) }.getOrNull()
         var rightVec = rot?.rotateVector(Vector3(1f, 0f, 0f))
         var fwdCheckVec = rot?.rotateVector(Vector3(0f, 0f, -1f))
@@ -545,12 +597,6 @@ internal class StageVideoBridge(
         }
         val right = rightVec ?: return null
 
-        val eye =
-            if (sampleHmdSeatDistance) {
-                sampleHmdPoseInStage(base, timeoutMs = if (reason == "entry") 150L else 100L)?.first
-            } else {
-                null
-            }
         val sample =
             computeWindowAlignedStageOriginSample(
                 windowX = p0.x,
@@ -566,20 +612,22 @@ internal class StageVideoBridge(
         if (sampleHmdSeatDistance) {
             cachedSeatDistanceMeters = sample.seatDistanceMeters
         }
+        val fallbackOrigin = sample.origin.copy(y = if (p0.y.isFinite()) p0.y else 0f)
         val obs =
             AlignmentObservation(
                 source = "window",
-                origin = sample.origin,
+                origin = fallbackOrigin,
                 winCenterX = p0.x,
+                winCenterY = p0.y,
                 winCenterZ = p0.z,
-                winYawDeg = Math.toDegrees(sample.origin.yaw.toDouble()).toFloat(),
+                winYawDeg = Math.toDegrees(fallbackOrigin.yaw.toDouble()).toFloat(),
                 seatDistMeters = sample.seatDistanceMeters,
             )
         if (logOnSample) logAlignment(reason, obs)
         return obs
     }
 
-    // Prefer aligning to WindowContainer's real pose; fall back to HMD facing only if windowAnchor is unavailable.
+    // Prefer eye-to-window alignment; fall back to HMD facing only if windowAnchor is unavailable.
     suspend fun sampleEntryOrigin(fallbackOrigin: StageOrigin? = null): StageOrigin {
         sampleWindowAlignedOrigin(sampleHmdSeatDistance = true, reason = "entry", logOnSample = true)
             ?.let { return it.origin }
@@ -587,13 +635,24 @@ internal class StageVideoBridge(
         val base = stage.curtain.getParent()
         if (base != null) {
             val hmd = sampleHmdPoseInStage(base, timeoutMs = 150L)
-            val hmdOrigin = hmd?.let { (eye, forward) -> computeStageOrigin(eye.x, eye.z, forward.x, forward.z) }
+            val hmdOrigin =
+                hmd?.let { (eye, forward) ->
+                    if (eye.x.isFinite() && eye.y.isFinite() && eye.z.isFinite()) {
+                        cachedEyePos = StageVec3(eye.x, eye.y, eye.z)
+                    }
+                    computeStageOrigin(eye.x, eye.z, forward.x, forward.z)
+                        ?.copy(y = if (eye.y.isFinite()) eye.y else 0f)
+                }
             if (hmdOrigin != null) {
                 logAlignment("entry", AlignmentObservation(source = "hmd", origin = hmdOrigin, seatDistMeters = cachedSeatDistanceMeters))
                 return hmdOrigin
             }
             val center = runCatching { video.convertPositionTo(Vector3(0f, 0f, 0f), base) }.getOrNull()
-            val dirOrigin = center?.let { computeStageOrigin(0f, 0f, it.x, it.z) }
+            val dirOrigin =
+                center?.let {
+                    computeStageOrigin(0f, 0f, it.x, it.z)
+                        ?.copy(y = if (it.y.isFinite()) it.y else 0f)
+                }
             if (dirOrigin != null) {
                 logAlignment(
                     "entry",
@@ -601,6 +660,7 @@ internal class StageVideoBridge(
                         source = "fallback",
                         origin = dirOrigin,
                         winCenterX = center.x,
+                        winCenterY = center.y,
                         winCenterZ = center.z,
                         seatDistMeters = cachedSeatDistanceMeters,
                     ),
@@ -618,9 +678,10 @@ internal class StageVideoBridge(
         currentOrigin = origin
         val half = origin.yaw * 0.5f
         reference?.stageTransform
-            ?.setPosition(Vector3(origin.x, 0f, origin.z))
+            ?.setPosition(Vector3(origin.x, origin.y, origin.z))
             ?.setQuaternion(Quat(0f, sin(half), 0f, cos(half)))
-        val domeScale = (currentDomeRadius + hypot(origin.x, origin.z)) / 12f
+        val originDist = kotlin.math.sqrt(origin.x * origin.x + origin.y * origin.y + origin.z * origin.z)
+        val domeScale = (currentDomeRadius + originDist) / 12f
         for ((dome, baseScale) in domeScales) {
             if (dome.valid) {
                 val safeScale = maxOf(domeScale, baseScale.x, baseScale.y, baseScale.z)
@@ -834,7 +895,7 @@ internal class StageVideoBridge(
      * - Unified parallel Enter / mid-exit re-enter glide (`0.62 s`, ~720–780 ms settle): flies
      *   `mount` from the near window to the giant screen while holding scenery at `0f` until
      *   `sceneryReady == true` and then monotonically blooming additive light `0.0 -> 1.0`.
-     * - Seat / floor / box / aspect glides (`0.58 s` near, `0.68 s` > 5.5m): preserves real-time
+     * - Seat / floor / box / aspect glides (`0.58 s` near, `0.68 s` > 6.5m): preserves real-time
      *   velocities across rapid clicks with relative scale convergence and zero overshoot.
      */
     suspend fun glideTo(placement: StageScreenPlacement, meshWidth: Float) {
@@ -1509,8 +1570,9 @@ internal object CinemaSceneHost {
             }
         val currentLayout =
             if (wantsStage) {
+                val rawPlacement = presenter.computePlacement(resolvedScene.params, width / height, aboveDanmakuDmScale)
                 Layout(
-                    placement = presenter.computePlacement(resolvedScene.params, width / height, aboveDanmakuDmScale),
+                    placement = applyPresenterEyeHeightOffset(rawPlacement, presenter.originEyeHeightOffsetMeters),
                     meshWidth = width,
                     cropTop = cropTop,
                     cropBottom = cropBottom,

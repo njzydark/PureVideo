@@ -33,37 +33,42 @@ class GrandCinemaLightMaskTest {
         val near = row(1.0f)
         val mid = row(5.0f)
         val far = row(9.0f)
-        val tail = row(16.0f)
-        val rear = row(18.0f)
+        val tail = row(16.5f)
+        val rear = row(21.5f)
         val center = near.size / 2
         val wing = near.size / 6
 
-        // Pure black / behind-screen strictly 0
+        // Pure black / behind-screen strictly 0; tight 0.16 m near emitter avoids dark trench right at screen edge
         assertEquals(0f, row(0f).sum(), 0f)
         assertEquals(0f, GrandCinemaLightMask.totalEnergyAtDepth(0f), 0f)
         assertEquals(0f, GrandCinemaLightMask.totalEnergyAtDepth(-0.5f), 0f)
+        assertTrue(
+            "Tight 0.16 m emitter must illuminate screen-adjacent z=0.10 m without harsh dark trench",
+            GrandCinemaLightMask.totalEnergyAtDepth(0.10f) > 0.50f,
+        )
 
-        // Smooth monotonic auditorium falloff: z=1m > z=5m > z=9m > z=16m > z=18m
+        // Smooth monotonic 11.5 m auditorium falloff: z=1m > z=5m > z=9m > z=12m > z=16.5m > z=21.5m
         val e1 = GrandCinemaLightMask.totalEnergyAtDepth(1.0f)
         val e5 = GrandCinemaLightMask.totalEnergyAtDepth(5.0f)
         val e6 = GrandCinemaLightMask.totalEnergyAtDepth(6.0f)
         val e9 = GrandCinemaLightMask.totalEnergyAtDepth(9.0f)
-        val e16 = GrandCinemaLightMask.totalEnergyAtDepth(16.0f)
-        val e18 = GrandCinemaLightMask.totalEnergyAtDepth(18.0f)
-        assertTrue("Expected monotonic falloff e1($e1)>e5($e5)>e9($e9)>e16($e16)>e18($e18)", e1 > e5 && e5 > e9 && e9 > e16 && e16 > e18)
+        val e12 = GrandCinemaLightMask.totalEnergyAtDepth(12.0f)
+        val e165 = GrandCinemaLightMask.totalEnergyAtDepth(16.5f)
+        val e215 = GrandCinemaLightMask.totalEnergyAtDepth(21.5f)
+        assertTrue("Expected monotonic falloff e1>e5>e9>e12>e16.5>e21.5", e1 > e5 && e5 > e9 && e9 > e12 && e12 > e165 && e165 > e215)
 
-        // Mid-auditorium (z=6 m) retains substantial architectural bounce; far (z=9 m) stays visible
-        assertTrue("z=6 m must retain substantial auditorium bounce (> 0.22), got $e6", e6 > 0.22f)
-        assertTrue("z=9 m must remain visibly illuminated (> 0.08), got $e9", e9 > 0.08f)
-        // Rear boundary (16–18 m) tapers gently into deep velvet black
-        assertTrue("z=16 m must taper softly (< 0.02), got $e16", e16 < 0.02f)
-        assertTrue("z=18 m must settle near pure black (< 0.008), got $e18", e18 < 0.008f)
+        // Mid-to-far auditorium (6–12 m) retains sweeping architectural light; 21.5 m back row settles softly to velvet
+        assertTrue("z=6 m must retain substantial auditorium bounce (> 0.28), got $e6", e6 > 0.28f)
+        assertTrue("z=9 m must remain visibly illuminated (> 0.12), got $e9", e9 > 0.12f)
+        assertTrue("z=12 m must retain far cone visibility (> 0.05), got $e12", e12 > 0.05f)
+        assertTrue("z=16.5 m must taper softly (< 0.03), got $e165", e165 < 0.03f)
+        assertTrue("z=21.5 m must settle near pure black (< 0.008), got $e215", e215 < 0.008f)
 
         // Near screen remains tightly focused on bright zones; far field widens smoothly into trapezoid cone
         assertTrue(near.sum() > mid.sum() * 1.8f)
         assertTrue(mid.sum() > far.sum() * 2.2f)
-        assertTrue(far.sum() > tail.sum() * 6f)
-        assertTrue(tail.sum() > rear.sum())
+        assertTrue(far.sum() > tail.sum() * 5f)
+        assertTrue(tail.sum() > rear.sum() * 2.5f)
         assertTrue(near[center] > 2f * near[wing])
         assertTrue(far[wing] / far[center] > near[wing] / near[center])
     }

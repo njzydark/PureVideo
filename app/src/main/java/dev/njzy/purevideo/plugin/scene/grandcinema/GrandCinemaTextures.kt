@@ -13,16 +13,14 @@ import kotlin.math.sin
 /**
  * Upload as SRGB with mipmaps and map bitmap row zero to the screen wall.
  *
- * Nyquist-safe Apple Cinema dark architectural optics calibrated for PICO Spatial SDK `6.3.4`'s
+ * Vision Pro velvet-dark architectural micro-texture calibrated for PICO Spatial SDK `6.3.4`'s
  * isotropic `LINEAR_MIPMAP_LINEAR` sampler (no hardware anisotropy exposed):
- * - Depth resolution `TEXTURE_HEIGHT = 1024` (~`2.01 cm/texel` over `20.6 m`, ~8–10 texels/groove),
- *   keeping the GPU one full mip level sharper at grazing angles than `2048px` while staying
- *   silky smooth with zero 4-texel jagged stair-stepping.
- * - **Ceiling (`20 cm` pitch, `0.56..1.00` → `0.80..1.00`)**: asymmetric screen-facing acoustic
- *   rib micro-bevel (~10 texels/period), crisp above Nyquist at `13.0–17.5 m` seats with zero moiré.
- * - **Floor (`16 cm` pitch, `0.64..1.00` → `0.84..1.00`)**: asymmetric screen-facing architectural
- *   micro-groove (~8 texels/period), with **100%** of both diffuse bounce and near-screen
- *   GGX grazing sheen modulated by the groove relief (zero unmodulated flat grey wash).
+ * - Depth resolution `TEXTURE_HEIGHT = 1024` (~`2.40 cm/texel` over `24.6 m`), keeping subtle
+ *   horizontal micro-texture cleanly visible above Nyquist with zero Venetian-blind striping.
+ * - **Ceiling (`18 cm` pitch, `0.85..1.00` → `~0.93..1.00`)**: refined velvet acoustic weave
+ *   revealing lush luminous area bounce first and understated architectural texture underneath.
+ * - **Floor (`15 cm` pitch, `0.87..1.00` → `~0.94..1.00`)**: refined velvet micro-groove finish
+ *   with **100%** of both diffuse bounce and near-to-mid GGX grazing sheen modulated smoothly.
  * - **Zero 8-bit dark contour banding**: deterministic `±0.4 / 255` triangular interleaved-gradient-
  *   noise dither before 8-bit quantization while keeping pure `0 -> #000000` untouched.
  */
@@ -30,8 +28,8 @@ internal object GrandCinemaTextures {
     internal const val DYNAMIC_WIDTH = GrandCinemaLightMask.SPAN * 32 // 256 px
     internal const val STATIC_WIDTH = 256
     internal const val TEXTURE_HEIGHT = 1024
-    internal const val CEILING_PITCH_METERS = 0.20f
-    internal const val FLOOR_PITCH_METERS = 0.16f
+    internal const val CEILING_PITCH_METERS = 0.18f
+    internal const val FLOOR_PITCH_METERS = 0.15f
 
     private fun srgbFloat(value: Float): Float {
         val c = value.coerceIn(0f, 1f)
@@ -80,9 +78,9 @@ internal object GrandCinemaTextures {
     }
 
     /**
-     * Pure JVM Nyquist-safe asymmetric architectural directional micro-bevel along depth [zMeters]:
-     * - Ceiling (`20 cm` period): `0.56..1.00` near screen, damping smoothly to `0.80..1.00` far.
-     * - Floor (`16 cm` period): `0.64..1.00` near screen, damping smoothly to `0.84..1.00` far.
+     * Pure JVM Vision Pro velvet architectural micro-texture along depth [zMeters]:
+     * - Ceiling (`18 cm` period): `0.85..1.00` near screen, damping smoothly to `~0.93..1.00` far.
+     * - Floor (`15 cm` period): `0.87..1.00` near screen, damping smoothly to `~0.94..1.00` far.
      */
     internal fun architecturalRibModulation(
         zMeters: Float,
@@ -93,22 +91,22 @@ internal object GrandCinemaTextures {
         val pitch = if (ceiling) CEILING_PITCH_METERS else FLOOR_PITCH_METERS
         val cycle = safeZ / pitch
         val phi = (2.0 * PI * cycle).toFloat()
-        // Smooth C∞ asymmetric screen-facing micro-bevel: luminous front shoulder facing `-z`,
-        // shadowed recessed architectural groove behind — zero stair-step aliasing.
-        val asym = 0.70f * cos(phi - 0.54f) + 0.24f * sin(2f * phi - 0.22f) + 0.06f * cos(3f * phi)
-        // Exact analytical bounds of `asym` are [-0.717021, +0.885346] (span 1.602367).
-        val rawWave = ((asym + 0.717021f) / 1.602367f).coerceIn(0f, 1f)
+        // Smooth C∞ velvet micro-texture: broad luminous gradient first, delicate directional weave
+        // underneath — completely eliminating corrugated/Venetian-blind striping.
+        val asym = 0.86f * cos(phi - 0.35f) + 0.14f * sin(2f * phi - 0.15f)
+        // Exact analytical bounds of `asym` are [-0.828965, +0.956760] (span 1.785725).
+        val rawWave = ((asym + 0.828965f) / 1.785725f).coerceIn(0f, 1f)
 
-        val farFade = smooth((safeZ - 4.5f) / 9.0f)
-        val contrastScale = 1f - farFade * (if (ceiling) 0.55f else 0.56f)
-        val baseAmplitude = if (ceiling) 0.436f else 0.356f
+        val farFade = smooth((safeZ - 5.0f) / 10.0f)
+        val contrastScale = 1f - farFade * (if (ceiling) 0.53f else 0.54f)
+        val baseAmplitude = if (ceiling) 0.15f else 0.13f
         val effectiveAmplitude = baseAmplitude * contrastScale
 
-        // Subtle organic groove-to-groove variation (<= 1.0%) avoiding robotic repetition
-        val organicAmp = 0.010f * (1f - 0.50f * farFade)
+        // Subtle organic groove-to-groove variation (<= 0.5%) avoiding robotic repetition
+        val organicAmp = 0.005f * (1f - 0.50f * farFade)
         val organic = 1f - organicAmp * (0.5f - 0.5f * sin(cycle * 1.618f) * cos(cycle * 0.37f))
 
-        val minFloor = if (ceiling) 0.56f else 0.64f
+        val minFloor = if (ceiling) 0.85f else 0.87f
         return ((1f - effectiveAmplitude * (1f - rawWave)) * organic).coerceIn(minFloor, 1f)
     }
 
@@ -140,9 +138,7 @@ internal object GrandCinemaTextures {
             GrandCinemaLightMask.row(zFromScreen, weights)
             val areaTotal = GrandCinemaLightMask.totalEnergyAtDepth(zFromScreen)
             val rib = architecturalRibModulation(z, depth, ceiling)
-            val screenBevel =
-                if (ceiling) smooth((zFromScreen - 0.04f) / 0.14f)
-                else smooth((zFromScreen - 0.02f) / 0.11f)
+            val screenBevel = smooth((zFromScreen - 0.01f) / 0.06f)
             val backFade = smooth((depth - z) / 2.8f)
             val ggxRatio =
                 if (!ceiling && areaTotal > 1e-5f) floorGrazingSpecular(zFromScreen) / areaTotal
@@ -193,9 +189,7 @@ internal object GrandCinemaTextures {
             val zFromScreen = z + geometry.frontZ - geometry.screenZ
             val areaTotal = GrandCinemaLightMask.totalEnergyAtDepth(zFromScreen)
             val ggx = if (ceiling) 0f else floorGrazingSpecular(zFromScreen)
-            val screenBevel =
-                if (ceiling) smooth((zFromScreen - 0.04f) / 0.14f)
-                else smooth((zFromScreen - 0.02f) / 0.11f)
+            val screenBevel = smooth((zFromScreen - 0.01f) / 0.06f)
             val backFade = smooth((depth - z) / 2.8f)
             val rib = architecturalRibModulation(z, depth, ceiling)
             val rowEnergy =

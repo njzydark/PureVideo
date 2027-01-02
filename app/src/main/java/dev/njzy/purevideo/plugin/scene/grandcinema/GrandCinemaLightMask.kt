@@ -17,13 +17,14 @@ import kotlin.math.sqrt
 internal object GrandCinemaLightMask {
     const val SPAN = 8
     private const val STRIP = CINEMA_FRAME_WIDTH / ROOM_ZONES
-    private const val VELVET_DECAY_METERS = 9.5f
-    private const val VELVET_DECAY_POWER = 1.65f
+    private const val EMITTER_NEAR_METERS = 0.16f
+    private const val VELVET_DECAY_METERS = 11.5f
+    private const val VELVET_DECAY_POWER = 1.60f
 
-    /** Auditorium-scale depth bounce energy at distance [z] ahead of the screen wall (`10–14 m` sweep). */
+    /** Auditorium-scale depth bounce energy at distance [z] ahead of the screen wall (`12–15 m` sweep). */
     internal fun totalEnergyAtDepth(z: Float): Float {
         if (z <= 0f) return 0f
-        val near = 0.28f
+        val near = EMITTER_NEAR_METERS
         val far = near + CINEMA_MAX_HEIGHT
         val a = sqrt(z * z + near * near)
         val b = sqrt(z * z + far * far)
@@ -32,13 +33,13 @@ internal object GrandCinemaLightMask {
     }
 
     // Integrate cos(screen) * cos(surface) / distance^2 over a vertical rectangular emitter,
-    // modulated by the tight velvet depth decay so far floor/ceiling sink cleanly to `#000000`.
+    // modulated by the auditorium-scale velvet depth decay so far floor/ceiling sink cleanly to `#000000`.
     fun row(z: Float, weights: FloatArray) {
         if (z <= 0f) {
             weights.fill(0f)
             return
         }
-        val near = 0.28f
+        val near = EMITTER_NEAR_METERS
         val far = near + CINEMA_MAX_HEIGHT
         val a = sqrt(z * z + near * near)
         val b = sqrt(z * z + far * far)

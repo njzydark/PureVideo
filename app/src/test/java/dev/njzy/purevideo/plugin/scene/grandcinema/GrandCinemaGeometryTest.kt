@@ -42,15 +42,18 @@ class GrandCinemaGeometryTest {
         val scope = grandCinemaRoom(GrandCinemaSeat.MIDDLE, 2.39f)
         assertEquals(15.6f, scope.screenWidth, 1e-5f)
         assertEquals(15.6f / 2.39f, scope.screenHeight, 1e-5f)
-        assertEquals(-0.75f, scope.floorY, 1e-5f)
+        assertEquals(0.55f, scope.screenY, 1e-5f)
+        assertEquals(0.55f - scope.screenHeight * 0.5f - 0.30f, scope.floorY, 1e-5f)
         assertEquals(0.30f, scope.screenY - scope.screenHeight * 0.5f - scope.floorY, 1e-5f)
         assertEquals(0.26f, scope.ceilingY - scope.screenY - scope.screenHeight * 0.5f, 1e-5f)
 
-        // 16:9 unfolds to 13.24 m × 7.45 m (+61% area vs legacy 10.42 m × 5.86 m)
+        // 16:9 unfolds to 13.24 m × 7.45 m (+61% area vs legacy 10.42 m × 5.86 m), centered at exact +0.55 m eye-relative
         val hd = grandCinemaRoom(GrandCinemaSeat.MIDDLE, 16f / 9f)
         assertEquals(7.45f, hd.screenHeight, 1e-5f)
         assertEquals(7.45f * 16f / 9f, hd.screenWidth, 1e-4f)
         assertTrue(hd.screenWidth * hd.screenHeight > 98f)
+        assertEquals(0.55f, hd.screenY, 1e-5f)
+        assertEquals(0.55f - 7.45f * 0.5f - 0.30f, hd.floorY, 1e-5f)
         assertEquals(0.30f, hd.screenY - hd.screenHeight * 0.5f - hd.floorY, 1e-5f)
         assertEquals(0.26f, hd.ceilingY - hd.screenY - hd.screenHeight * 0.5f, 1e-5f)
     }
@@ -59,16 +62,16 @@ class GrandCinemaGeometryTest {
     fun seatChangeTranslatesBothWallsWithTheScreen() {
         val seats =
             listOf(
-                GrandCinemaSeat.FRONT to 9.5f,
-                GrandCinemaSeat.MIDDLE to 13.0f,
-                GrandCinemaSeat.BACK to 17.5f,
+                GrandCinemaSeat.FRONT to 12.0f,
+                GrandCinemaSeat.MIDDLE to 16.5f,
+                GrandCinemaSeat.BACK to 21.5f,
             )
         for ((seat, distance) in seats) {
             val room = grandCinemaRoom(seat, 2.39f)
             assertEquals(-distance, room.screenZ, 1e-5f)
             assertEquals(-distance - 0.1f, room.frontZ, 1e-5f)
-            assertEquals(20.5f - distance, room.backZ, 1e-5f)
-            assertEquals(20.6f, room.backZ - room.frontZ, 1e-5f)
+            assertEquals(24.5f - distance, room.backZ, 1e-5f)
+            assertEquals(24.6f, room.backZ - room.frontZ, 1e-5f)
             assertEquals(maxOf(14.5f, room.screenWidth * 0.5f + 5.5f), room.halfRoomWidth, 1e-5f)
             assertTrue("halfRoomWidth must stay >= 14.5 m to avoid trapezoid clipping", room.halfRoomWidth >= 14.5f)
         }
@@ -76,14 +79,18 @@ class GrandCinemaGeometryTest {
 
     @Test
     fun balconyLowersTheWholeRoomWithoutChangingRowOrScreenSize() {
-        val levelDelta = GrandCinemaLevel.FLOOR.floorY - GrandCinemaLevel.BALCONY.floorY
-        assertEquals(1.35f, levelDelta, 1e-5f)
-        assertEquals(-2.10f, GrandCinemaLevel.BALCONY.floorY, 1e-5f)
+        val levelDelta = GrandCinemaLevel.FLOOR.screenCenterOffsetY - GrandCinemaLevel.BALCONY.screenCenterOffsetY
+        assertEquals(1.10f, levelDelta, 1e-5f)
+        assertEquals(+0.55f, GrandCinemaLevel.FLOOR.screenCenterOffsetY, 1e-5f)
+        assertEquals(-0.55f, GrandCinemaLevel.BALCONY.screenCenterOffsetY, 1e-5f)
+        assertEquals(0f, GrandCinemaStagePresenter().originEyeHeightOffsetMeters, 0f)
         for (seat in GrandCinemaSeat.entries) {
             for (aspect in listOf(16f / 9f, 2.39f, 2.76f)) {
                 val floor = grandCinemaRoom(seat, aspect, GrandCinemaLevel.FLOOR)
                 assertEquals(floor, grandCinemaRoom(seat, aspect))
+                assertEquals(+0.55f, floor.screenY, 1e-5f)
                 val balcony = grandCinemaRoom(seat, aspect, GrandCinemaLevel.BALCONY)
+                assertEquals(-0.55f, balcony.screenY, 1e-5f)
                 assertEquals(floor.screenWidth, balcony.screenWidth, 0f)
                 assertEquals(floor.screenHeight, balcony.screenHeight, 0f)
                 assertEquals(floor.screenZ, balcony.screenZ, 0f)
@@ -122,17 +129,17 @@ class GrandCinemaGeometryTest {
 
     @Test
     fun allRoomCornersStayInsideDomeCenteredAtEyeHeight() {
-        assertEquals(32f, CINEMA_DOME_RADIUS, 1e-5f)
+        assertEquals(38f, CINEMA_DOME_RADIUS, 1e-5f)
         for (seat in GrandCinemaSeat.entries) {
             for (level in GrandCinemaLevel.entries) {
                 for (aspect in listOf(16f / 9f, 2.39f)) {
                     val room = grandCinemaRoom(seat, aspect, level, minTopClearance = 0.72f)
                     val farZ = maxOf(abs(room.frontZ), abs(room.backZ))
-                    val farY = maxOf(abs(room.floorY - 1.5f), abs(room.ceilingY - 1.5f))
+                    val farY = maxOf(abs(room.floorY), abs(room.ceilingY)) + 1.5f
                     val cornerDist = hypot(hypot(room.halfRoomWidth, farZ), farY)
                     assertTrue(
-                        "Corner dist $cornerDist must leave >= 6 m safety margin inside dome radius $CINEMA_DOME_RADIUS",
-                        cornerDist < CINEMA_DOME_RADIUS - 6f,
+                        "Corner dist $cornerDist must leave >= 10 m safety margin inside dome radius $CINEMA_DOME_RADIUS",
+                        cornerDist < CINEMA_DOME_RADIUS - 10f,
                     )
                 }
             }

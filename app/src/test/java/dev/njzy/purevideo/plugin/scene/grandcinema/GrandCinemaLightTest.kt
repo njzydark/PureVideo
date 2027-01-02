@@ -167,4 +167,18 @@ class GrandCinemaLightTest {
         assertTrue(leftWall.r in 0.05f..0.15f)
         assertEquals(Rgb(), rightWall)
     }
+
+    @Test
+    fun bouncePreserves78PercentChromaticFidelityForWarmFireAndCoolBlue() {
+        val fullWarm = light { _, _ -> warm }
+        val fullCool = light { _, _ -> cool }
+        val w = fullWarm.floor.first()
+        val c = fullCool.floor.first()
+        // 0.22 neutral + 0.78 color gives ~4.45x dominant/minor channel ratio (rich warm fire / deep blue, never grey)
+        assertTrue("Expected rich warm saturation ratio r/b > 4.0, got ${w.r / w.b}", w.r / w.b > 4.0f)
+        assertTrue("Expected rich cool saturation ratio b/r > 4.0, got ${c.b / c.r}", c.b / c.r > 4.0f)
+        // Near-black input (<= 0.02) stays bit-exact #000000
+        val nearBlack = light { _, _ -> Rgb(0.019f, 0.015f, 0.010f) }
+        assertEquals(GrandCinemaRoomLight(dark, dark), nearBlack)
+    }
 }

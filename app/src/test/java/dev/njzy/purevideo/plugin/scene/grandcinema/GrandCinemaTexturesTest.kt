@@ -11,13 +11,13 @@ class GrandCinemaTexturesTest {
         assertEquals(1024, GrandCinemaTextures.TEXTURE_HEIGHT)
         assertEquals(256, GrandCinemaTextures.DYNAMIC_WIDTH)
         assertEquals(256, GrandCinemaTextures.STATIC_WIDTH)
-        assertEquals(0.20f, GrandCinemaTextures.CEILING_PITCH_METERS, 1e-5f)
-        assertEquals(0.16f, GrandCinemaTextures.FLOOR_PITCH_METERS, 1e-5f)
+        assertEquals(0.18f, GrandCinemaTextures.CEILING_PITCH_METERS, 1e-5f)
+        assertEquals(0.15f, GrandCinemaTextures.FLOOR_PITCH_METERS, 1e-5f)
     }
 
     @Test
-    fun architecturalRibModulation_providesCrispAsymmetricCeilingAndFloorGrooves() {
-        val depth = 20.6f
+    fun architecturalRibModulation_providesRefinedVelvetCeilingAndFloorMicroTexture() {
+        val depth = 24.6f
         val step = depth / GrandCinemaTextures.TEXTURE_HEIGHT
 
         var ceilMin = Float.POSITIVE_INFINITY
@@ -36,25 +36,25 @@ class GrandCinemaTexturesTest {
             floorMin = minOf(floorMin, f)
             floorMax = maxOf(floorMax, f)
 
-            // Smooth C∞ bevel across ~8-10 texels/groove (no harsh 4-texel staircase)
-            assertTrue("Ceiling step too harsh at i=$i: delta=${abs(c - prevCeil)}", abs(c - prevCeil) < 0.25f)
-            assertTrue("Floor step too harsh at i=$i: delta=${abs(f - prevFloor)}", abs(f - prevFloor) < 0.25f)
+            // Silky C∞ velvet wave (no harsh corrugated / Venetian-blind steps)
+            assertTrue("Ceiling step too harsh at i=$i: delta=${abs(c - prevCeil)}", abs(c - prevCeil) < 0.10f)
+            assertTrue("Floor step too harsh at i=$i: delta=${abs(f - prevFloor)}", abs(f - prevFloor) < 0.10f)
             prevCeil = c
             prevFloor = f
         }
 
-        // Ceiling: crisp asymmetric acoustic ribs 0.56..1.00 near screen
-        assertTrue("Ceiling min $ceilMin out of [0.56, 0.60]", ceilMin in 0.56f..0.60f)
+        // Ceiling: restrained 15% velvet acoustic micro-texture 0.85..1.00 near screen
+        assertTrue("Ceiling min $ceilMin out of [0.85, 0.87]", ceilMin in 0.85f..0.87f)
         assertTrue("Ceiling max $ceilMax should reach >= 0.99", ceilMax >= 0.99f)
 
-        // Floor: crisp asymmetric architectural micro-grooves 0.64..1.00 near screen
-        assertTrue("Floor min $floorMin out of [0.64, 0.68]", floorMin in 0.64f..0.68f)
+        // Floor: restrained 13% velvet architectural micro-texture 0.87..1.00 near screen
+        assertTrue("Floor min $floorMin out of [0.87, 0.89]", floorMin in 0.87f..0.89f)
         assertTrue("Floor max $floorMax should reach >= 0.99", floorMax >= 0.99f)
     }
 
     @Test
     fun antiMoireDampingAndGgxFloorSheenArePhysicallyConsistent() {
-        val depth = 20.6f
+        val depth = 24.6f
         fun rangeAt(zStart: Float, zEnd: Float, ceiling: Boolean): Pair<Float, Float> {
             var lo = Float.POSITIVE_INFINITY
             var hi = Float.NEGATIVE_INFINITY
@@ -68,15 +68,15 @@ class GrandCinemaTexturesTest {
             return lo to hi
         }
 
-        val (nearCeilLo, nearCeilHi) = rangeAt(0.4f, 4.0f, ceiling = true)
-        val (farCeilLo, farCeilHi) = rangeAt(13.5f, 16.5f, ceiling = true)
+        val (nearCeilLo, nearCeilHi) = rangeAt(0.4f, 4.5f, ceiling = true)
+        val (farCeilLo, farCeilHi) = rangeAt(15.0f, 18.0f, ceiling = true)
         assertTrue("Far ceiling must damp vs near", (farCeilHi - farCeilLo) < (nearCeilHi - nearCeilLo) * 0.55f)
-        assertTrue("Far ceiling settles >= 0.79, got $farCeilLo", farCeilLo >= 0.79f)
+        assertTrue("Far ceiling settles >= 0.92, got $farCeilLo", farCeilLo >= 0.92f)
 
-        val (nearFloorLo, nearFloorHi) = rangeAt(0.4f, 4.0f, ceiling = false)
-        val (farFloorLo, farFloorHi) = rangeAt(13.5f, 16.5f, ceiling = false)
+        val (nearFloorLo, nearFloorHi) = rangeAt(0.4f, 4.5f, ceiling = false)
+        val (farFloorLo, farFloorHi) = rangeAt(15.0f, 18.0f, ceiling = false)
         assertTrue("Far floor must damp vs near", (farFloorHi - farFloorLo) < (nearFloorHi - nearFloorLo) * 0.55f)
-        assertTrue("Far floor settles >= 0.83, got $farFloorLo", farFloorLo >= 0.83f)
+        assertTrue("Far floor settles >= 0.93, got $farFloorLo", farFloorLo >= 0.93f)
 
         // Floor GGX grazing sheen peaks near screen (0.85 m), stays lush through ~3 m, and vanishes far
         val peakSpec = GrandCinemaTextures.floorGrazingSpecular(0.85f)
@@ -86,14 +86,16 @@ class GrandCinemaTexturesTest {
         assertTrue("Mid GGX floor specular ($midSpec) should remain visible (> 0.05)", midSpec > 0.05f)
         assertTrue("Far GGX floor specular ($farSpec) must decay < 0.005", farSpec < 0.005f)
 
-        // Auditorium-scale bounce carries luminous energy across z=1..9 m and tapers softly toward 18 m
+        // Auditorium-scale 11.5 m bounce sweeps smoothly across 1..15 m and tapers softly toward 21.5 m
         val e1 = GrandCinemaLightMask.totalEnergyAtDepth(1.0f)
         val e5 = GrandCinemaLightMask.totalEnergyAtDepth(5.0f)
         val e9 = GrandCinemaLightMask.totalEnergyAtDepth(9.0f)
-        val e18 = GrandCinemaLightMask.totalEnergyAtDepth(18.0f)
-        assertTrue("Expected smooth auditorium progression e1($e1)>e5($e5)>e9($e9)>e18($e18)", e1 > e5 && e5 > e9 && e9 > e18)
-        assertTrue("Mid auditorium (z=6 m) must retain substantial bounce (> 0.22)", GrandCinemaLightMask.totalEnergyAtDepth(6.0f) > 0.22f)
-        assertTrue("Rear tail (z=18 m) must taper near black (< 0.008), got $e18", e18 < 0.008f)
+        val e12 = GrandCinemaLightMask.totalEnergyAtDepth(12.0f)
+        val e21 = GrandCinemaLightMask.totalEnergyAtDepth(21.5f)
+        assertTrue("Expected smooth auditorium progression e1($e1)>e5($e5)>e9($e9)>e12($e12)>e21($e21)", e1 > e5 && e5 > e9 && e9 > e12 && e12 > e21)
+        assertTrue("Mid auditorium (z=6 m) must retain substantial bounce (> 0.28)", GrandCinemaLightMask.totalEnergyAtDepth(6.0f) > 0.28f)
+        assertTrue("Far auditorium (z=12 m) must remain visible (> 0.05), got $e12", e12 > 0.05f)
+        assertTrue("Back row (z=21.5 m) must taper near black (< 0.008), got $e21", e21 < 0.008f)
     }
 
     @Test

@@ -115,6 +115,7 @@ class GrandCinemaScenePlugin : CinemaScenePlugin {
 }
 
 internal class GrandCinemaStagePresenter : StageScenePresenter {
+    override val originEyeHeightOffsetMeters: Float = 0f
     override val prefersSingleRowAboveDanmaku: Boolean = true
 
     @Volatile private var activeSurfaces: GrandCinemaSurfaces? = null

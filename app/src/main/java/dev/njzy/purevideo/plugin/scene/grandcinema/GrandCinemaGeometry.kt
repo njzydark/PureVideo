@@ -14,16 +14,22 @@ internal const val CINEMA_FRAME_HEIGHT = CINEMA_MAX_HEIGHT
 internal const val CINEMA_TOP_CLEARANCE = 0.26f
 internal const val CINEMA_BOTTOM_CLEARANCE = 0.30f
 internal const val CINEMA_CLEARANCE = CINEMA_BOTTOM_CLEARANCE
-internal const val CINEMA_DOME_RADIUS = 32f
+internal const val CINEMA_DOME_RADIUS = 38f
 
+/**
+ * Vision Pro / THX golden-HFOV auditorium seat rows:
+ * - FRONT (`12.0 m`): 2.39:1 `66.0°` / 16:9 `57.8°` — immersive IMAX front row
+ * - MIDDLE (`16.5 m`): 2.39:1 `50.6°` / 16:9 `43.7°` — THX / Vision Pro golden no-head-turn center
+ * - BACK (`21.5 m`): 2.39:1 `39.9°` / 16:9 `34.2°` — effortless panoramic back row
+ */
 internal enum class GrandCinemaSeat(
     val paramValue: String,
     val label: String,
     val distance: Float,
 ) {
-    FRONT("front", "前", 9.5f),
-    MIDDLE("middle", "中", 13.0f),
-    BACK("back", "后", 17.5f);
+    FRONT("front", "前", 12.0f),
+    MIDDLE("middle", "中", 16.5f),
+    BACK("back", "后", 21.5f);
 
     companion object {
         fun fromParam(raw: String?): GrandCinemaSeat =
@@ -31,16 +37,18 @@ internal enum class GrandCinemaSeat(
     }
 }
 
-// Keep tracked head poses untouched. Lower the hall so Floor centers the towering 7.45 m screen
-// with a natural theater tilt (+7.3° middle / +10.0° front) while Balcony elevates the viewer to
-// a level panoramic `-2.10 m` vantage (1.35 m tier separation).
+/**
+ * Pure eye-height-relative auditorium tiers (`y = 0` anchored at real HMD eye height `origin.y`):
+ * - FLOOR (`+0.55 m`): gentle `+1.9°` natural cinema gaze elevation at Middle regardless of aspect/posture
+ * - BALCONY (`-0.55 m`): level-to-slightly-downward `-1.9°` panoramic balcony (`1.10 m` tier separation)
+ */
 internal enum class GrandCinemaLevel(
     val paramValue: String,
     val label: String,
-    val floorY: Float,
+    val screenCenterOffsetY: Float,
 ) {
-    FLOOR("floor", "一楼", -0.75f),
-    BALCONY("balcony", "包厢", -2.10f);
+    FLOOR("floor", "一楼", +0.55f),
+    BALCONY("balcony", "包厢", -0.55f);
 
     companion object {
         fun fromParam(raw: String?): GrandCinemaLevel =
@@ -72,9 +80,10 @@ internal data class GrandCinemaRoomGeometry(
 }
 
 /**
- * Stage meters. Fits the image cleanly inside the `15.6 m × 7.45 m` hybrid IMAX envelope with
- * tight architectural floor (`0.30 m`) and ceiling (`0.26 m`) shadow reveals hugging the active
- * screen height; changing seats translates the entire hall without rotating tracked head poses.
+ * Eye-relative Stage meters (`y = 0` at real user eye height). Fits the image cleanly inside the
+ * `15.6 m × 7.45 m` hybrid IMAX envelope centered at `level.screenCenterOffsetY` with tight
+ * architectural floor (`0.30 m`) and ceiling (`0.26 m`) shadow reveals hugging the active screen
+ * height; changing seats translates the entire hall without rotating tracked head poses.
  */
 internal fun grandCinemaRoom(
     seat: GrandCinemaSeat,
@@ -86,15 +95,15 @@ internal fun grandCinemaRoom(
     val screenWidth = minOf(CINEMA_FRAME_WIDTH, CINEMA_MAX_HEIGHT * ratio)
     val screenHeight = minOf(CINEMA_MAX_HEIGHT, CINEMA_FRAME_WIDTH / ratio)
     val screenZ = -seat.distance
-    val floorY = level.floorY
     val topClearance =
         maxOf(
             CINEMA_TOP_CLEARANCE,
             (if (minTopClearance.isFinite()) minTopClearance else CINEMA_TOP_CLEARANCE)
                 .coerceAtMost(STAGE_SINGLE_ROW_DANMAKU_MAX_TOP_CLEARANCE_METERS),
         )
-    val screenY = floorY + CINEMA_BOTTOM_CLEARANCE + screenHeight * 0.5f
-    val ceilingY = floorY + CINEMA_BOTTOM_CLEARANCE + screenHeight + topClearance
+    val screenY = level.screenCenterOffsetY
+    val floorY = screenY - screenHeight * 0.5f - CINEMA_BOTTOM_CLEARANCE
+    val ceilingY = screenY + screenHeight * 0.5f + topClearance
     return GrandCinemaRoomGeometry(
         screenWidth = screenWidth,
         screenHeight = screenHeight,
