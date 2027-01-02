@@ -27,11 +27,11 @@ import dev.njzy.purevideo.core.scene.STAGE_SINGLE_ROW_DANMAKU_MAX_TOP_CLEARANCE_
 import dev.njzy.purevideo.ui.Rgb
 import kotlin.math.pow
 
-// Calibrated Apple-Cinema linear-radiance gains matching PICO Filament's sRGB-decoded UnlitMaterial
-// Color4: translucent ~55-80/255 pools directly ahead of bright screen regions, rapid velvet decay
-// to pure `#000000` toward the viewer's feet and beyond the screen edges (no grey-box wash).
-internal const val CINEMA_FLOOR_LIGHT_GAIN = 0.68f
-internal const val CINEMA_CEILING_LIGHT_GAIN = 0.58f
+// Calibrated Apple Vision Pro auditorium-scale linear-radiance gains matching PICO Filament's
+// sRGB-decoded UnlitMaterial Color4: rich luminous bounce pools sweeping 10–14 m down the hall
+// while keeping pure-black scenes bit-exact `#000000` with zero lifted grey floor.
+internal const val CINEMA_FLOOR_LIGHT_GAIN = 0.82f
+internal const val CINEMA_CEILING_LIGHT_GAIN = 0.74f
 
 /**
  * Encodes a linear radiance value in `[0, 1]` to sRGB for PICO Spatial SDK's `UnlitMaterial.setBaseColor`,
@@ -210,7 +210,7 @@ internal class GrandCinemaSurfaces : AutoCloseable {
                     additiveLightSurface = true,
                 )
             )
-            setLight(GrandCinemaRoomLight.uniform(Rgb(0.115f, 0.122f, 0.134f)))
+            setLight(GrandCinemaRoomLight.uniform(Rgb(0.145f, 0.152f, 0.165f)))
         }
         // Matte pure-black front backing wall behind the giant screen frame (tall enough for max 7.45m
         // height + max 0.72m above-screen danmaku ceiling clearance so no gap ever opens when lifted).
@@ -222,7 +222,8 @@ internal class GrandCinemaSurfaces : AutoCloseable {
                     maxOf(CINEMA_TOP_CLEARANCE, STAGE_SINGLE_ROW_DANMAKU_MAX_TOP_CLEARANCE_METERS) +
                     0.4f,
             )
-        val fullFrontWall = own(MeshResource.createVideoPanel(CINEMA_FRAME_WIDTH + 6f, frontWallH, 0f))
+        val frontWallW = maxOf(CINEMA_FRAME_WIDTH + 6f, geometry.halfRoomWidth * 2f)
+        val fullFrontWall = own(MeshResource.createVideoPanel(frontWallW, frontWallH, 0f))
         attachHorizontal(fullFrontWall, geometry.floorY + frontWallH * 0.5f, geometry.frontZ, additiveLightSurface = false)
     }
 

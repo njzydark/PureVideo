@@ -27,7 +27,7 @@ import kotlin.math.sin
  *   noise dither before 8-bit quantization while keeping pure `0 -> #000000` untouched.
  */
 internal object GrandCinemaTextures {
-    internal const val DYNAMIC_WIDTH = GrandCinemaLightMask.SPAN * 32 // 192 px
+    internal const val DYNAMIC_WIDTH = GrandCinemaLightMask.SPAN * 32 // 256 px
     internal const val STATIC_WIDTH = 256
     internal const val TEXTURE_HEIGHT = 1024
     internal const val CEILING_PITCH_METERS = 0.20f
@@ -99,7 +99,7 @@ internal object GrandCinemaTextures {
         // Exact analytical bounds of `asym` are [-0.717021, +0.885346] (span 1.602367).
         val rawWave = ((asym + 0.717021f) / 1.602367f).coerceIn(0f, 1f)
 
-        val farFade = smooth((safeZ - 2.2f) / 6.0f)
+        val farFade = smooth((safeZ - 4.5f) / 9.0f)
         val contrastScale = 1f - farFade * (if (ceiling) 0.55f else 0.56f)
         val baseAmplitude = if (ceiling) 0.436f else 0.356f
         val effectiveAmplitude = baseAmplitude * contrastScale
@@ -113,20 +113,20 @@ internal object GrandCinemaTextures {
     }
 
     /**
-     * Near-screen GGX-inspired grazing specular sheen band for the auditorium floor (`0.12..2.0 m`
-     * ahead of the bottom edge of the screen), catching rich screen-bottom color reflections along
-     * the screen-facing architectural micro-bevels while decaying rapidly to zero toward the seats.
+     * Near-to-mid auditorium GGX-inspired grazing specular sheen band for the floor (`0.2..4.5 m`
+     * ahead of the bottom edge of the screen), catching lush screen-bottom color reflections along
+     * the screen-facing architectural micro-bevels while tapering naturally toward the seats.
      */
     internal fun floorGrazingSpecular(zFromScreen: Float): Float {
         if (zFromScreen <= 0f) return 0f
-        val peakZ = 0.45f
+        val peakZ = 0.85f
         val u = zFromScreen / peakZ
         val lobe = u * exp(1f - u)
-        val tail = exp(-(zFromScreen / 1.85f).pow(2f))
+        val tail = exp(-(zFromScreen / 4.2f).pow(2f))
         return (0.24f * lobe * tail).coerceIn(0f, 0.30f)
     }
 
-    // Each of the 12 dynamic strips shares this Nyquist-safe 192×1024 mipmapped architectural finish.
+    // Each of the 12 dynamic strips shares this Nyquist-safe 256×1024 mipmapped architectural finish.
     private fun strip(ceiling: Boolean): Bitmap {
         val width = DYNAMIC_WIDTH
         val height = TEXTURE_HEIGHT
@@ -143,7 +143,7 @@ internal object GrandCinemaTextures {
             val screenBevel =
                 if (ceiling) smooth((zFromScreen - 0.04f) / 0.14f)
                 else smooth((zFromScreen - 0.02f) / 0.11f)
-            val backFade = smooth((depth - z) / 2.2f)
+            val backFade = smooth((depth - z) / 2.8f)
             val ggxRatio =
                 if (!ceiling && areaTotal > 1e-5f) floorGrazingSpecular(zFromScreen) / areaTotal
                 else 0f
@@ -185,7 +185,7 @@ internal object GrandCinemaTextures {
         val across =
             FloatArray(width) { col ->
                 val wx = abs((2f * col / (width - 1) - 1f) * halfRoomW)
-                1f - smooth((wx - halfScreenW * 0.72f) / (halfScreenW * 0.52f))
+                1f - smooth((wx - halfScreenW * 0.85f) / (halfScreenW * 0.75f))
             }
         val pixels = IntArray(width * height)
         for (row in 0 until height) {
@@ -196,7 +196,7 @@ internal object GrandCinemaTextures {
             val screenBevel =
                 if (ceiling) smooth((zFromScreen - 0.04f) / 0.14f)
                 else smooth((zFromScreen - 0.02f) / 0.11f)
-            val backFade = smooth((depth - z) / 2.2f)
+            val backFade = smooth((depth - z) / 2.8f)
             val rib = architecturalRibModulation(z, depth, ceiling)
             val rowEnergy =
                 (if (ceiling) areaTotal * 0.94f else areaTotal * 0.88f + ggx) * rib * screenBevel * backFade

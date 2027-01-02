@@ -69,7 +69,8 @@ class GrandCinemaGeometryTest {
             assertEquals(-distance - 0.1f, room.frontZ, 1e-5f)
             assertEquals(20.5f - distance, room.backZ, 1e-5f)
             assertEquals(20.6f, room.backZ - room.frontZ, 1e-5f)
-            assertEquals(room.screenWidth * 0.5f + 2.6f, room.halfRoomWidth, 1e-5f)
+            assertEquals(maxOf(14.5f, room.screenWidth * 0.5f + 5.5f), room.halfRoomWidth, 1e-5f)
+            assertTrue("halfRoomWidth must stay >= 14.5 m to avoid trapezoid clipping", room.halfRoomWidth >= 14.5f)
         }
     }
 
@@ -121,7 +122,7 @@ class GrandCinemaGeometryTest {
 
     @Test
     fun allRoomCornersStayInsideDomeCenteredAtEyeHeight() {
-        assertEquals(28f, CINEMA_DOME_RADIUS, 1e-5f)
+        assertEquals(32f, CINEMA_DOME_RADIUS, 1e-5f)
         for (seat in GrandCinemaSeat.entries) {
             for (level in GrandCinemaLevel.entries) {
                 for (aspect in listOf(16f / 9f, 2.39f)) {
@@ -130,8 +131,8 @@ class GrandCinemaGeometryTest {
                     val farY = maxOf(abs(room.floorY - 1.5f), abs(room.ceilingY - 1.5f))
                     val cornerDist = hypot(hypot(room.halfRoomWidth, farZ), farY)
                     assertTrue(
-                        "Corner dist $cornerDist must leave safety margin inside dome radius $CINEMA_DOME_RADIUS",
-                        cornerDist < CINEMA_DOME_RADIUS - 3f,
+                        "Corner dist $cornerDist must leave >= 6 m safety margin inside dome radius $CINEMA_DOME_RADIUS",
+                        cornerDist < CINEMA_DOME_RADIUS - 6f,
                     )
                 }
             }

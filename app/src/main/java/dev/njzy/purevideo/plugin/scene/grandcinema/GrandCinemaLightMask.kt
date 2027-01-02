@@ -8,17 +8,19 @@ import kotlin.math.pow
 import kotlin.math.sqrt
 
 /**
- * One strip of a Lambertian area light. With `ROOM_ZONES = 12`, `SPAN = 6` gives each strip a
- * generous `7.8 m` physical footprint (`6 * 15.6 m / 12`) so overlapping strips stay 100% free of
- * vertical seams while rolling off smoothly past the screen edges into pure velvet `#000000`.
+ * One strip of a Lambertian area light. With `ROOM_ZONES = 12`, `SPAN = 8` gives each strip an
+ * auditorium-scale `10.4 m` physical footprint (`±5.2 m` wingspan, `DYNAMIC_WIDTH = 256 px`,
+ * exact `stride = 32`) so overlapping strips stay 100% free of vertical seams while spreading
+ * smoothly into Apple Vision Pro's sweeping architectural trapezoidal light cone at `z = 5–12 m`,
+ * yet remaining tightly focused on bright screen regions near the screen wall (`z < 2 m`).
  */
 internal object GrandCinemaLightMask {
-    const val SPAN = 6
+    const val SPAN = 8
     private const val STRIP = CINEMA_FRAME_WIDTH / ROOM_ZONES
-    private const val VELVET_DECAY_METERS = 2.15f
-    private const val VELVET_DECAY_POWER = 1.90f
+    private const val VELVET_DECAY_METERS = 9.5f
+    private const val VELVET_DECAY_POWER = 1.65f
 
-    /** Tight Apple-Cinema velvet depth total energy at distance [z] ahead of the screen wall. */
+    /** Auditorium-scale depth bounce energy at distance [z] ahead of the screen wall (`10–14 m` sweep). */
     internal fun totalEnergyAtDepth(z: Float): Float {
         if (z <= 0f) return 0f
         val near = 0.28f
@@ -26,7 +28,7 @@ internal object GrandCinemaLightMask {
         val a = sqrt(z * z + near * near)
         val b = sqrt(z * z + far * far)
         val velvet = exp(-(z / VELVET_DECAY_METERS).pow(VELVET_DECAY_POWER))
-        return (0.58f * (PI.toFloat() * 0.5f) * z * (1f / a - 1f / b) * velvet).coerceIn(0f, 1f)
+        return (0.78f * (PI.toFloat() * 0.5f) * z * (1f / a - 1f / b) * velvet).coerceIn(0f, 1f)
     }
 
     // Integrate cos(screen) * cos(surface) / distance^2 over a vertical rectangular emitter,

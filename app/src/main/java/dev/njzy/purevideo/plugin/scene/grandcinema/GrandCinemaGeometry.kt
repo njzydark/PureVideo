@@ -14,7 +14,7 @@ internal const val CINEMA_FRAME_HEIGHT = CINEMA_MAX_HEIGHT
 internal const val CINEMA_TOP_CLEARANCE = 0.26f
 internal const val CINEMA_BOTTOM_CLEARANCE = 0.30f
 internal const val CINEMA_CLEARANCE = CINEMA_BOTTOM_CLEARANCE
-internal const val CINEMA_DOME_RADIUS = 28f
+internal const val CINEMA_DOME_RADIUS = 32f
 
 internal enum class GrandCinemaSeat(
     val paramValue: String,
@@ -102,7 +102,7 @@ internal fun grandCinemaRoom(
         screenZ = screenZ,
         floorY = floorY,
         ceilingY = ceilingY,
-        halfRoomWidth = screenWidth * 0.5f + 2.6f,
+        halfRoomWidth = maxOf(14.5f, screenWidth * 0.5f + 5.5f),
         frontZ = screenZ - 0.1f,
         backZ = screenZ + GrandCinemaSeat.BACK.distance + 3f,
     )

@@ -9,7 +9,7 @@ class GrandCinemaTexturesTest {
     @Test
     fun nyquistSafeDepthResolutionAndPitchSurviveIsotropicMipmapping() {
         assertEquals(1024, GrandCinemaTextures.TEXTURE_HEIGHT)
-        assertEquals(192, GrandCinemaTextures.DYNAMIC_WIDTH)
+        assertEquals(256, GrandCinemaTextures.DYNAMIC_WIDTH)
         assertEquals(256, GrandCinemaTextures.STATIC_WIDTH)
         assertEquals(0.20f, GrandCinemaTextures.CEILING_PITCH_METERS, 1e-5f)
         assertEquals(0.16f, GrandCinemaTextures.FLOOR_PITCH_METERS, 1e-5f)
@@ -68,32 +68,32 @@ class GrandCinemaTexturesTest {
             return lo to hi
         }
 
-        val (nearCeilLo, nearCeilHi) = rangeAt(0.4f, 1.8f, ceiling = true)
-        val (farCeilLo, farCeilHi) = rangeAt(8.5f, 10.5f, ceiling = true)
+        val (nearCeilLo, nearCeilHi) = rangeAt(0.4f, 4.0f, ceiling = true)
+        val (farCeilLo, farCeilHi) = rangeAt(13.5f, 16.5f, ceiling = true)
         assertTrue("Far ceiling must damp vs near", (farCeilHi - farCeilLo) < (nearCeilHi - nearCeilLo) * 0.55f)
         assertTrue("Far ceiling settles >= 0.79, got $farCeilLo", farCeilLo >= 0.79f)
 
-        val (nearFloorLo, nearFloorHi) = rangeAt(0.4f, 1.8f, ceiling = false)
-        val (farFloorLo, farFloorHi) = rangeAt(8.5f, 10.5f, ceiling = false)
+        val (nearFloorLo, nearFloorHi) = rangeAt(0.4f, 4.0f, ceiling = false)
+        val (farFloorLo, farFloorHi) = rangeAt(13.5f, 16.5f, ceiling = false)
         assertTrue("Far floor must damp vs near", (farFloorHi - farFloorLo) < (nearFloorHi - nearFloorLo) * 0.55f)
         assertTrue("Far floor settles >= 0.83, got $farFloorLo", farFloorLo >= 0.83f)
 
-        // Floor GGX grazing sheen peaks near screen (0.45 m) and vanishes far from screen
-        val peakSpec = GrandCinemaTextures.floorGrazingSpecular(0.45f)
-        val farSpec = GrandCinemaTextures.floorGrazingSpecular(4.5f)
+        // Floor GGX grazing sheen peaks near screen (0.85 m), stays lush through ~3 m, and vanishes far
+        val peakSpec = GrandCinemaTextures.floorGrazingSpecular(0.85f)
+        val midSpec = GrandCinemaTextures.floorGrazingSpecular(2.5f)
+        val farSpec = GrandCinemaTextures.floorGrazingSpecular(9.5f)
         assertTrue("Peak GGX floor specular ($peakSpec) should be in [0.18, 0.28]", peakSpec in 0.18f..0.28f)
+        assertTrue("Mid GGX floor specular ($midSpec) should remain visible (> 0.05)", midSpec > 0.05f)
         assertTrue("Far GGX floor specular ($farSpec) must decay < 0.005", farSpec < 0.005f)
 
-        // Velvet depth decay stays strong in front of screen and hits bit-exact #000000 at all viewer rows
-        assertTrue("Near screen light pool should be luminous", GrandCinemaLightMask.totalEnergyAtDepth(0.6f) > 0.25f)
-        for (seat in GrandCinemaSeat.entries) {
-            val energyAtSeat = GrandCinemaLightMask.totalEnergyAtDepth(seat.distance)
-            assertEquals(
-                "Viewer row ${seat.paramValue} (${seat.distance} m) must sink to exact #000000 velvet",
-                0,
-                GrandCinemaTextures.quantizeSrgbChannel(energyAtSeat, 0, 0),
-            )
-        }
+        // Auditorium-scale bounce carries luminous energy across z=1..9 m and tapers softly toward 18 m
+        val e1 = GrandCinemaLightMask.totalEnergyAtDepth(1.0f)
+        val e5 = GrandCinemaLightMask.totalEnergyAtDepth(5.0f)
+        val e9 = GrandCinemaLightMask.totalEnergyAtDepth(9.0f)
+        val e18 = GrandCinemaLightMask.totalEnergyAtDepth(18.0f)
+        assertTrue("Expected smooth auditorium progression e1($e1)>e5($e5)>e9($e9)>e18($e18)", e1 > e5 && e5 > e9 && e9 > e18)
+        assertTrue("Mid auditorium (z=6 m) must retain substantial bounce (> 0.22)", GrandCinemaLightMask.totalEnergyAtDepth(6.0f) > 0.22f)
+        assertTrue("Rear tail (z=18 m) must taper near black (< 0.008), got $e18", e18 < 0.008f)
     }
 
     @Test
