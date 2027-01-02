@@ -1146,6 +1146,8 @@ data class Prefs(
     // Unified CinemaScenePlugin SPI persistence (replaces per-theater hardcoded flags; "" derives from legacy pureBlack/envDim)
     val activeSceneId: String = "",
     val sceneParams: Map<String, Map<String, String>> = emptyMap(),
+    // Movie & timeline dynamic scene director master toggle (Tier 3 global pref, default true)
+    val sceneDirectorEnabled: Boolean = true,
     val corner: Int = 0,
     // Auto-advance to the next TV episode after a short countdown when current episode finishes
     val autoPlayNext: Boolean = true,
@@ -1586,6 +1588,7 @@ data class GlobalCinemaPrefs(
     val pureBlackHideHands: Boolean = false,
     val activeSceneId: String = "",
     val sceneParams: Map<String, Map<String, String>> = emptyMap(),
+    val sceneDirectorEnabled: Boolean = true,
     val corner: Int = 0,
     val dmMode: Int = 0,
     val dmPosition: Int = 0,
@@ -1749,6 +1752,10 @@ fun parseGlobalCinemaPrefsJson(
             subtitleStyleVersion = CURRENT_SUBTITLE_STYLE_VERSION,
             activeSceneId = resolvedActiveSceneId,
             sceneParams = migratedSceneParams,
+            sceneDirectorEnabled =
+                if (jsonObj.has("sceneDirectorEnabled") && !jsonObj.get("sceneDirectorEnabled").isJsonNull)
+                    parsed.sceneDirectorEnabled
+                else true,
             dmAlpha =
                 if (jsonObj.has("dmAlpha") && !jsonObj.get("dmAlpha").isJsonNull)
                     parsed.dmAlpha
@@ -1865,6 +1872,7 @@ fun sanitizeGlobalCinemaPrefs(g: GlobalCinemaPrefs): GlobalCinemaPrefs =
                 CinemaEnvMode.PASSTHROUGH -> dev.njzy.purevideo.core.scene.SCENE_ID_PASSTHROUGH
             },
         sceneParams = dev.njzy.purevideo.core.scene.sanitizeRawSceneParamsMap(g.sceneParams),
+        sceneDirectorEnabled = g.sceneDirectorEnabled,
         corner = g.corner.coerceIn(0, SQUARE_CORNER_LEVEL),
         dmMode = g.dmMode.coerceIn(0, 2),
         dmPosition = g.dmPosition.coerceIn(0, 1),
@@ -1928,6 +1936,7 @@ fun extractGlobalCinemaPrefs(
             pureBlackHideHands = p.pureBlackHideHands,
             activeSceneId = dev.njzy.purevideo.core.scene.resolveRequestedSceneId(p),
             sceneParams = dev.njzy.purevideo.core.scene.sanitizeRawSceneParamsMap(p.sceneParams),
+            sceneDirectorEnabled = p.sceneDirectorEnabled,
             corner = p.corner,
             dmMode = p.dmMode,
             dmPosition = p.dmPosition,
@@ -2029,6 +2038,7 @@ fun applyGlobalCinemaPrefs(
         pureBlackHideHands = g.pureBlackHideHands,
         activeSceneId = effectiveSceneId,
         sceneParams = g.sceneParams,
+        sceneDirectorEnabled = g.sceneDirectorEnabled,
         corner = g.corner,
         autoPlayNext = g.autoPlayNext,
         autoPauseOnDoff = g.autoPauseOnDoff,
