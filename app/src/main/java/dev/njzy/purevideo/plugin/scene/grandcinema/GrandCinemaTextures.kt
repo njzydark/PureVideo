@@ -199,10 +199,10 @@ internal object GrandCinemaTextures {
     /**
      * Soft 4-edge feathered mask (`64 × 128`) for the ultra-subtle curved charcoal side curtain
      * wings: `u = 0` hugs the screen side bezel, `u -> 1` dissolves smoothly into `#000000` over
-     * `4.2 m` depth, and `v` feathers softly at floor & ceiling junctions with zero hard polygon
-     * creases. Linear peak `~0.86` utilizes full 8-bit texture precision while pairing with
-     * `sideWallBounce (0.18) * CINEMA_SIDE_WING_LIGHT_GAIN (0.24)` for restrained `rgb(10..16)`
-     * post-tonemap dark charcoal contours on bright scenes and exact `#000000` on black.
+     * `4.6 m` depth (`2.4 m` open outward flare), and `v` feathers softly at floor & ceiling junctions
+     * with zero hard polygon creases. Linear peak `~0.86` utilizes full 8-bit texture precision while
+     * pairing with `sideWallBounce (0.18) * CINEMA_SIDE_WING_LIGHT_GAIN (0.24)` for restrained
+     * `rgb(10..16)` post-tonemap dark charcoal contours on bright scenes and exact `#000000` on black.
      */
     fun sideWingMask(): Bitmap {
         val width = SIDE_WING_WIDTH
@@ -257,11 +257,13 @@ internal object GrandCinemaTextures {
                 }
                 val wx = (2f * col / (width - 1) - 1f) * halfRoomW
                 val canopy = GrandCinemaLightMask.ellipticalCanopyEnvelope(wx, zFromScreen)
-                if (canopy <= 1e-6f) {
+                val outerEdgeFade = 1f - smooth((abs(wx) - halfRoomW * 0.72f) / (halfRoomW * 0.26f))
+                val combined = canopy * outerEdgeFade
+                if (combined <= 1e-6f) {
                     pixels[row * width + col] = 0xff000000.toInt()
                     continue
                 }
-                val light = (rowEnergy * canopy).coerceIn(0f, 1f)
+                val light = (rowEnergy * combined).coerceIn(0f, 1f)
                 pixels[row * width + col] = packStaticPixel(light, col, row)
             }
         }

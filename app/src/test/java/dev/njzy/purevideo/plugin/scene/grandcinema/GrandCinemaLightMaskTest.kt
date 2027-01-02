@@ -76,19 +76,26 @@ class GrandCinemaLightMaskTest {
     }
 
     @Test
-    fun ellipticalCanopyEnvelope_isOneInsideCoreSymmetricAndZeroSeamAcrossMirroredStrips() {
-        assertEquals(11.4f, GrandCinemaLightMask.CANOPY_ELLIPSE_RX_METERS, 1e-5f)
-        assertEquals(12.2f, GrandCinemaLightMask.CANOPY_ELLIPSE_RZ_METERS, 1e-5f)
+    fun ellipticalCanopyEnvelope_isWideOblateBorderlessGaussianAndZeroSeamAcrossMirroredStrips() {
+        assertEquals(16.5f, GrandCinemaLightMask.CANOPY_ELLIPSE_RX_METERS, 1e-5f)
+        assertEquals(13.8f, GrandCinemaLightMask.CANOPY_ELLIPSE_RZ_METERS, 1e-5f)
+        assertTrue(
+            "Horizontal canopy semi-axis must be wider than depth semi-axis to avoid saucer pinching",
+            GrandCinemaLightMask.CANOPY_ELLIPSE_RX_METERS > GrandCinemaLightMask.CANOPY_ELLIPSE_RZ_METERS,
+        )
 
-        // Core (r <= 0.62) holds flat 1.0f with zero dimming directly above/below the screen
+        // Core (r <= 0.45) holds flat 1.0f; giant screen corners (±7.8 m, z=1 m) must NOT pinch (< 0.5% drop)
         assertEquals(1f, GrandCinemaLightMask.ellipticalCanopyEnvelope(0f, 0f), 1e-6f)
-        assertEquals(1f, GrandCinemaLightMask.ellipticalCanopyEnvelope(6.5f, 2.0f), 1e-6f)
+        assertEquals(1f, GrandCinemaLightMask.ellipticalCanopyEnvelope(6.0f, 2.0f), 1e-6f)
+        val screenCorner = GrandCinemaLightMask.ellipticalCanopyEnvelope(CINEMA_FRAME_WIDTH * 0.5f, 1.0f)
+        assertTrue("Screen corner (±7.8 m, z=1 m) must stay >= 0.99 without pinching, got $screenCorner", screenCorner >= 0.99f)
         assertEquals(0f, GrandCinemaLightMask.ellipticalCanopyEnvelope(Float.NaN, 2.0f), 0f)
         assertEquals(0f, GrandCinemaLightMask.ellipticalCanopyEnvelope(2.0f, Float.POSITIVE_INFINITY), 0f)
 
-        // Exact mirror symmetry in xWorld & monotonic smooth C1 decay along r in [0.62, 1.06] -> exact 0.0
+        // Exact mirror symmetry in xWorld & smooth Mach-band-free monotonic Gaussian decay (no steep cliff)
         var prev = 1f
-        for (step in 62..112) {
+        var maxStepDrop = 0f
+        for (step in 45..220) {
             val r = step / 100f
             val x = r * GrandCinemaLightMask.CANOPY_ELLIPSE_RX_METERS * 0.70710677f
             val z = r * GrandCinemaLightMask.CANOPY_ELLIPSE_RZ_METERS * 0.70710677f
@@ -96,9 +103,15 @@ class GrandCinemaLightMaskTest {
             val eNeg = GrandCinemaLightMask.ellipticalCanopyEnvelope(-x, z)
             assertEquals("Symmetric xWorld at r=$r", ePos, eNeg, 1e-6f)
             assertTrue("Monotonic decay at r=$r: $ePos <= $prev", ePos <= prev + 1e-6f)
-            if (r >= 1.06f) assertEquals("Zero outside outer arc at r=$r", 0f, ePos, 1e-6f)
+            maxStepDrop = maxOf(maxStepDrop, prev - ePos)
             prev = ePos
         }
+        assertTrue("Gaussian tail must never have a steep saucer cliff (maxStepDrop=$maxStepDrop)", maxStepDrop < 0.015f)
+        assertTrue("Extreme outer radius (r=2.2) settles near 0 (< 0.005), got $prev", prev < 0.005f)
+
+        // Mid-auditorium wide diagonal (x=10 m, z=5 m) retains generous open bounce (> 0.80)
+        val midOpen = GrandCinemaLightMask.ellipticalCanopyEnvelope(10.0f, 5.0f)
+        assertTrue("Mid auditorium off-axis must stay open (> 0.80), got $midOpen", midOpen > 0.80f)
 
         // Verify 6 mirrored strip pairs (0..5 left, 11..6 mirrored UV right) match exact stripWorldX symmetry
         // and sum cleanly to ellipticalCanopyEnvelope(xWorld, z) * totalEnergyAtDepth(z) with 0 vertical seams

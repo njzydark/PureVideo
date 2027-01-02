@@ -12,22 +12,25 @@ import kotlin.math.sqrt
  * One strip of a Lambertian area light. With `ROOM_ZONES = 12`, `SPAN = 8` gives each strip an
  * auditorium-scale `10.4 m` physical footprint (`±5.2 m` wingspan, `DYNAMIC_WIDTH = 128 px`,
  * exact `stride = 16`) so 6 mirrored symmetric strip pairs stay 100% free of vertical seams while
- * multiplying cleanly with [ellipticalCanopyEnvelope] into Apple Vision Pro's rounded semi-elliptical
- * canopy & floor glow silhouette (`avp_20.5`).
+ * multiplying cleanly with [ellipticalCanopyEnvelope]'s wide oblate C∞ Gaussian falloff for a
+ * borderless Apple Vision Pro canopy & floor glow with zero Mach-band saucer rings.
  */
 internal object GrandCinemaLightMask {
     const val SPAN = 8
-    internal const val CANOPY_ELLIPSE_RX_METERS = 11.4f
-    internal const val CANOPY_ELLIPSE_RZ_METERS = 12.2f
+    internal const val CANOPY_ELLIPSE_RX_METERS = 16.5f
+    internal const val CANOPY_ELLIPSE_RZ_METERS = 13.8f
+    private const val CANOPY_CORE_RADIUS = 0.45f
+    private const val CANOPY_GAUSSIAN_SIGMA = 0.48f
     private const val STRIP = CINEMA_FRAME_WIDTH / ROOM_ZONES
     private const val EMITTER_NEAR_METERS = 0.16f
     private const val VELVET_DECAY_METERS = 11.5f
     private const val VELVET_DECAY_POWER = 1.60f
 
     /**
-     * Smooth semi-elliptical auditorium canopy & floor light envelope (`r <= 0.62 -> 1.0`,
-     * `0.62..1.06 -> smooth C1 cubic decay to 0.0`), turning wide rectangular strips into an
-     * organic rounded Vision Pro ceiling & floor halo with zero seams.
+     * Wide oblate C∞ Gaussian canopy & floor light envelope (`rx = 16.5 m > rz = 13.8 m`,
+     * `r <= 0.45 -> 1.0`, `r > 0.45 -> exp(-0.5 * ((r - 0.45) / 0.48)^2)`):
+     * preserves `~0.998` full width at the giant screen corners (`±7.8 m`), opens generously across
+     * mid-auditorium, and melts invisibly into `#000000` with zero Mach-band saucer outline.
      */
     internal fun ellipticalCanopyEnvelope(
         xWorld: Float,
@@ -39,10 +42,9 @@ internal object GrandCinemaLightMask {
         val rx = canopyRx.coerceAtLeast(0.5f)
         val rz = canopyRz.coerceAtLeast(0.5f)
         val r = hypot(abs(xWorld) / rx, maxOf(0f, zFromScreen) / rz)
-        if (r <= 0.62f) return 1f
-        if (r >= 1.06f) return 0f
-        val t = (r - 0.62f) / (1.06f - 0.62f)
-        return 1f - t * t * (3f - 2f * t)
+        if (r <= CANOPY_CORE_RADIUS) return 1f
+        val u = (r - CANOPY_CORE_RADIUS) / CANOPY_GAUSSIAN_SIGMA
+        return exp(-0.5f * u * u).coerceIn(0f, 1f)
     }
 
     /** Auditorium-scale depth bounce energy at distance [z] ahead of the screen wall (`12–15 m` sweep). */

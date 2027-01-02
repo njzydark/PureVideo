@@ -35,8 +35,8 @@ internal const val CINEMA_CEILING_LIGHT_GAIN = 0.60f
 internal const val CINEMA_SIDE_WING_LIGHT_GAIN = 0.24f
 
 private const val SIDE_WING_SEGMENTS = 10
-private const val SIDE_WING_DEPTH_METERS = 4.2f
-private const val SIDE_WING_FLARE_METERS = 1.8f
+private const val SIDE_WING_DEPTH_METERS = 4.6f
+private const val SIDE_WING_FLARE_METERS = 2.4f
 
 /**
  * Encodes a linear radiance value in `[0, 1]` to sRGB for PICO Spatial SDK's `UnlitMaterial.setBaseColor`,
