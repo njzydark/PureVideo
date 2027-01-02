@@ -8,9 +8,11 @@ import dev.njzy.purevideo.core.model.resolveDanmakuTiltDeg
 import dev.njzy.purevideo.core.model.resolveDanmakuZOffsetDp
 import dev.njzy.purevideo.ui.AmbientField
 import dev.njzy.purevideo.ui.computeAboveScreenDanmakuHeightDp
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.sin
 
 /**
@@ -27,6 +29,148 @@ fun computeStageOrigin(x: Float, z: Float, forwardX: Float, forwardZ: Float): St
     if (!x.isFinite() || !z.isFinite() || !forwardX.isFinite() || !forwardZ.isFinite()) return null
     if (forwardX * forwardX + forwardZ * forwardZ < 0.01f) return null
     return StageOrigin(x, z, atan2(-forwardX, -forwardZ))
+}
+
+const val DEFAULT_STAGE_WINDOW_SEAT_DISTANCE_METERS = 1.8f
+const val MIN_STAGE_WINDOW_SEAT_DISTANCE_METERS = 0.8f
+const val MAX_STAGE_WINDOW_SEAT_DISTANCE_METERS = 3.5f
+const val STAGE_ORIGIN_SYNC_POS_THRESHOLD_METERS = 0.03f
+const val STAGE_ORIGIN_SYNC_YAW_THRESHOLD_RAD = 0.014f
+
+/**
+ * Window-aligned [StageOrigin] plus the clamped horizontal seat distance so steady-state pose sync
+ * can reuse the cached viewing distance without reading HMD head micro-motion.
+ */
+data class WindowAlignedStageOrigin(
+    val origin: StageOrigin,
+    val seatDistanceMeters: Float,
+)
+
+/**
+ * Computes a horizontal [StageOrigin] collinear with the player `WindowContainer`'s real pose in
+ * the Stage root coordinate space:
+ * - Derives horizontal forward via right-handed `up × rightHorizontal = (rz, 0, -rx)` so pitched
+ *   windows (e.g. lying down at 45°+) never degenerate or skew yaw.
+ * - Verifies forward direction against optional `(forwardCheckX, forwardCheckZ)` when its
+ *   horizontal projection exceeds `0.05`.
+ * - Projects `(window - eye)` onto the horizontal forward axis and clamps to `[0.8, 3.5] m`
+ *   (defaulting to `defaultSeatDistanceMeters`, `1.8 m` when no eye position is available).
+ * - Places `StageOrigin` at `(wx - seatDistance * fx, wz - seatDistance * fz, yaw)` so the giant
+ *   screen, bottom control bar, resize handles, and viewer seat stay collinear with `0.0°` skew.
+ */
+fun computeWindowAlignedStageOriginSample(
+    windowX: Float,
+    windowZ: Float,
+    rightX: Float,
+    rightZ: Float,
+    forwardCheckX: Float = 0f,
+    forwardCheckZ: Float = 0f,
+    eyeX: Float? = null,
+    eyeZ: Float? = null,
+    defaultSeatDistanceMeters: Float = DEFAULT_STAGE_WINDOW_SEAT_DISTANCE_METERS,
+    minSeatDistanceMeters: Float = MIN_STAGE_WINDOW_SEAT_DISTANCE_METERS,
+    maxSeatDistanceMeters: Float = MAX_STAGE_WINDOW_SEAT_DISTANCE_METERS,
+): WindowAlignedStageOrigin? {
+    if (!windowX.isFinite() || !windowZ.isFinite() || !rightX.isFinite() || !rightZ.isFinite()) {
+        return null
+    }
+    val rightLen = hypot(rightX, rightZ)
+    if (!rightLen.isFinite() || rightLen < 1e-4f) return null
+    val rx = rightX / rightLen
+    val rz = rightZ / rightLen
+
+    // Right-handed: up (0, 1, 0) × rightHorizontal (rx, 0, rz) = (rz, 0, -rx)
+    var fx = rz
+    var fz = -rx
+    if (forwardCheckX.isFinite() && forwardCheckZ.isFinite()) {
+        val checkLen = hypot(forwardCheckX, forwardCheckZ)
+        if (checkLen > 0.05f && fx * forwardCheckX + fz * forwardCheckZ < 0f) {
+            fx = -fx
+            fz = -fz
+        }
+    }
+
+    val rawYaw = atan2(-fx, -fz)
+    val yaw = if (rawYaw == 0f) 0f else rawYaw
+    val safeMin = minSeatDistanceMeters.coerceAtLeast(0.1f)
+    val safeMax = maxSeatDistanceMeters.coerceAtLeast(safeMin)
+    val safeDefault =
+        (if (defaultSeatDistanceMeters.isFinite()) defaultSeatDistanceMeters
+            else DEFAULT_STAGE_WINDOW_SEAT_DISTANCE_METERS)
+            .coerceIn(safeMin, safeMax)
+    val seatDistance =
+        if (eyeX != null && eyeZ != null && eyeX.isFinite() && eyeZ.isFinite()) {
+            ((windowX - eyeX) * fx + (windowZ - eyeZ) * fz).coerceIn(safeMin, safeMax)
+        } else {
+            safeDefault
+        }
+    return WindowAlignedStageOrigin(
+        origin =
+            StageOrigin(
+                x = windowX - seatDistance * fx,
+                z = windowZ - seatDistance * fz,
+                yaw = yaw,
+            ),
+        seatDistanceMeters = seatDistance,
+    )
+}
+
+fun computeWindowAlignedStageOrigin(
+    windowX: Float,
+    windowZ: Float,
+    rightX: Float,
+    rightZ: Float,
+    forwardCheckX: Float = 0f,
+    forwardCheckZ: Float = 0f,
+    eyeX: Float? = null,
+    eyeZ: Float? = null,
+    defaultSeatDistanceMeters: Float = DEFAULT_STAGE_WINDOW_SEAT_DISTANCE_METERS,
+    minSeatDistanceMeters: Float = MIN_STAGE_WINDOW_SEAT_DISTANCE_METERS,
+    maxSeatDistanceMeters: Float = MAX_STAGE_WINDOW_SEAT_DISTANCE_METERS,
+): StageOrigin? =
+    computeWindowAlignedStageOriginSample(
+        windowX = windowX,
+        windowZ = windowZ,
+        rightX = rightX,
+        rightZ = rightZ,
+        forwardCheckX = forwardCheckX,
+        forwardCheckZ = forwardCheckZ,
+        eyeX = eyeX,
+        eyeZ = eyeZ,
+        defaultSeatDistanceMeters = defaultSeatDistanceMeters,
+        minSeatDistanceMeters = minSeatDistanceMeters,
+        maxSeatDistanceMeters = maxSeatDistanceMeters,
+    )?.origin
+
+/** Unsigned shortest angular distance in radians `[0, π]`, wrapping cleanly across `±π`. */
+fun angularDiffRad(a: Float, b: Float): Float {
+    if (!a.isFinite() || !b.isFinite()) return 0f
+    val twoPi = 2.0 * PI
+    var diff = (a.toDouble() - b.toDouble()) % twoPi
+    if (diff > PI) diff -= twoPi
+    if (diff < -PI) diff += twoPi
+    return abs(diff).toFloat()
+}
+
+/**
+ * Deadzone guard for steady-state window pose following (`> 3 cm` or `> 0.8°`) so tiny tracking
+ * noise never jitters the Stage room while intentional Recenter or CaptionBar drags snap cleanly.
+ */
+fun shouldSyncStageOrigin(
+    current: StageOrigin,
+    target: StageOrigin,
+    posThresholdMeters: Float = STAGE_ORIGIN_SYNC_POS_THRESHOLD_METERS,
+    yawThresholdRad: Float = STAGE_ORIGIN_SYNC_YAW_THRESHOLD_RAD,
+): Boolean {
+    if (
+        !current.x.isFinite() || !current.z.isFinite() || !current.yaw.isFinite() ||
+            !target.x.isFinite() || !target.z.isFinite() || !target.yaw.isFinite()
+    ) {
+        return false
+    }
+    val posDelta = hypot(target.x - current.x, target.z - current.z)
+    val yawDelta = angularDiffRad(current.yaw, target.yaw)
+    return posDelta > posThresholdMeters || yawDelta > yawThresholdRad
 }
 
 /**

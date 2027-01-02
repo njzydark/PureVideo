@@ -38,7 +38,7 @@ flowchart LR
 
 ## 3. `CinemaSceneHost`（单 Stage 宿主能力）与 `NativeLightSampler`
 
-- **严格单 Mixed Stage 复用**：全应用继续仅维护一个 `CINEMA_DIM_STAGE_ID`（`StageStyle.Mixed`）；`StageVideoBridge` 以 `panel.setParent(anchor)` 零重建借出并归还 `videoEntity` / `vignetteEntity`（完整保留 4K HDR10 / 杜比视界 / 3D MVC / AI 3D 零拷贝解码），退出或销毁竞态下绝不递归销毁借出实体。
+- **严格单 Mixed Stage 复用与零偏航对齐**：全应用继续仅维护一个 `CINEMA_DIM_STAGE_ID`（`StageStyle.Mixed`）；`StageVideoBridge` 以 `panel.setParent(anchor)` 零重建借出并归还 `videoEntity` / `vignetteEntity`（完整保留 4K HDR10 / 杜比视界 / 3D MVC / AI 3D 零拷贝解码），退出或销毁竞态下绝不递归销毁借出实体。入场、双容器（`Stage` + `WindowContainer`）Recenter 收敛与稳态 `120 ms` 窗口位姿同步均以 `windowAnchor` 的真实中心与水平右向轴（`up × rightHorizontal` 抗仰躺俯仰）计算 `StageOrigin`（`computeWindowAlignedStageOrigin`），仅在入场与 Recenter 时采样 HMD 观看距离并缓存，保证巨幕、底栏控制条与窗口缩放手柄 0.0° 严格共线且不随头部微动抖动。
 - **Stage 字幕与上方弹幕抗 Z-fighting**：
   - `computeStageCaptionZOffsetMeters()` 保证 Stage 字幕面板物理前移量同时满足 `>= 0.02 m` 与 `v1.0.58` `CAPTION_ANTI_Z_FIGHT_FLOOR_DP`（`3 dp`），面板内字幕与银幕内弹幕保持 `+0.5 dp` 分层，不重复叠加 3D 景深；
   - `computeStageAboveDanmakuStripLayout()` 同时支持 B 站与 `Kind.PLUGIN` 直播弹幕，按天花板可用高度限行并满足 `ON_SCREEN_DANMAKU_ANTI_Z_FIGHT_FLOOR_DP`（`2.5 dp`），Stage `AttachmentPanel` 挂载失败自动回落窗口渲染。

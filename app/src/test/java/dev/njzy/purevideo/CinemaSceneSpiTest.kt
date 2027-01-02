@@ -463,4 +463,184 @@ class CinemaSceneSpiTest {
         assertFalse(autoCropOff.sampleAmbient)
         assertTrue(autoCropOn.sampleAmbient)
     }
+
+    @Test
+    fun computeWindowAlignedStageOrigin_alignsCenteredAndYawedWindowsWithZeroSkew() {
+        // 1. Centered straight-ahead window at (0, -1.8), viewer eye at (0, 0)
+        val centered =
+            checkNotNull(
+                computeWindowAlignedStageOriginSample(
+                    windowX = 0f,
+                    windowZ = -1.8f,
+                    rightX = 1f,
+                    rightZ = 0f,
+                    forwardCheckX = 0f,
+                    forwardCheckZ = -1f,
+                    eyeX = 0f,
+                    eyeZ = 0f,
+                )
+            )
+        assertEquals(0f, centered.origin.x, 1e-4f)
+        assertEquals(0f, centered.origin.z, 1e-4f)
+        assertEquals(0f, centered.origin.yaw, 1e-4f)
+        assertEquals(1.8f, centered.seatDistanceMeters, 1e-4f)
+
+        // 2. Rotated windows at ±25°, ±90°, and 180° — giant screen stays strictly collinear with window normal
+        for (deg in listOf(-90.0, -25.0, 25.0, 90.0, 180.0)) {
+            val yaw = Math.toRadians(deg).toFloat()
+            val rx = cos(yaw)
+            val rz = -sin(yaw)
+            val fx = -sin(yaw)
+            val fz = -cos(yaw)
+            val eyeX = 0.4f
+            val eyeZ = -0.3f
+            val dist = 2.1f
+            val wx = eyeX + fx * dist
+            val wz = eyeZ + fz * dist
+
+            val sample =
+                checkNotNull(
+                    computeWindowAlignedStageOriginSample(
+                        windowX = wx,
+                        windowZ = wz,
+                        rightX = rx,
+                        rightZ = rz,
+                        forwardCheckX = fx,
+                        forwardCheckZ = fz,
+                        eyeX = eyeX,
+                        eyeZ = eyeZ,
+                    )
+                )
+            assertEquals("yaw mismatch at ${deg}deg", 0f, angularDiffRad(sample.origin.yaw, yaw), 1e-4f)
+            assertEquals("seatDist mismatch at ${deg}deg", dist, sample.seatDistanceMeters, 1e-4f)
+            assertEquals("origin.x mismatch at ${deg}deg", eyeX, sample.origin.x, 1e-4f)
+            assertEquals("origin.z mismatch at ${deg}deg", eyeZ, sample.origin.z, 1e-4f)
+
+            // Verify a giant screen placed at local (0, 0, -10) from origin lies on the exact window normal
+            val screenX = sample.origin.x + (-sin(sample.origin.yaw)) * 10f
+            val screenZ = sample.origin.z + (-cos(sample.origin.yaw)) * 10f
+            val lateralError = (screenX - wx) * rx + (screenZ - wz) * rz
+            assertEquals("screen lateral offset must be 0 at ${deg}deg", 0f, lateralError, 1e-3f)
+        }
+    }
+
+    @Test
+    fun computeWindowAlignedStageOrigin_handles45DegPitchDistanceClampAndMissingHmd() {
+        // 1. Lying down: window yawed +30° and pitched +45° around local X.
+        // Local +X stays purely horizontal while forwardCheck horizontal magnitude shrinks by cos(45°).
+        val yaw30 = Math.toRadians(30.0).toFloat()
+        val pitch45 = Math.toRadians(45.0).toFloat()
+        val rx = cos(yaw30)
+        val rz = -sin(yaw30)
+        val fxUnit = -sin(yaw30)
+        val fzUnit = -cos(yaw30)
+        val fxPitched = fxUnit * cos(pitch45)
+        val fzPitched = fzUnit * cos(pitch45)
+
+        val reclined =
+            checkNotNull(
+                computeWindowAlignedStageOrigin(
+                    windowX = fxUnit * 2.0f,
+                    windowZ = fzUnit * 2.0f,
+                    rightX = rx,
+                    rightZ = rz,
+                    forwardCheckX = fxPitched,
+                    forwardCheckZ = fzPitched,
+                    eyeX = 0f,
+                    eyeZ = 0f,
+                )
+            )
+        assertEquals(0f, angularDiffRad(reclined.yaw, yaw30), 1e-4f)
+        assertEquals(0f, reclined.x, 1e-4f)
+        assertEquals(0f, reclined.z, 1e-4f)
+
+        // 2. Seat distance clamping: too close (< 0.8 m) and too far (> 3.5 m)
+        val tooClose =
+            checkNotNull(
+                computeWindowAlignedStageOriginSample(
+                    windowX = 0f,
+                    windowZ = -0.25f,
+                    rightX = 1f,
+                    rightZ = 0f,
+                    forwardCheckX = 0f,
+                    forwardCheckZ = -1f,
+                    eyeX = 0f,
+                    eyeZ = 0f,
+                )
+            )
+        assertEquals(MIN_STAGE_WINDOW_SEAT_DISTANCE_METERS, tooClose.seatDistanceMeters, 1e-4f)
+        assertEquals(-0.25f + MIN_STAGE_WINDOW_SEAT_DISTANCE_METERS, tooClose.origin.z, 1e-4f)
+
+        val tooFar =
+            checkNotNull(
+                computeWindowAlignedStageOriginSample(
+                    windowX = 0f,
+                    windowZ = -6.0f,
+                    rightX = 1f,
+                    rightZ = 0f,
+                    forwardCheckX = 0f,
+                    forwardCheckZ = -1f,
+                    eyeX = 0f,
+                    eyeZ = 0f,
+                )
+            )
+        assertEquals(MAX_STAGE_WINDOW_SEAT_DISTANCE_METERS, tooFar.seatDistanceMeters, 1e-4f)
+        assertEquals(-6.0f + MAX_STAGE_WINDOW_SEAT_DISTANCE_METERS, tooFar.origin.z, 1e-4f)
+
+        // 3. No HMD eye supplied -> falls back to default 1.8 m along window normal
+        val noHmd =
+            checkNotNull(
+                computeWindowAlignedStageOriginSample(
+                    windowX = 1.2f,
+                    windowZ = -2.4f,
+                    rightX = 1f,
+                    rightZ = 0f,
+                    forwardCheckX = 0f,
+                    forwardCheckZ = -1f,
+                    eyeX = null,
+                    eyeZ = null,
+                )
+            )
+        assertEquals(DEFAULT_STAGE_WINDOW_SEAT_DISTANCE_METERS, noHmd.seatDistanceMeters, 1e-4f)
+        assertEquals(1.2f, noHmd.origin.x, 1e-4f)
+        assertEquals(-2.4f + DEFAULT_STAGE_WINDOW_SEAT_DISTANCE_METERS, noHmd.origin.z, 1e-4f)
+
+        // 4. Forward sign check protects against mirrored right vector; degenerate right returns null
+        val flipped =
+            checkNotNull(
+                computeWindowAlignedStageOrigin(
+                    windowX = 0f,
+                    windowZ = -1.8f,
+                    rightX = -1f,
+                    rightZ = 0f,
+                    forwardCheckX = 0f,
+                    forwardCheckZ = -1f,
+                    eyeX = 0f,
+                    eyeZ = 0f,
+                )
+            )
+        assertEquals(0f, angularDiffRad(flipped.yaw, 0f), 1e-4f)
+        assertNull(computeWindowAlignedStageOrigin(0f, -1.8f, 0f, 0f))
+        assertNull(computeWindowAlignedStageOrigin(Float.NaN, -1.8f, 1f, 0f))
+    }
+
+    @Test
+    fun angularDiffRadAndShouldSyncStageOrigin_wrapPiBoundaryAndEnforceDeadzone() {
+        val pi = PI.toFloat()
+        assertEquals(0f, angularDiffRad(pi, -pi), 1e-5f)
+        assertEquals(0f, angularDiffRad(-pi, pi), 1e-5f)
+        assertEquals(0.08f, angularDiffRad(pi - 0.04f, -pi + 0.04f), 1e-4f)
+        assertEquals(0.08f, angularDiffRad(-pi + 0.04f, pi - 0.04f), 1e-4f)
+        assertEquals(pi, angularDiffRad(0f, pi), 1e-5f)
+
+        val base = StageOrigin(x = 0.2f, z = -0.3f, yaw = pi - 0.005f)
+        // Inside 3 cm & 0.014 rad (~0.8°) deadzone across the ±π wrap -> must NOT trigger sync
+        assertFalse(shouldSyncStageOrigin(base, StageOrigin(x = 0.22f, z = -0.31f, yaw = -pi + 0.005f)))
+        // Position exceeds 3 cm -> MUST trigger sync
+        assertTrue(shouldSyncStageOrigin(base, StageOrigin(x = 0.24f, z = -0.3f, yaw = base.yaw)))
+        // Yaw exceeds 0.014 rad across ±π wrap -> MUST trigger sync
+        assertTrue(shouldSyncStageOrigin(base, StageOrigin(x = base.x, z = base.z, yaw = -pi + 0.02f)))
+        // Non-finite target never triggers sync
+        assertFalse(shouldSyncStageOrigin(base, StageOrigin(x = Float.NaN, z = 0f, yaw = 0f)))
+    }
 }

@@ -37,6 +37,7 @@ import dev.njzy.purevideo.core.model.DanmakuDisplayMode
 import dev.njzy.purevideo.core.model.DanmakuPosition
 import dev.njzy.purevideo.core.model.Kind
 import dev.njzy.purevideo.core.model.Prefs
+import dev.njzy.purevideo.core.scene.DEFAULT_STAGE_WINDOW_SEAT_DISTANCE_METERS
 import dev.njzy.purevideo.core.scene.ResolvedCinemaSceneState
 import dev.njzy.purevideo.core.scene.StageDanmakuStripLayout
 import dev.njzy.purevideo.core.scene.StageOrigin
@@ -45,7 +46,10 @@ import dev.njzy.purevideo.core.scene.StageScreenPlacement
 import dev.njzy.purevideo.core.scene.computeStageAboveDanmakuStripLayout
 import dev.njzy.purevideo.core.scene.computeStageCaptionZOffsetMeters
 import dev.njzy.purevideo.core.scene.computeStageOrigin
+import dev.njzy.purevideo.core.scene.computeWindowAlignedStageOriginSample
 import dev.njzy.purevideo.core.scene.projectStagePoseHorizontalMeters
+import dev.njzy.purevideo.core.scene.shouldSyncStageOrigin
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -57,6 +61,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 
 private const val SCENE_HOST_TAG = "PureVideoSceneHost"
+private val STAGE_RECENTER_CONVERGENCE_DELAYS_MS = longArrayOf(0L, 80L, 180L, 320L, 500L, 750L)
+private const val STAGE_WINDOW_SYNC_INTERVAL_MS = 120L
 
 internal class StageHostHandle(
     val content: SpatialViewContent,
@@ -260,9 +266,20 @@ internal class StageVideoBridge(
     vignette: Entity?,
     val presenter: StageScenePresenter,
 ) {
+    internal data class AlignmentObservation(
+        val source: String,
+        val origin: StageOrigin,
+        val winCenterX: Float? = null,
+        val winCenterZ: Float? = null,
+        val winYawDeg: Float? = null,
+        val seatDistMeters: Float = DEFAULT_STAGE_WINDOW_SEAT_DISTANCE_METERS,
+    )
+
     private val panels = listOfNotNull(video, vignette)
     private val originalParents = mutableMapOf<Entity, Entity>()
     private val domeScales = mutableMapOf<Entity, Vector3>()
+    private var windowAnchor: Entity? =
+        runCatching { video.getParent() }.getOrNull()?.takeIf { video in window.entities && it.valid && it.scene != null }
     private var reference: Entity? = null
     private var pivot: Entity? = null
     private var mount: Entity? = null
@@ -271,38 +288,167 @@ internal class StageVideoBridge(
     private var overhead: Entity? = null
     private var floorY = 0f
     private var screenZ = 0f
+    private var currentDomeRadius = 20f
+    private var cachedSeatDistanceMeters = DEFAULT_STAGE_WINDOW_SEAT_DISTANCE_METERS
     private var closed = false
     var currentOrigin: StageOrigin = StageOrigin()
         private set
 
-    // Sample HMD horizontal facing once on entry; never parent the theater to the live head pose.
-    suspend fun sampleEntryOrigin(): StageOrigin {
-        val base = stage.curtain.getParent() ?: return StageOrigin()
-        try {
+    private fun resolveLiveWindowAnchor(): Entity? {
+        if (mount == null && video.valid && video in window.entities) {
+            val parent = runCatching { video.getParent() }.getOrNull()
+            if (parent != null && parent.valid && parent.scene != null) {
+                windowAnchor = parent
+            }
+        }
+        return windowAnchor?.takeIf { it.valid && it.scene != null && it !== mount }
+    }
+
+    private suspend fun sampleHmdPoseInStage(base: Entity, timeoutMs: Long): Pair<Vector3, Vector3>? {
+        return try {
             val tracker = HMDTrackingProvider()
-            val origin =
-                try {
-                    tracker.start()
-                    withTimeoutOrNull(150L) {
-                        val pose = tracker.dataFlow.first().hmdPose
-                        val eye = base.convertPositionFrom(pose.position, null)
-                        val forward =
-                            base.convertRotationFrom(pose.rotation, null)
-                                .rotateVector(Vector3(0f, 0f, -1f))
-                        computeStageOrigin(eye.x, eye.z, forward.x, forward.z)
-                    }
-                } finally {
-                    tracker.stop()
+            try {
+                tracker.start()
+                withTimeoutOrNull(timeoutMs) {
+                    val pose = tracker.dataFlow.first().hmdPose
+                    val eye = base.convertPositionFrom(pose.position, null)
+                    val forward =
+                        base.convertRotationFrom(pose.rotation, null)
+                            .rotateVector(Vector3(0f, 0f, -1f))
+                    eye to forward
                 }
-            if (origin != null) return origin
+            } finally {
+                tracker.stop()
+            }
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (error: Exception) {
-            Log.w(SCENE_HOST_TAG, "HMD entry pose unavailable", error)
+            Log.w(SCENE_HOST_TAG, "HMD pose unavailable", error)
+            null
         }
-        Log.i(SCENE_HOST_TAG, "Falling back to window direction for Stage origin")
-        val center = runCatching { video.convertPositionTo(Vector3(0f, 0f, 0f), base) }.getOrNull()
-        return center?.let { computeStageOrigin(0f, 0f, it.x, it.z) } ?: StageOrigin()
+    }
+
+    fun logAlignment(reason: String, obs: AlignmentObservation) {
+        val winCenter =
+            if (obs.winCenterX != null && obs.winCenterZ != null) {
+                String.format(Locale.US, "(%.3f,%.3f)", obs.winCenterX, obs.winCenterZ)
+            } else {
+                "n/a"
+            }
+        val winYaw = obs.winYawDeg?.let { String.format(Locale.US, "%.1f", it) } ?: "n/a"
+        val originYawDeg = Math.toDegrees(obs.origin.yaw.toDouble()).toFloat()
+        Log.i(
+            SCENE_HOST_TAG,
+            String.format(
+                Locale.US,
+                "align[%s] source=%s winCenter=%s winYawDeg=%s seatDist=%.2f origin=(%.3f,%.3f,yaw=%.1fdeg)",
+                reason,
+                obs.source,
+                winCenter,
+                winYaw,
+                obs.seatDistMeters,
+                obs.origin.x,
+                obs.origin.z,
+                originYawDeg,
+            ),
+        )
+    }
+
+    /**
+     * Aligns the Stage origin directly to the player `WindowContainer` root entity (`windowAnchor`)
+     * so the giant cinema screen, bottom Controls `Augment`, side wings, and resize handles stay
+     * collinear with `0.0°` yaw mismatch.
+     *
+     * HMD eye position is sampled ONLY when [sampleHmdSeatDistance] is true (entry & Recenter) to
+     * refresh [cachedSeatDistanceMeters]; steady-state pose sync never reads HMD head micro-motion.
+     */
+    suspend fun sampleWindowAlignedOrigin(
+        sampleHmdSeatDistance: Boolean,
+        reason: String = "sync",
+        logOnSample: Boolean = true,
+    ): AlignmentObservation? {
+        if (closed) return null
+        val base = stage.curtain.getParent() ?: return null
+        val anchor = resolveLiveWindowAnchor() ?: return null
+        val p0 = runCatching { anchor.convertPositionTo(Vector3(0f, 0f, 0f), base) }.getOrNull() ?: return null
+
+        val rot = runCatching { anchor.convertRotationTo(Quat(0f, 0f, 0f, 1f), base) }.getOrNull()
+        var rightVec = rot?.rotateVector(Vector3(1f, 0f, 0f))
+        var fwdCheckVec = rot?.rotateVector(Vector3(0f, 0f, -1f))
+        if (rightVec == null || !rightVec.x.isFinite() || !rightVec.z.isFinite() || hypot(rightVec.x, rightVec.z) < 1e-4f) {
+            val pRight = runCatching { anchor.convertPositionTo(Vector3(1f, 0f, 0f), base) }.getOrNull()
+            val pFwd = runCatching { anchor.convertPositionTo(Vector3(0f, 0f, -1f), base) }.getOrNull()
+            rightVec = pRight?.let { Vector3(it.x - p0.x, it.y - p0.y, it.z - p0.z) }
+            fwdCheckVec = pFwd?.let { Vector3(it.x - p0.x, it.y - p0.y, it.z - p0.z) }
+        }
+        val right = rightVec ?: return null
+
+        val eye =
+            if (sampleHmdSeatDistance) {
+                sampleHmdPoseInStage(base, timeoutMs = if (reason == "entry") 150L else 100L)?.first
+            } else {
+                null
+            }
+        val sample =
+            computeWindowAlignedStageOriginSample(
+                windowX = p0.x,
+                windowZ = p0.z,
+                rightX = right.x,
+                rightZ = right.z,
+                forwardCheckX = fwdCheckVec?.x ?: 0f,
+                forwardCheckZ = fwdCheckVec?.z ?: 0f,
+                eyeX = eye?.x,
+                eyeZ = eye?.z,
+                defaultSeatDistanceMeters = cachedSeatDistanceMeters,
+            ) ?: return null
+        if (sampleHmdSeatDistance) {
+            cachedSeatDistanceMeters = sample.seatDistanceMeters
+        }
+        val obs =
+            AlignmentObservation(
+                source = "window",
+                origin = sample.origin,
+                winCenterX = p0.x,
+                winCenterZ = p0.z,
+                winYawDeg = Math.toDegrees(sample.origin.yaw.toDouble()).toFloat(),
+                seatDistMeters = sample.seatDistanceMeters,
+            )
+        if (logOnSample) logAlignment(reason, obs)
+        return obs
+    }
+
+    // Prefer aligning to WindowContainer's real pose; fall back to HMD facing only if windowAnchor is unavailable.
+    suspend fun sampleEntryOrigin(fallbackOrigin: StageOrigin? = null): StageOrigin {
+        sampleWindowAlignedOrigin(sampleHmdSeatDistance = true, reason = "entry", logOnSample = true)
+            ?.let { return it.origin }
+
+        val base = stage.curtain.getParent()
+        if (base != null) {
+            val hmd = sampleHmdPoseInStage(base, timeoutMs = 150L)
+            val hmdOrigin = hmd?.let { (eye, forward) -> computeStageOrigin(eye.x, eye.z, forward.x, forward.z) }
+            if (hmdOrigin != null) {
+                logAlignment("entry", AlignmentObservation(source = "hmd", origin = hmdOrigin, seatDistMeters = cachedSeatDistanceMeters))
+                return hmdOrigin
+            }
+            val center = runCatching { video.convertPositionTo(Vector3(0f, 0f, 0f), base) }.getOrNull()
+            val dirOrigin = center?.let { computeStageOrigin(0f, 0f, it.x, it.z) }
+            if (dirOrigin != null) {
+                logAlignment(
+                    "entry",
+                    AlignmentObservation(
+                        source = "fallback",
+                        origin = dirOrigin,
+                        winCenterX = center.x,
+                        winCenterZ = center.z,
+                        seatDistMeters = cachedSeatDistanceMeters,
+                    ),
+                )
+                return dirOrigin
+            }
+        }
+        val resolved = fallbackOrigin ?: StageOrigin()
+        logAlignment("entry", AlignmentObservation(source = "fallback", origin = resolved, seatDistMeters = cachedSeatDistanceMeters))
+        return resolved
     }
 
     fun align(origin: StageOrigin) {
@@ -312,26 +458,33 @@ internal class StageVideoBridge(
         reference?.stageTransform
             ?.setPosition(Vector3(origin.x, 0f, origin.z))
             ?.setQuaternion(Quat(0f, sin(half), 0f, cos(half)))
+        val domeScale = (currentDomeRadius + hypot(origin.x, origin.z)) / 12f
+        for ((dome, baseScale) in domeScales) {
+            if (dome.valid) {
+                val safeScale = maxOf(domeScale, baseScale.x, baseScale.y, baseScale.z)
+                dome.stageTransform.setScaleVector(Vector3(safeScale, safeScale, safeScale))
+            }
+        }
     }
 
     fun enter(placement: StageScreenPlacement, meshWidth: Float, origin: StageOrigin) {
         check(!closed && video.valid && stage.curtain.scene != null)
+        currentDomeRadius = placement.domeRadius
         val frame = Entity()
         reference = frame
         stage.content.addEntity(frame)
+
+        // Record original backdrop dome scales before align() expands them past the furthest corner.
+        for (dome in listOf(stage.curtain, stage.seal)) {
+            val transform = dome.stageTransform
+            domeScales[dome] = transform.scaleVector
+        }
         align(origin)
+
         val root = Entity()
         pivot = root
         check(frame.addChild(root))
         position(placement.floorY, placement.screenZ)
-
-        // Expand both existing backdrop domes past the furthest room corner while seated.
-        for (dome in listOf(stage.curtain, stage.seal)) {
-            val transform = dome.stageTransform
-            domeScales[dome] = transform.scaleVector
-            val scale = (placement.domeRadius + hypot(origin.x, origin.z)) / 12f
-            transform.setScaleVector(Vector3(scale, scale, scale))
-        }
 
         val anchor = Entity()
         mount = anchor
@@ -342,6 +495,7 @@ internal class StageVideoBridge(
             check(panel.valid && panel in window.entities)
             val parent = checkNotNull(panel.getParent())
             check(parent.valid && parent.scene != null)
+            if (panel === video) windowAnchor = parent
             originalParents[panel] = parent
             panel.enabled = false
             check(panel.setParent(anchor)) { "Cannot attach video entity to Stage scene" }
@@ -536,6 +690,13 @@ internal object CinemaSceneHost {
     private var borrowing: StageVideoBridge? = null
     private var captionFallback by mutableStateOf<StageVideoBridge?>(null)
     private var danmakuFallback by mutableStateOf<StageVideoBridge?>(null)
+    internal var recenterSeq by mutableIntStateOf(0)
+        private set
+
+    internal fun notifyRecenter(container: String) {
+        recenterSeq += 1
+        Log.i(SCENE_HOST_TAG, "onRecenter container=$container seq=$recenterSeq active=${activePresentation != null}")
+    }
 
     fun isAwaitingStageScene(a: Session?): Boolean =
         a?.resolvedScene?.ownsScreenGeometry == true && stage != null
@@ -563,10 +724,9 @@ internal object CinemaSceneHost {
                 val listener =
                     object : SpatialContainerRecenterListener {
                         override fun onRecenter() {
-                            val current = activePresentation?.takeIf { it.bridge.stage === ready } ?: return
-                            val reset = StageOrigin()
-                            current.session.stageOrigin = reset
-                            current.bridge.align(reset)
+                            if (activePresentation?.bridge?.stage === ready || borrowing?.stage === ready) {
+                                notifyRecenter("stage")
+                            }
                         }
                     }
                 recenter.register(listener)
@@ -622,15 +782,29 @@ internal object CinemaSceneHost {
                 )
             )
         val latestParams by rememberUpdatedState(resolvedScene.params)
+        val windowRecenter = LocalSpatialContainerRecenterManager.current
 
         DisposableEffect(bridge) { onDispose { leave(bridge) } }
+
+        // Listen to Recenter on WindowContainer as well as Stage so either container triggering
+        // Recenter drives convergence alignment to the settled WindowContainer pose.
+        DisposableEffect(bridge, windowRecenter) {
+            val listener =
+                object : SpatialContainerRecenterListener {
+                    override fun onRecenter() {
+                        notifyRecenter("window")
+                    }
+                }
+            windowRecenter.register(listener)
+            onDispose { windowRecenter.unregister(listener) }
+        }
 
         LaunchedEffect(bridge) {
             try {
                 if (stage !== host || !session.resolvedScene.ownsScreenGeometry) return@LaunchedEffect
                 val initial = layout
                 borrowing = bridge
-                val origin = session.stageOrigin ?: bridge.sampleEntryOrigin().also { session.stageOrigin = it }
+                val origin = bridge.sampleEntryOrigin(fallbackOrigin = session.stageOrigin).also { session.stageOrigin = it }
                 bridge.enter(initial.placement, initial.meshWidth, origin)
                 for (attempt in 0..6) {
                     if (borrowing !== bridge) return@LaunchedEffect
@@ -654,6 +828,55 @@ internal object CinemaSceneHost {
         }
 
         if (activePresentation?.bridge !== bridge) return
+
+        // Converge StageOrigin onto the real settled WindowContainer pose across OS Recenter animation.
+        val initialRecenterSeq = remember(bridge) { recenterSeq }
+        LaunchedEffect(bridge, recenterSeq) {
+            if (recenterSeq == initialRecenterSeq) return@LaunchedEffect
+            val burstStartMs = SystemClock.elapsedRealtime()
+            for (delayMs in STAGE_RECENTER_CONVERGENCE_DELAYS_MS) {
+                val waitMs = delayMs - (SystemClock.elapsedRealtime() - burstStartMs)
+                if (waitMs > 0L) delay(waitMs)
+                if (activePresentation?.bridge !== bridge) return@LaunchedEffect
+                val obs =
+                    bridge.sampleWindowAlignedOrigin(
+                        sampleHmdSeatDistance = true,
+                        reason = "recenter@${delayMs}ms",
+                        logOnSample = false,
+                    )
+                if (obs != null) {
+                    if (
+                        delayMs == 0L ||
+                            delayMs == STAGE_RECENTER_CONVERGENCE_DELAYS_MS.last() ||
+                            shouldSyncStageOrigin(bridge.currentOrigin, obs.origin)
+                    ) {
+                        bridge.logAlignment("recenter@${delayMs}ms", obs)
+                    }
+                    session.stageOrigin = obs.origin
+                    bridge.align(obs.origin)
+                }
+            }
+        }
+
+        // Steady-state 120 ms window pose sync (cached seat distance ONLY, zero HMD polling)
+        // so dragging CaptionBar or late OS recenter motion keeps the cinema hall 0° aligned.
+        LaunchedEffect(bridge) {
+            while (true) {
+                delay(STAGE_WINDOW_SYNC_INTERVAL_MS)
+                if (activePresentation?.bridge !== bridge) break
+                val obs =
+                    bridge.sampleWindowAlignedOrigin(
+                        sampleHmdSeatDistance = false,
+                        reason = "sync",
+                        logOnSample = false,
+                    ) ?: continue
+                if (shouldSyncStageOrigin(bridge.currentOrigin, obs.origin)) {
+                    bridge.logAlignment("sync", obs)
+                    session.stageOrigin = obs.origin
+                    bridge.align(obs.origin)
+                }
+            }
+        }
 
         LaunchedEffect(bridge, dynamicLighting, session.t.session, aiStereo) {
             try {
