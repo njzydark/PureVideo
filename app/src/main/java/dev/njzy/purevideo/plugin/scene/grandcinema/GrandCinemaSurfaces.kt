@@ -64,6 +64,7 @@ internal class GrandCinemaSurfaces : AutoCloseable {
     private val floorLights = ArrayList<UnlitMaterial>()
     private val ceilingLights = ArrayList<UnlitMaterial>()
     private val backingEntities = ArrayList<Entity>()
+    private val lightEntities = ArrayList<Entity>()
     private var strips: Entity? = null
     private var ceilingBacking: Entity? = null
     private var ceilingStrips: Entity? = null
@@ -72,6 +73,7 @@ internal class GrandCinemaSurfaces : AutoCloseable {
     private var previousDiffused: GrandCinemaRoomLight? = null
     private var lastRawLight: GrandCinemaRoomLight? = null
     private var visibilityAlpha: Float = 1f
+    private var opaqueBackdropSealed: Boolean = true
 
     private fun <T : Resource> own(resource: T): T {
         resources.add(resource)
@@ -131,11 +133,12 @@ internal class GrandCinemaSurfaces : AutoCloseable {
             mask: MaterialTextureParameter? = null,
             strip: Int? = null,
             parentOverride: Entity? = null,
+            additiveLightSurface: Boolean = strip != null,
         ): UnlitMaterial {
-            val mode = if (strip == null) BlendingMode.OPAQUE else BlendingMode.ADD
+            val mode = if (additiveLightSurface) BlendingMode.ADD else BlendingMode.OPAQUE
             val material = own(UnlitMaterial.create(mode))
             material.setDepthTest(true)
-            material.setDepthWrite(strip == null)
+            material.setDepthWrite(!additiveLightSurface)
             material.setCullingMode(MaterialCullingMode.NONE)
             material.setBaseColor(Color4(0f, 0f, 0f, 1f))
             if (mask != null) material.setBaseColorTextureParameter(mask)
@@ -151,8 +154,10 @@ internal class GrandCinemaSurfaces : AutoCloseable {
                     )
                 }
                 check(root.addChild(child)) { "Cannot attach cinema room surface" }
-                if (strip == null) {
+                if (!additiveLightSurface) {
                     backingEntities.add(child)
+                } else if (strip == null) {
+                    lightEntities.add(child)
                 }
             } catch (error: Exception) {
                 runCatching { child.destroy() }
@@ -166,14 +171,17 @@ internal class GrandCinemaSurfaces : AutoCloseable {
         val ceilingGroup = Entity().also { check(parent.addChild(it)) }
         ceilingBacking = ceilingGroup
 
+        // Pure-black opaque backing planes occlude the backdrop dome ONLY while the pure-black
+        // dome is fully sealed; additive floor/ceiling reflections (both dynamic & static!) dissolve
+        // cleanly to 100% transparent over an opening passthrough/dimmed curtain with zero black slabs.
+        attachHorizontal(plane, geometry.floorY - 0.015f, centerZ, additiveLightSurface = false)
+        attachHorizontal(plane, geometry.ceilingY + 0.015f, centerZ, parentOverride = ceilingGroup, additiveLightSurface = false)
+
         if (dynamic) {
-            // Pure-black opaque backing planes occlude the backdrop sphere; 12 localized additive
-            // area-light strips paint high-contrast 2D-textured reflection pools that roll off
-            // organically into pure velvet `#000000` past the screen edges and toward the seats.
-            attachHorizontal(plane, geometry.floorY - 0.015f, centerZ)
-            attachHorizontal(plane, geometry.ceilingY + 0.015f, centerZ, parentOverride = ceilingGroup)
-            strips = Entity().also { check(parent.addChild(it)) }
-            val ceilStripGroup = Entity().also { check(checkNotNull(strips).addChild(it)) }
+            val stripRoot = Entity().also { check(parent.addChild(it)) }
+            strips = stripRoot
+            lightEntities.add(stripRoot)
+            val ceilStripGroup = Entity().also { check(stripRoot.addChild(it)) }
             ceilingStrips = ceilStripGroup
             val floorMask = texture(floor)
             val ceilingMask = texture(ceiling)
@@ -182,14 +190,31 @@ internal class GrandCinemaSurfaces : AutoCloseable {
                 ceilingLights.add(attachHorizontal(plane, geometry.ceilingY, centerZ, ceilingMask, i, parentOverride = ceilStripGroup))
             }
         } else {
-            floorLights.add(attachHorizontal(plane, geometry.floorY, centerZ, texture(floor)))
-            ceilingLights.add(attachHorizontal(plane, geometry.ceilingY, centerZ, texture(ceiling), parentOverride = ceilingGroup))
+            floorLights.add(
+                attachHorizontal(
+                    mesh = plane,
+                    y = geometry.floorY,
+                    z = centerZ,
+                    mask = texture(floor),
+                    additiveLightSurface = true,
+                )
+            )
+            ceilingLights.add(
+                attachHorizontal(
+                    mesh = plane,
+                    y = geometry.ceilingY,
+                    z = centerZ,
+                    mask = texture(ceiling),
+                    parentOverride = ceilingGroup,
+                    additiveLightSurface = true,
+                )
+            )
             setLight(GrandCinemaRoomLight.uniform(Rgb(0.115f, 0.122f, 0.134f)))
         }
         // Matte pure-black front backing wall behind the giant screen frame (tall enough for max 7.45m height)
         val frontWallH = maxOf(height, CINEMA_MAX_HEIGHT + CINEMA_BOTTOM_CLEARANCE + CINEMA_TOP_CLEARANCE + 0.4f)
         val fullFrontWall = own(MeshResource.createVideoPanel(CINEMA_FRAME_WIDTH + 6f, frontWallH, 0f))
-        attachHorizontal(fullFrontWall, geometry.floorY + frontWallH * 0.5f, geometry.frontZ)
+        attachHorizontal(fullFrontWall, geometry.floorY + frontWallH * 0.5f, geometry.frontZ, additiveLightSurface = false)
     }
 
     fun matchGeometry(width: Float, roomHeight: Float) {
@@ -200,16 +225,20 @@ internal class GrandCinemaSurfaces : AutoCloseable {
         ceilingStrips?.surfaceTransform?.setPosition(Vector3(0f, deltaY, 0f))
     }
 
-    fun setVisibilityAlpha(alpha: Float) {
+    fun setVisibilityAlpha(alpha: Float, opaqueBackdropSealed: Boolean = true) {
         val clamped = if (alpha.isFinite()) alpha.coerceIn(0f, 1f) else 1f
-        val changed = kotlin.math.abs(clamped - visibilityAlpha) > 1e-4f
+        val alphaChanged = kotlin.math.abs(clamped - visibilityAlpha) > 1e-4f
         visibilityAlpha = clamped
-        val show = clamped > 0.005f
-        strips?.takeIf { it.valid }?.enabled = show
-        for (entity in backingEntities) {
-            if (entity.valid) entity.enabled = show
+        this.opaqueBackdropSealed = opaqueBackdropSealed
+        val showLight = clamped > 0.002f
+        val showBacking = opaqueBackdropSealed && clamped >= 0.99f
+        for (entity in lightEntities) {
+            if (entity.valid) entity.enabled = showLight
         }
-        if (changed) {
+        for (entity in backingEntities) {
+            if (entity.valid) entity.enabled = showBacking
+        }
+        if (alphaChanged) {
             lastRawLight?.let { applyLight(it, force = true) }
         }
     }
@@ -248,7 +277,9 @@ internal class GrandCinemaSurfaces : AutoCloseable {
         previousDiffused = null
         lastRawLight = null
         visibilityAlpha = 1f
+        opaqueBackdropSealed = true
         backingEntities.clear()
+        lightEntities.clear()
         floorLights.clear()
         ceilingLights.clear()
         // Release materials before their textures even on partial/failed mount.

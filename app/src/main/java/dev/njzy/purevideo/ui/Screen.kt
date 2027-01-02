@@ -295,8 +295,9 @@ internal fun resolveScreenLightingPipeline(
     windowNativeLightFallback: Boolean = false,
 ): ScreenLightingPipeline {
     val showWindowGlow = glowActive && !sceneOwnsScreenGeometry
+    val effectiveEnvTint = envTintActive && !sceneOwnsScreenGeometry
     val roomLight = sceneDynamicLightingActive
-    val sampleAmbient = showWindowGlow || envTintActive || roomLight
+    val sampleAmbient = showWindowGlow || effectiveEnvTint || roomLight
     val nativeLightEligible =
         !isNativeSurface &&
             !aiStereoActive &&
@@ -323,7 +324,7 @@ internal fun resolveScreenLightingPipeline(
         needsEyesSwap ||
             (featherActive && !canUseZeroCopyVignette) ||
             glowNeedsEyes ||
-            envTintActive ||
+            effectiveEnvTint ||
             needsEyesManualCrop ||
             wants2dAutoCropScan
     val canBypassEyesForHdr =
@@ -454,9 +455,6 @@ fun Screen(
     val colorMode = ColorMappingMode.fromPref(p.colorMap)
     val needsEyesSwap = p.swap && p.mode != "2D" && !isMvc3d
     val rawBaseAspect = effectiveVideoAspect(ratio, aspectPreset = 0, stereoMode = p.mode)
-    val glowActive = !p.native && p.glowEnabled && p.glow > 0.01f
-    val envTintActive = !p.native && !p.pureBlack && p.envDim > 0.01f && p.envTint
-    val aiStereoActive = !isMvc3d && !p.native && p.mode == "2D" && p.aiStereoEnabled
     val holdingStageScene = CinemaSceneHost.isHoldingStage(stageSceneSession)
     val sceneOwnsScreenGeometry =
         (resolvedScene?.ownsScreenGeometry == true || holdingStageScene) && stageSceneSession != null
@@ -467,6 +465,9 @@ fun Screen(
     val sceneDynamicLightingActive =
         sceneOwnsScreenGeometry &&
             (if (resolvedScene?.ownsScreenGeometry == true) resolvedScene.dynamicLightingActive else lastStageDynamicLighting)
+    val glowActive = !p.native && p.glowEnabled && p.glow > 0.01f
+    val envTintActive = !p.native && !sceneOwnsScreenGeometry && !p.pureBlack && p.envDim > 0.01f && p.envTint
+    val aiStereoActive = !isMvc3d && !p.native && p.mode == "2D" && p.aiStereoEnabled
     val frameStyle = resolveEffectiveScreenFrameStyle(p, sceneOwnsScreenGeometry)
     val featherActive = frameStyle.featherActive
     val wants2dAutoCropScan =
@@ -502,7 +503,7 @@ fun Screen(
             envTintActive = envTintActive,
             featherActive = featherActive,
             featherLevel = frameStyle.effectiveFeatherLevel,
-            pureBlackBackdrop = p.pureBlack,
+            pureBlackBackdrop = p.pureBlack || holdingStageScene,
             sceneOwnsScreenGeometry = sceneOwnsScreenGeometry,
             sceneDynamicLightingActive = sceneDynamicLightingActive,
             needsEyesSwap = needsEyesSwap,

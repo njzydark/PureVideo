@@ -4,8 +4,11 @@ import dev.njzy.purevideo.core.model.CinemaEnvMode
 import dev.njzy.purevideo.core.scene.*
 import dev.njzy.purevideo.core.scene.external.parseSceneManifestJson
 import dev.njzy.purevideo.core.scene.external.validateSceneManifest
-import kotlin.math.PI
-import kotlin.math.abs
+import dev.njzy.purevideo.player.ColorMappingMode
+import dev.njzy.purevideo.player.HdrColorInfo
+import dev.njzy.purevideo.player.ShaderTransfer
+import dev.njzy.purevideo.player.resolveToneMapPipeline
+import dev.njzy.purevideo.ui.resolveScreenLightingPipeline
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlinx.coroutines.async
@@ -52,9 +55,9 @@ class StageTransitionMathTest {
 
     @Test
     fun criticallyDampedSpring_preservesVelocityOnMidFlightInterruptionAndClampsGcStallDt() {
-        // 1. Rapid spam click: Front (-6.2) -> Middle (-8.4) interrupted at 200 ms -> Back (-10.8)
+        // 1. Rapid spam click: Front (-6.2) -> Middle (-8.4) interrupted at 180 ms -> Back (-10.8)
         var state = SpringAxisState(-6.2f, 0f)
-        repeat(18) { // 200 ms @ 90 Hz
+        repeat(16) { // ~178 ms @ 90 Hz
             state = stepCriticallyDampedSpring(state, -8.4f, STAGE_SEAT_NEAR_DURATION_SEC, 1f / 90f)
         }
         val vBeforeRetarget = state.velocity
@@ -74,17 +77,48 @@ class StageTransitionMathTest {
         assertEquals(-6.2f, rev.value, 0.002f)
 
         // 2. GC stall protection: huge dt (2.5 s) MUST be clamped to STAGE_SPRING_MAX_DT_SEC (0.05 s)
-        val stalled = stepCriticallyDampedSpring(SpringAxisState(0f, 0f), 10f, 0.72f, 2.5f)
-        val clampedRef = stepCriticallyDampedSpring(SpringAxisState(0f, 0f), 10f, 0.72f, STAGE_SPRING_MAX_DT_SEC)
+        val stalled = stepCriticallyDampedSpring(SpringAxisState(0f, 0f), 10f, STAGE_ENTER_DURATION_SEC, 2.5f)
+        val clampedRef = stepCriticallyDampedSpring(SpringAxisState(0f, 0f), 10f, STAGE_ENTER_DURATION_SEC, STAGE_SPRING_MAX_DT_SEC)
         assertEquals(clampedRef.value, stalled.value, 1e-6f)
         assertEquals(clampedRef.velocity, stalled.velocity, 1e-6f)
         assertTrue("Clamped single-frame step must not teleport to target", stalled.value < 2.0f)
 
         // Non-finite / negative dt safely leaves state unchanged
         val initial = SpringAxisState(3.5f, -1.2f)
-        assertEquals(initial, stepCriticallyDampedSpring(initial, 8f, 0.72f, -0.1f))
-        assertEquals(initial, stepCriticallyDampedSpring(initial, 8f, 0.72f, Float.NaN))
-        assertEquals(initial, stepCriticallyDampedSpring(initial, Float.NaN, 0.72f, 0.016f))
+        assertEquals(initial, stepCriticallyDampedSpring(initial, 8f, STAGE_SEAT_NEAR_DURATION_SEC, -0.1f))
+        assertEquals(initial, stepCriticallyDampedSpring(initial, 8f, STAGE_SEAT_NEAR_DURATION_SEC, Float.NaN))
+        assertEquals(initial, stepCriticallyDampedSpring(initial, Float.NaN, STAGE_SEAT_NEAR_DURATION_SEC, 0.016f))
+    }
+
+    @Test
+    fun relativeScaleConvergenceAndSnappyExitMargin_settleCleanlyBeforeCurtainAndTimeout() {
+        // 1. Relative scale tolerance scales proportionally for 10.35x giant screen and holds floor at 1.0x
+        assertEquals(0.008f, stageScalePosTolerance(1.0f), 1e-6f)
+        assertEquals(10.35f * 0.004f, stageScalePosTolerance(10.35f), 1e-5f)
+        assertTrue(isScaleAxisSettled(SpringAxisState(10.33f, 0.08f), targetScale = 10.35f))
+        assertFalse(isScaleAxisSettled(SpringAxisState(10.20f, 0.08f), targetScale = 10.35f))
+        assertTrue(isScaleAxisSettled(SpringAxisState(1.005f, -0.02f), targetScale = 1.0f))
+
+        // 2. Simulate full Back Balcony (-10.8 m, scale 10.35) -> Window (-1.68 m, scale 1.0) Exit Glide @ 90 Hz
+        var z = SpringAxisState(-10.80f, 0f)
+        var s = SpringAxisState(10.35f, 0f)
+        var elapsed = 0f
+        val dt = 1f / 90f
+        val maxCap = STAGE_EXIT_DURATION_SEC * STAGE_SPRING_MAX_ELAPSED_FACTOR
+        while (elapsed < maxCap) {
+            z = stepCriticallyDampedSpring(z, -1.68f, STAGE_EXIT_DURATION_SEC, dt)
+            s = stepCriticallyDampedSpring(s, 1.0f, STAGE_EXIT_DURATION_SEC, dt)
+            elapsed += dt
+            if (isSpringAxisSettled(z, -1.68f) && isScaleAxisSettled(s, 1.0f)) break
+        }
+        val exitMs = (elapsed * 1000f).toLong()
+        assertTrue("Exit glide must settle well below 650 ms (got ${exitMs}ms)", exitMs <= 650L)
+        assertTrue(
+            "Exit glide must retain >= 300 ms safety margin before 950 ms await timeout (got ${exitMs}ms)",
+            STAGE_EXIT_AWAIT_TIMEOUT_MS - exitMs >= 300L,
+        )
+        assertEquals(-1.68f, z.value, 0.03f)
+        assertEquals(1.0f, s.value, 0.03f)
     }
 
     @Test
@@ -112,7 +146,6 @@ class StageTransitionMathTest {
             val fx = -sin(yaw)
             val fz = -cos(yaw)
             val seatDist = 1.9f
-            // Window positioned 1.9m straight ahead of origin at eye height 1.48m, facing origin
             val winPosBase = StageVec3(origin.x + fx * seatDist, 1.48f, origin.z + fz * seatDist)
             val winRotBase = StageQuat.fromYawRad(yaw)
             val inRef = baseToReferencePose(winPosBase, winRotBase, origin)
@@ -151,7 +184,7 @@ class StageTransitionMathTest {
         assertEquals(0f, pCenter.screenX, 1e-6f)
         assertEquals(-3.5f, pBox.screenX, 1e-6f)
 
-        // Adjacent row (2.4 m <= 3 m) -> 0.72 s; lateral box (> 3 m 3D span) & front<->back (4.6 m) -> 0.82 s
+        // Adjacent row (2.4 m <= 3 m) -> 0.58 s; lateral box (> 3 m 3D span) & front<->back (4.6 m) -> 0.68 s
         val pNear = pCenter.copy(screenZ = -10.8f)
         val pFar = pCenter.copy(screenZ = -12.0f)
         assertEquals(STAGE_SEAT_NEAR_DURATION_SEC, resolveStageSeatTransitionDurationSec(pCenter, pNear), 1e-5f)
@@ -165,10 +198,10 @@ class StageTransitionMathTest {
             )
         assertNotNull(validateSceneManifest(badManifest))
 
-        // Enter & exit scenery alpha curves stay strictly bounded in [0, 1] with smooth endpoints
+        // Enter bloom stays 0 while curtain veils front (0..0.35), then rises smoothly to 1 by 0.95
         assertEquals(0f, computeEnterSceneryAlpha(0f), 1e-6f)
-        assertEquals(0f, computeEnterSceneryAlpha(0.10f), 1e-6f)
-        assertTrue(computeEnterSceneryAlpha(0.55f) in 0.40f..0.65f)
+        assertEquals(0f, computeEnterSceneryAlpha(0.34f), 1e-6f)
+        assertTrue(computeEnterSceneryAlpha(0.65f) in 0.45f..0.55f)
         assertEquals(1f, computeEnterSceneryAlpha(0.96f), 1e-6f)
 
         assertEquals(1f, computeExitSceneryAlpha(0f), 1e-6f)
@@ -178,15 +211,73 @@ class StageTransitionMathTest {
     }
 
     @Test
-    fun stageTransitionCoordinator_protectsExitGlideRacesReEnterAndPlayerDispose() = runBlocking {
+    fun exitFromGrandCinemaToDimmedWithEnvTint_neverTriggersScreenSurfaceRebuild() {
+        val hdr10 = HdrColorInfo(isHdr = true, effectiveTransfer = ShaderTransfer.PQ, effectiveBt2020 = true)
+        val passthroughTm = resolveToneMapPipeline(hdr10, ColorMappingMode.PASSTHROUGH, false, false)
+
+        // Settled inside Grand Cinema (pureBlack=true, sceneOwnsScreenGeometry=true, dynamicLight=true)
+        val inTheater =
+            resolveScreenLightingPipeline(
+                isNativeSurface = false,
+                isMvc3d = false,
+                aiStereoActive = false,
+                stereoMode = "2D",
+                colorMode = ColorMappingMode.PASSTHROUGH,
+                hdrColor = hdr10,
+                toneMapDecision = passthroughTm,
+                glowActive = true,
+                envTintActive = false,
+                featherActive = false,
+                featherLevel = 0,
+                pureBlackBackdrop = true,
+                sceneOwnsScreenGeometry = true,
+                sceneDynamicLightingActive = true,
+                needsEyesSwap = false,
+                wants2dAutoCropScan = false,
+                needsEyesManualCrop = false,
+            )
+
+        // Frame 0 of exiting to Dimmed (envTint=true!) while holdingStageScene keeps sceneOwnsScreenGeometry=true:
+        // Even if envTintActive=true is passed in, sceneOwnsScreenGeometry MUST suppress it so
+        // needsMedia3Processor stays FALSE and Screen.kt key(...) NEVER destroys videoEntity mid-exit!
+        val exitingToDimmedWithTint =
+            resolveScreenLightingPipeline(
+                isNativeSurface = false,
+                isMvc3d = false,
+                aiStereoActive = false,
+                stereoMode = "2D",
+                colorMode = ColorMappingMode.PASSTHROUGH,
+                hdrColor = hdr10,
+                toneMapDecision = passthroughTm,
+                glowActive = true,
+                envTintActive = true,
+                featherActive = false,
+                featherLevel = 0,
+                pureBlackBackdrop = true,
+                sceneOwnsScreenGeometry = true,
+                sceneDynamicLightingActive = true,
+                needsEyesSwap = false,
+                wants2dAutoCropScan = false,
+                needsEyesManualCrop = false,
+            )
+        assertFalse(inTheater.needsMedia3Processor)
+        assertFalse("Exiting to Dimmed with envTint=true must NOT flip needsMedia3Processor!", exitingToDimmedWithTint.needsMedia3Processor)
+        assertEquals(inTheater.usePureBlackZeroCopyVignette, exitingToDimmedWithTint.usePureBlackZeroCopyVignette)
+        assertEquals(inTheater.bypassEyesForHdrPassthrough, exitingToDimmedWithTint.bypassEyesForHdrPassthrough)
+    }
+
+    @Test
+    fun stageTransitionCoordinator_protectsUnifiedParallelEnterExitRacesReEnterAndPlayerDispose() = runBlocking {
         var tick = 0
         val coord = StageTransitionCoordinator<String, String>(onStateChanged = { tick++ })
         val session = "session-1"
         val bridge = "bridge-1"
 
-        // 1. Idle state: awaitExitComplete returns immediately without waiting
-        assertFalse(coord.isHoldingStage(session, hasStageHandle = true, wantsStageScene = false))
+        // 1. Unified parallel enter: Stage host is accepted as soon as dome is ready & target != PASSTHROUGH
+        assertTrue(coord.shouldKeepStageHost(stageBackdropReady = true, targetMode = CinemaEnvMode.PURE_BLACK))
+        assertTrue(coord.shouldKeepStageHost(stageBackdropReady = true, targetMode = CinemaEnvMode.DIMMED))
         assertFalse(coord.shouldKeepStageHost(stageBackdropReady = false, targetMode = CinemaEnvMode.PASSTHROUGH))
+        assertFalse(coord.isHoldingStage(session, hasStageHandle = true, wantsStageScene = false))
         assertTrue(coord.awaitExitComplete(timeoutMs = 50L))
 
         // 2. Active presentation -> user clicks Passthrough (frame 0 BEFORE markExiting fires!)

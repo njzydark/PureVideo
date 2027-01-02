@@ -14,12 +14,16 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 const val STAGE_SPRING_MAX_DT_SEC = 0.05f
 const val STAGE_SPRING_FIRST_FRAME_DT_SEC = 1f / 90f
-const val STAGE_SEAT_NEAR_DURATION_SEC = 0.72f
-const val STAGE_SEAT_FAR_DURATION_SEC = 0.82f
+const val STAGE_SEAT_NEAR_DURATION_SEC = 0.58f
+const val STAGE_SEAT_FAR_DURATION_SEC = 0.68f
 const val STAGE_SEAT_FAR_SPAN_METERS = 3.0f
-const val STAGE_ENTER_DURATION_SEC = 0.72f
-const val STAGE_EXIT_DURATION_SEC = 0.56f
+const val STAGE_ENTER_DURATION_SEC = 0.62f
+const val STAGE_EXIT_DURATION_SEC = 0.46f
 const val STAGE_EXIT_AWAIT_TIMEOUT_MS = 950L
+const val STAGE_SETTLE_POS_EPS_METERS = 0.008f
+const val STAGE_SETTLE_VEL_EPS_MPS = 0.04f
+const val STAGE_SETTLE_ROT_EPS_RAD = 0.006f
+const val STAGE_SPRING_MAX_ELAPSED_FACTOR = 1.35f
 
 /**
  * Scalar 1D state `(value, velocity)` for analytical critically damped spring integration.
@@ -65,10 +69,26 @@ fun stepCriticallyDampedSpring(
 fun isSpringAxisSettled(
     state: SpringAxisState,
     target: Float,
-    posEps: Float = 0.002f,
-    velEps: Float = 0.015f,
+    posEps: Float = STAGE_SETTLE_POS_EPS_METERS,
+    velEps: Float = STAGE_SETTLE_VEL_EPS_MPS,
 ): Boolean =
     abs(state.value - target) <= posEps && abs(state.velocity) <= velEps
+
+/** Relative scale position tolerance (`>= 0.008`, `0.4%` of target scale) avoiding tail drag at 10× scale. */
+fun stageScalePosTolerance(targetScale: Float): Float =
+    maxOf(0.008f, abs(targetScale) * 0.004f)
+
+/** Relative scale velocity tolerance (`>= 0.04/s`, `2.5%/s` of target scale). */
+fun stageScaleVelTolerance(targetScale: Float): Float =
+    maxOf(0.04f, abs(targetScale) * 0.025f)
+
+fun isScaleAxisSettled(state: SpringAxisState, targetScale: Float): Boolean =
+    isSpringAxisSettled(
+        state = state,
+        target = targetScale,
+        posEps = stageScalePosTolerance(targetScale),
+        velEps = stageScaleVelTolerance(targetScale),
+    )
 
 /** Pure JVM 3D vector for Stage pose math & unit testing. */
 data class StageVec3(
@@ -218,18 +238,18 @@ fun stageSmoothstep(edge0: Float, edge1: Float, x: Float): Float {
     return u * u * (3f - 2f * u)
 }
 
-/** Enter-glide scenery illumination bloom: stays dark at takeoff, blooms cleanly onto landing. */
+/** Enter-glide additive scenery bloom: stays dark while curtain veils `-Z`, blooms smoothly `0.35 -> 0.95`. */
 fun computeEnterSceneryAlpha(progress: Float): Float =
-    stageSmoothstep(0.12f, 0.95f, progress)
+    stageSmoothstep(0.35f, 0.95f, progress)
 
-/** Exit-glide scenery illumination fade: extinguishes smoothly before passthrough clears ahead. */
+/** Exit-glide additive scenery fade: extinguishes smoothly before passthrough clears ahead. */
 fun computeExitSceneryAlpha(progress: Float): Float =
     1f - stageSmoothstep(0.0f, 0.55f, progress)
 
 /**
  * Selects visionOS-aligned critically damped spring duration for seat/level/box switches:
- * - Adjacent rows or floor ↔ balcony (`<= 3.0 m` 3D span): `0.72 s`
- * - Large spans (`> 3.0 m`, e.g. front ↔ back): `0.82 s`
+ * - Adjacent rows or floor ↔ balcony (`<= 3.0 m` 3D span): `0.58 s`
+ * - Large spans (`> 3.0 m`, e.g. front ↔ back): `0.68 s`
  */
 fun resolveStageSeatTransitionDurationSec(
     from: StageScreenPlacement,

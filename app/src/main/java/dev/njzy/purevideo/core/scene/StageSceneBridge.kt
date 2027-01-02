@@ -280,10 +280,12 @@ interface StageScenePresenter {
 
     /**
      * Smoothly scales theater scenery illumination (`0f..1f`) during enter/exit spatial glides so
-     * floor/ceiling bounce and 3D `.glb` lights bloom on entry and extinguish on exit without
-     * rebuilding meshes or causing black flashes.
+     * additive floor/ceiling bounce and 3D `.glb` lights bloom on entry and extinguish on exit
+     * without rebuilding meshes or floating opaque black slabs over unsealed passthrough/dimmed domes.
+     *
+     * @param opaqueBackdropSealed `true` only when the pure-black Stage dome is fully sealed and not exiting.
      */
-    fun setSceneryVisibilityAlpha(alpha: Float) {}
+    fun setSceneryVisibilityAlpha(alpha: Float, opaqueBackdropSealed: Boolean = true) {}
 
     /**
      * Builds scenery under [sceneryParent] (off-screen child of pivot) and returns a handle that

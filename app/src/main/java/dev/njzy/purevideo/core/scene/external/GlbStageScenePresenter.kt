@@ -12,6 +12,7 @@ import com.pico.spatial.core.ecs.resource.PhysicallyBasedMaterial
 import com.pico.spatial.core.ecs.resource.UnlitMaterial
 import com.pico.spatial.core.math.Color4
 import com.pico.spatial.core.math.Vector3
+import dev.njzy.purevideo.core.scene.SceneStageBackdrop
 import dev.njzy.purevideo.core.scene.StageScenePresenter
 import dev.njzy.purevideo.core.scene.StageScreenPlacement
 import dev.njzy.purevideo.plugin.scene.grandcinema.GrandCinemaLightFilter
@@ -128,8 +129,14 @@ class GlbStageScenePresenter(
     @Volatile private var activeRig: MountedRig? = null
     @Volatile private var activeFallback: StageScenePresenter? = null
     @Volatile private var visibilityAlpha: Float = 1f
+    @Volatile private var opaqueBackdropSealed: Boolean = true
     @Volatile private var mountedDynamicMode: Boolean = false
     @Volatile private var lastDynamicLight: GrandCinemaRoomLight = GrandCinemaLightFilter.idle
+
+    private fun isOpaqueShellVisible(alpha: Float = visibilityAlpha, sealed: Boolean = opaqueBackdropSealed): Boolean {
+        val requiresSeal = manifest.resolveStageBackdrop() == SceneStageBackdrop.PURE_BLACK_SEAL
+        return alpha > 0.005f && (!requiresSeal || sealed)
+    }
 
     override fun computePlacement(params: Map<String, String>, videoAspect: Float): StageScreenPlacement {
         val seat = manifest.resolveSeat(params)
@@ -151,7 +158,7 @@ class GlbStageScenePresenter(
             if (fallbackFactory == null) throw err
             Log.w(GLB_PRESENTER_TAG, "GLB mount failed for ${manifest.id}; engaging procedural fallback", err)
             val fallback = fallbackFactory()
-            fallback.setSceneryVisibilityAlpha(visibilityAlpha)
+            fallback.setSceneryVisibilityAlpha(visibilityAlpha, opaqueBackdropSealed)
             activeFallback = fallback
             val fbHandle = fallback.mountScenery(sceneryParent, placement, params, dynamicLighting)
             AutoCloseable {
@@ -179,7 +186,7 @@ class GlbStageScenePresenter(
                         ?.setPosition(Vector3(placement.screenX, placement.floorY, placement.screenZ))
                     check(sceneryParent.addChild(hallRoot)) { "Cannot attach GLB hallRoot to sceneryParent" }
 
-                    loadedRoot.enabled = visibilityAlpha > 0.005f
+                    loadedRoot.enabled = isOpaqueShellVisible()
                     loadedRoot.components[TransformComponent::class.java]
                         ?.setPosition(Vector3(0f, 0f, 0f))
                     // Suppress external passthrough room IBL (e.g. sunlit living room in StageStyle.Mixed)
@@ -279,16 +286,19 @@ class GlbStageScenePresenter(
         activeFallback?.onScreenWidthChanged(screenWidthMeters)
     }
 
-    override fun setSceneryVisibilityAlpha(alpha: Float) {
+    override fun setSceneryVisibilityAlpha(alpha: Float, opaqueBackdropSealed: Boolean) {
         val clamped = if (alpha.isFinite()) alpha.coerceIn(0f, 1f) else 1f
-        val changed = kotlin.math.abs(clamped - visibilityAlpha) > 1e-4f
+        val changed =
+            kotlin.math.abs(clamped - visibilityAlpha) > 1e-4f ||
+                opaqueBackdropSealed != this.opaqueBackdropSealed
         visibilityAlpha = clamped
-        activeFallback?.setSceneryVisibilityAlpha(clamped)
+        this.opaqueBackdropSealed = opaqueBackdropSealed
+        activeFallback?.setSceneryVisibilityAlpha(clamped, opaqueBackdropSealed)
         val rig = activeRig
         if (rig != null && changed) {
             runCatching {
                 if (rig.modelRoot.valid) {
-                    rig.modelRoot.enabled = clamped > 0.005f
+                    rig.modelRoot.enabled = isOpaqueShellVisible(clamped, opaqueBackdropSealed)
                 }
                 if (mountedDynamicMode) {
                     applyDynamicLightOnMain(rig, lastDynamicLight)
@@ -362,11 +372,12 @@ class GlbStageScenePresenter(
     }
 
     private fun applyStaticLightOnMain(rig: MountedRig) {
-        val alpha = visibilityAlpha
+        val visible = isOpaqueShellVisible()
+        val alpha = if (visible) visibilityAlpha else 0f
         val (rawGain, overrideTint) = effectiveLightingScaleAndTint()
         val gain = rawGain * alpha
         if (rig.modelRoot.valid) {
-            rig.modelRoot.enabled = alpha > 0.005f
+            rig.modelRoot.enabled = visible
         }
         for (pl in rig.pointLights) {
             if (!pl.entity.valid) continue
@@ -383,11 +394,12 @@ class GlbStageScenePresenter(
     }
 
     private fun applyDynamicLightOnMain(rig: MountedRig, roomLight: GrandCinemaRoomLight) {
-        val alpha = visibilityAlpha
+        val visible = isOpaqueShellVisible()
+        val alpha = if (visible) visibilityAlpha else 0f
         val (rawGain, overrideTint) = effectiveLightingScaleAndTint()
         val gain = rawGain * alpha
         if (rig.modelRoot.valid) {
-            rig.modelRoot.enabled = alpha > 0.005f
+            rig.modelRoot.enabled = visible
         }
         for (pl in rig.pointLights) {
             if (!pl.entity.valid) continue

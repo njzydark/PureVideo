@@ -115,6 +115,7 @@ class GrandCinemaScenePlugin : CinemaScenePlugin {
 internal class GrandCinemaStagePresenter : StageScenePresenter {
     @Volatile private var activeSurfaces: GrandCinemaSurfaces? = null
     @Volatile private var visibilityAlpha: Float = 1f
+    @Volatile private var opaqueBackdropSealed: Boolean = true
     private var lastGeometry: GrandCinemaRoomGeometry =
         grandCinemaRoom(GrandCinemaSeat.MIDDLE, 16f / 9f, GrandCinemaLevel.FLOOR)
 
@@ -159,7 +160,7 @@ internal class GrandCinemaStagePresenter : StageScenePresenter {
             if (dynamicLighting) {
                 surfaces.setLight(GrandCinemaLightFilter.idle)
             }
-            surfaces.setVisibilityAlpha(visibilityAlpha)
+            surfaces.setVisibilityAlpha(visibilityAlpha, opaqueBackdropSealed)
         } catch (error: Exception) {
             surfaces.close()
             throw error
@@ -178,10 +179,11 @@ internal class GrandCinemaStagePresenter : StageScenePresenter {
         activeSurfaces?.matchGeometry(screenWidthMeters, lastGeometry.ceilingY - lastGeometry.floorY)
     }
 
-    override fun setSceneryVisibilityAlpha(alpha: Float) {
+    override fun setSceneryVisibilityAlpha(alpha: Float, opaqueBackdropSealed: Boolean) {
         val clamped = if (alpha.isFinite()) alpha.coerceIn(0f, 1f) else 1f
         visibilityAlpha = clamped
-        activeSurfaces?.setVisibilityAlpha(clamped)
+        this.opaqueBackdropSealed = opaqueBackdropSealed
+        activeSurfaces?.setVisibilityAlpha(clamped, opaqueBackdropSealed)
     }
 
     override suspend fun runDynamicLightingLoop(

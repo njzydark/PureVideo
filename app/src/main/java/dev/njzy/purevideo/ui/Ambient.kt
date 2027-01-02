@@ -1638,7 +1638,15 @@ fun CinemaEnvironmentStage() {
     val texOptHolder = remember { arrayOfNulls<TextureCreateOption>(1) }
 
     val sealPureBlack = shouldSealPureBlackVoidDome(active, dim, pureBlackBlend, sweepProgress)
-    val attachSceneHost = CinemaSceneHost.rememberStageHost(sealPureBlack || CinemaSceneHost.isExiting)
+    // Expose Stage handle as soon as the Stage dome is mounted and target enters a Stage backdrop
+    // (or while exiting) so the Enter Glide runs IN PARALLEL with the directional dark curtain!
+    val stageHostReady =
+        CinemaEnvironmentState.target.mode != CinemaEnvMode.PASSTHROUGH || CinemaSceneHost.isExiting
+    val attachSceneHost =
+        CinemaSceneHost.rememberStageHost(
+            stageHostReady = stageHostReady,
+            stageBackdropSealed = sealPureBlack,
+        )
     val stageOverlay = CinemaSceneHost.stageOverlayPanel()
     AttachKeyboardShortcutWindowBridge()
 
