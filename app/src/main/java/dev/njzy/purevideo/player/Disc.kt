@@ -500,6 +500,7 @@ internal fun resolveDiscInternal(
         skipSegments = t.skipSegments,
         externalIds = t.externalIds,
         seekPreview = t.seekPreview,
+        pluginPlayback = t.pluginPlayback,
     )
 }
 

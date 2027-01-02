@@ -656,6 +656,20 @@ fun isPersistentBiliDualWingsActive(
 ): Boolean = isBili && !isLive && biliDualWingsPref && panel == "评论" && leftPanel.isNotEmpty()
 
 /**
+ * Returns true when a `Kind.PLUGIN` VOD (e.g. YouTube) is actively in persistent Dual Wings
+ * viewing mode (Left wing open on Detail + Right wing open on Comments with persisted preference ON),
+ * matching Bilibili `v1.0.52` so the bottom control bar auto-fades and screen taps toggle ONLY the
+ * bottom bar while keeping BOTH wings pinned visible.
+ */
+fun isPersistentPluginDualWingsActive(
+    isPlugin: Boolean,
+    isLive: Boolean,
+    pluginDualWingsPref: Boolean,
+    panel: String,
+    leftPanel: String,
+): Boolean = isPlugin && !isLive && pluginDualWingsPref && panel == "评论" && leftPanel.isNotEmpty()
+
+/**
  * Returns true when a blocking/modal player side drawer is open (technical settings drawer or a
  * non-persistent temporary 选集/详情 left wing) that should keep controls & CaptionBar pinned and
  * absorb the first screen tap to dismiss.

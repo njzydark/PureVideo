@@ -316,6 +316,20 @@ private fun SheetRowItem(
     }
 }
 
+internal fun loginQrImage(url: String): ImageBitmap {
+    val bits = MultiFormatWriter().encode(url, BarcodeFormat.QR_CODE, 320, 320)
+    return Bitmap.createBitmap(
+            IntArray(320 * 320) {
+                if (bits[it % 320, it / 320]) android.graphics.Color.BLACK
+                else android.graphics.Color.WHITE
+            },
+            320,
+            320,
+            Bitmap.Config.ARGB_8888,
+        )
+        .asImageBitmap()
+}
+
 @Composable
 fun Qr(l: Library) {
     var image by remember { mutableStateOf<ImageBitmap?>(null) }
@@ -324,19 +338,7 @@ fun Qr(l: Library) {
     LaunchedEffect(attempt) {
         try {
             val j = withContext(Dispatchers.IO) { qr() }
-            val bits =
-                MultiFormatWriter().encode(j.getString("url"), BarcodeFormat.QR_CODE, 320, 320)
-            image =
-                Bitmap.createBitmap(
-                        IntArray(320 * 320) {
-                            if (bits[it % 320, it / 320]) android.graphics.Color.BLACK
-                            else android.graphics.Color.WHITE
-                        },
-                        320,
-                        320,
-                        Bitmap.Config.ARGB_8888,
-                    )
-                    .asImageBitmap()
+            image = loginQrImage(j.getString("url"))
             status = "请使用哔哩哔哩 App 扫码登录"
             repeat(70) {
                 delay(2500)
@@ -388,7 +390,12 @@ fun Qr(l: Library) {
 }
 
 @Composable
-internal fun Dialogs(l: Library, local: () -> Unit, discovery: LanDiscoverySession?) {
+internal fun Dialogs(
+    l: Library,
+    local: () -> Unit,
+    discovery: LanDiscoverySession? = null,
+    pickPluginFile: () -> Unit = {},
+) {
     val what = l.sheet
     val clip = LocalClipboardManager.current
     val offlineTasks by l.offline.tasks.collectAsState()
@@ -466,17 +473,28 @@ internal fun Dialogs(l: Library, local: () -> Unit, discovery: LanDiscoverySessi
                                 }
                             }
                         }
+                        val showPluginAuthCta =
+                            l.s.isPlugin && isPluginAuthRequiredError(l.error)
                         Row(
                             Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Pill("切换来源", icons.List) { l.modal("切换来源") }
+                            if (showPluginAuthCta) {
+                                val reloginLabel = if (l.s.user.isNotBlank()) "重新授权" else "扫码登录"
+                                val reloginIcon = if (l.s.user.isNotBlank()) icons.Refresh else icons.QrCode
+                                Pill(reloginLabel, reloginIcon, white = true) {
+                                    l.error = ""
+                                    l.retry = null
+                                    l.openPluginAuth(l.s)
+                                }
+                            }
                             l.retry?.let {
                                 Pill(
                                     "重试",
                                     icons.Refresh,
-                                    white = !(l.s.kind != Kind.OFFLINE && completedOfflineCount > 0),
+                                    white = !showPluginAuthCta && !(l.s.kind != Kind.OFFLINE && completedOfflineCount > 0),
                                     go = it,
                                 )
                             }
@@ -522,6 +540,9 @@ internal fun Dialogs(l: Library, local: () -> Unit, discovery: LanDiscoverySessi
                     "切换来源" -> {
                         Column(Modifier.fillMaxWidth()) {
                             l.sources.forEachIndexed { idx, s ->
+                                val pluginManifest =
+                                    if (s.isPlugin) l.plugins.getInstalled(s.pluginId.orEmpty())?.manifest
+                                    else null
                                 val icon =
                                     when (s.kind) {
                                         Kind.BILI -> PVIcons.BrandBilibili
@@ -530,6 +551,7 @@ internal fun Dialogs(l: Library, local: () -> Unit, discovery: LanDiscoverySessi
                                         Kind.JELLYFIN -> PVIcons.BrandJellyfin
                                         Kind.DAV -> PVIcons.BrandWebDav
                                         Kind.SMB -> PVIcons.SmbServer
+                                        Kind.PLUGIN -> PVIcons.resolvePluginIcon(pluginManifest?.icon)
                                         else -> icons.Folder
                                     }
                                 val rowTitle =
@@ -565,6 +587,13 @@ internal fun Dialogs(l: Library, local: () -> Unit, discovery: LanDiscoverySessi
                                             }
                                         Kind.DAV -> s.root
                                         Kind.SMB -> "SMB · ${s.root}"
+                                        Kind.PLUGIN ->
+                                            buildString {
+                                                append("JS 插件")
+                                                pluginManifest?.version?.takeIf { it.isNotBlank() }?.let { append(" · v$it") }
+                                                if (s.user.isNotBlank()) append(" · ${s.user}")
+                                                else if (s.accountScope == "guest") append(" · 游客")
+                                            }
                                         else -> "本机授权目录"
                                     }
                                 SheetRowItem(
@@ -583,8 +612,11 @@ internal fun Dialogs(l: Library, local: () -> Unit, discovery: LanDiscoverySessi
                         Spacer(Modifier.height(2.dp))
                         Row(
                             Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.End,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
                         ) {
+                            Pill("插件管理", PVIcons.BrandPlugin, compact = true) {
+                                l.pushModal("插件管理")
+                            }
                             Pill("添加新来源", icons.Add, compact = true) {
                                 l.openAddSourcePortal()
                             }
@@ -592,6 +624,10 @@ internal fun Dialogs(l: Library, local: () -> Unit, discovery: LanDiscoverySessi
                     }
 
                     "扫码登录" -> Qr(l)
+
+                    "插件管理" -> PluginManagerSheetContent(l = l, onPickLocalFile = pickPluginFile)
+
+                    "插件登录" -> PluginAuthSheetContent(l = l)
 
                     "检查更新" -> if (BuildConfig.IN_APP_UPDATE_ENABLED) UpdateDetailsSheetContent(l)
 
@@ -675,10 +711,33 @@ internal fun Dialogs(l: Library, local: () -> Unit, discovery: LanDiscoverySessi
                             Column(Modifier.fillMaxWidth()) {
                                 SheetRowItem(
                                     "添加来源",
-                                    "连接 Emby、Jellyfin、SMB、WebDAV 或本机目录",
+                                    "连接在线插件、Emby、Jellyfin、SMB、WebDAV 或本机目录",
                                     icons.Add,
                                 ) {
                                     l.openAddSourcePortal()
+                                }
+                                SheetRowItem(
+                                    "插件管理",
+                                    if (l.installedPlugins.isEmpty()) "动态安装与热更新 JS 片源插件"
+                                    else "已安装 ${l.installedPlugins.size} 个插件 · 权限与热更新管理",
+                                    PVIcons.BrandPlugin,
+                                    showTopDivider = true,
+                                ) {
+                                    l.pushModal("插件管理")
+                                }
+                                if (l.s.isPlugin) {
+                                    val pm = l.plugins.getInstalled(l.s.pluginId.orEmpty())?.manifest
+                                    if (pm?.capabilities?.auth == true) {
+                                        SheetRowItem(
+                                            "账号登录与同步",
+                                            if (l.s.user.isNotBlank()) "已登录 · ${l.s.user}（管理或退出）"
+                                            else "登录 ${l.s.name} 解锁历史、订阅与跨设备进度同步",
+                                            icons.Person,
+                                            showTopDivider = true,
+                                        ) {
+                                            l.openPluginAuth(l.s)
+                                        }
+                                    }
                                 }
                                 if (l.s.isMediaServer) {
                                     val viewPref = l.shelf.embyViewsPref

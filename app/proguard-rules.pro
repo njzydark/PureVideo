@@ -33,6 +33,10 @@
 # Keep Gson-serialized models & Kotlin data classes used in Vault persistence
 -keep class dev.njzy.purevideo.core.model.** { *; }
 -keep class dev.njzy.purevideo.core.offline.** { *; }
+-keep class dev.njzy.purevideo.core.plugin.** { *; }
+-keep class dev.njzy.purevideo.core.scene.** { *; }
+-keep class * implements dev.njzy.purevideo.core.scene.CinemaScenePlugin { *; }
+-keep class dev.njzy.purevideo.player.sabr.** { *; }
 -keepattributes Signature,InnerClasses,EnclosingMethod,RuntimeVisibleAnnotations,*Annotation*
 
 # Keep PICO Spatial SDK (ECS, VideoComponent, SpatialAudioTrackExtension, Compose spatial runtime & JNI)

@@ -117,13 +117,18 @@ adb install -r PureVideo-v1.0.58-arm64-v8a.apk
 - **构建环境**：JDK 17+ · Android SDK 35 · Android NDK 27+ · CMake 3.22.1
 
 ```bash
-# 运行单元测试并构建 Debug APK（无需签名配置）
-./gradlew :app:testDebugUnitTest :app:assembleDebug
+# 运行单元测试并构建 Release 同级性能的 Preview APK（R8 优化、非 debuggable、免私钥，包名 dev.njzy.purevideo.preview 可与正式版共存）
+./gradlew :app:testDebugUnitTest :app:assemblePreview
 
-# 通过 ADB 安装到设备并启动（Debug 包名为 dev.njzy.purevideo.debug，可与正式版共存）
-adb install -r app/build/outputs/apk/debug/app-debug.apk
-adb shell monkey -p dev.njzy.purevideo.debug -c android.intent.category.LAUNCHER 1
+# 或构建 Debug APK（包名 dev.njzy.purevideo.debug）
+./gradlew :app:assembleDebug
+
+# 通过 ADB 安装 Preview 包到设备并启动
+adb install -r app/build/outputs/apk/preview/app-preview.apk
+adb shell monkey -p dev.njzy.purevideo.preview -c android.intent.category.LAUNCHER 1
 ```
+
+> 首次构建时 Gradle `:app:prepareQuickJsSource` 会自动下载并校验 QuickJS-ng `v0.19.0` 官方源码包（`572 KiB`，缓存至 `~/.gradle/caches/purevideo-native/`），后续可直接离线复用。
 
 如需构建已签名的 Release 包，可通过环境变量 `PUREVIDEO_SIGNING_PROPS` 指定本地签名配置文件路径，或在本地 `local.properties` 中添加 `signing.properties=<路径>`（仅在本机读取，切勿提交至版本库），文件包含 `storeFile`、`storePassword`、`keyAlias` 与 `keyPassword` 四个字段，随后执行：
 
@@ -138,6 +143,7 @@ adb shell monkey -p dev.njzy.purevideo.debug -c android.intent.category.LAUNCHER
 如果你想了解底层渲染、色彩管线、原盘解码或空间光学交互的工程实现，可以进一步阅读：
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — 模块架构、原生库构成与设置持久化设计
+- [`docs/JS_PLUGIN_RUNTIME.md`](docs/JS_PLUGIN_RUNTIME.md) — 动态 JS 插件底座（QuickJS-ng）、沙箱安全模型与纯 Kotlin Media3 UMP/SABR 传输层
 - [`docs/PLAYBACK_AND_MEDIA.md`](docs/PLAYBACK_AND_MEDIA.md) — HDR 色彩链路、3D 蓝光原盘播放、多协议媒体源与离线缓存引擎
 - [`docs/NATIVE_2D_TO_3D.md`](docs/NATIVE_2D_TO_3D.md) — 原生 Mono2Stereo 实时 2D→3D 完整实现方案、包体影响、HDR 叠加与验证边界
 - [`docs/SPATIAL_UI_AND_OPTICS.md`](docs/SPATIAL_UI_AND_OPTICS.md) — 空间光学界面、影院光效与眼手交互规范
@@ -151,6 +157,7 @@ adb shell monkey -p dev.njzy.purevideo.debug -c android.intent.category.LAUNCHER
 PureVideo 受益于以下优秀的开源项目（对应许可证正文保存在 [`licenses/`](licenses/) 目录）：
 
 - **[AndroidX Media3](https://github.com/androidx/media)**（Apache-2.0）— [`licenses/Media3.txt`](licenses/Media3.txt)
+- **[QuickJS-ng](https://github.com/quickjs-ng/quickjs)**（MIT）— [`licenses/QuickJS-ng.txt`](licenses/QuickJS-ng.txt)
 - **[FFmpeg](https://ffmpeg.org/)**（LGPL / GPL）— [`licenses/FFmpeg.txt`](licenses/FFmpeg.txt)
 - **[edge264-mvc](https://github.com/jens-duttke/edge264-mvc)**（BSD-3-Clause）— [`licenses/edge264-mvc.txt`](licenses/edge264-mvc.txt)
 - **[libbluray](https://www.videolan.org/developers/libbluray.html)** & **[libudfread](https://code.videolan.org/videolan/libudfread)**（LGPL-2.1）— [`licenses/libbluray.txt`](licenses/libbluray.txt) · [`licenses/libudfread.txt`](licenses/libudfread.txt)

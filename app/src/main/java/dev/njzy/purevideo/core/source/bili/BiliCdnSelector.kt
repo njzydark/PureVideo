@@ -448,6 +448,7 @@ fun selectNextDecodeFallback(
                     skipSegments = current.skipSegments,
                     externalIds = current.externalIds,
                     seekPreview = current.seekPreview,
+                    pluginPlayback = current.pluginPlayback,
                 )
             return DecodeFallbackResult(
                 target = nextTarget,

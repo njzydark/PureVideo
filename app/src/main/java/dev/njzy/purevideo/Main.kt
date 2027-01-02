@@ -18,6 +18,7 @@ import com.pico.spatial.ui.platform.resize.CaptionBarType
 import com.pico.spatial.ui.platform.resize.ContainerResizeRestriction
 import com.pico.spatial.ui.platform.resize.ContainerResizeType
 import dev.njzy.purevideo.platform.CinemaWindowActivity
+import dev.njzy.purevideo.plugin.scene.ensureBuiltinCinemaScenesRegistered
 import dev.njzy.purevideo.ui.BROWSE_WINDOW_ID
 import dev.njzy.purevideo.ui.BrowsePlacementPreference
 import dev.njzy.purevideo.ui.CINEMA_DIM_STAGE_ID
@@ -49,6 +50,7 @@ private val PureVideoObsidianScheme =
 
 fun mainApp(scope: SpatialAppScope) =
     with(scope) {
+        ensureBuiltinCinemaScenesRegistered()
         DefaultWindowContainer {
             PicoTheme(colorScheme = PureVideoObsidianScheme) { HomePage() }
         }

@@ -1,0 +1,301 @@
+package dev.njzy.purevideo.core.scene
+
+import com.pico.spatial.core.ecs.Entity
+import dev.njzy.purevideo.core.model.ON_SCREEN_DANMAKU_ANTI_Z_FIGHT_FLOOR_DP
+import dev.njzy.purevideo.core.model.Prefs
+import dev.njzy.purevideo.core.model.resolveCaptionZOffsetDp
+import dev.njzy.purevideo.core.model.resolveDanmakuTiltDeg
+import dev.njzy.purevideo.core.model.resolveDanmakuZOffsetDp
+import dev.njzy.purevideo.ui.AmbientField
+import dev.njzy.purevideo.ui.computeAboveScreenDanmakuHeightDp
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.sin
+
+/**
+ * Horizontal Stage origin locked once when entering a Stage-owning scene (re-aligned on system
+ * Recenter). Eye height is intentionally excluded so floors never tilt when the viewer nods.
+ */
+data class StageOrigin(
+    val x: Float = 0f,
+    val z: Float = 0f,
+    val yaw: Float = 0f,
+)
+
+fun computeStageOrigin(x: Float, z: Float, forwardX: Float, forwardZ: Float): StageOrigin? {
+    if (!x.isFinite() || !z.isFinite() || !forwardX.isFinite() || !forwardZ.isFinite()) return null
+    if (forwardX * forwardX + forwardZ * forwardZ < 0.01f) return null
+    return StageOrigin(x, z, atan2(-forwardX, -forwardZ))
+}
+
+const val DEFAULT_STAGE_WINDOW_SEAT_DISTANCE_METERS = 1.8f
+const val MIN_STAGE_WINDOW_SEAT_DISTANCE_METERS = 0.8f
+const val MAX_STAGE_WINDOW_SEAT_DISTANCE_METERS = 3.5f
+const val STAGE_ORIGIN_SYNC_POS_THRESHOLD_METERS = 0.03f
+const val STAGE_ORIGIN_SYNC_YAW_THRESHOLD_RAD = 0.014f
+
+/**
+ * Window-aligned [StageOrigin] plus the clamped horizontal seat distance so steady-state pose sync
+ * can reuse the cached viewing distance without reading HMD head micro-motion.
+ */
+data class WindowAlignedStageOrigin(
+    val origin: StageOrigin,
+    val seatDistanceMeters: Float,
+)
+
+/**
+ * Computes a horizontal [StageOrigin] collinear with the player `WindowContainer`'s real pose in
+ * the Stage root coordinate space:
+ * - Derives horizontal forward via right-handed `up × rightHorizontal = (rz, 0, -rx)` so pitched
+ *   windows (e.g. lying down at 45°+) never degenerate or skew yaw.
+ * - Verifies forward direction against optional `(forwardCheckX, forwardCheckZ)` when its
+ *   horizontal projection exceeds `0.05`.
+ * - Projects `(window - eye)` onto the horizontal forward axis and clamps to `[0.8, 3.5] m`
+ *   (defaulting to `defaultSeatDistanceMeters`, `1.8 m` when no eye position is available).
+ * - Places `StageOrigin` at `(wx - seatDistance * fx, wz - seatDistance * fz, yaw)` so the giant
+ *   screen, bottom control bar, resize handles, and viewer seat stay collinear with `0.0°` skew.
+ */
+fun computeWindowAlignedStageOriginSample(
+    windowX: Float,
+    windowZ: Float,
+    rightX: Float,
+    rightZ: Float,
+    forwardCheckX: Float = 0f,
+    forwardCheckZ: Float = 0f,
+    eyeX: Float? = null,
+    eyeZ: Float? = null,
+    defaultSeatDistanceMeters: Float = DEFAULT_STAGE_WINDOW_SEAT_DISTANCE_METERS,
+    minSeatDistanceMeters: Float = MIN_STAGE_WINDOW_SEAT_DISTANCE_METERS,
+    maxSeatDistanceMeters: Float = MAX_STAGE_WINDOW_SEAT_DISTANCE_METERS,
+): WindowAlignedStageOrigin? {
+    if (!windowX.isFinite() || !windowZ.isFinite() || !rightX.isFinite() || !rightZ.isFinite()) {
+        return null
+    }
+    val rightLen = hypot(rightX, rightZ)
+    if (!rightLen.isFinite() || rightLen < 1e-4f) return null
+    val rx = rightX / rightLen
+    val rz = rightZ / rightLen
+
+    // Right-handed: up (0, 1, 0) × rightHorizontal (rx, 0, rz) = (rz, 0, -rx)
+    var fx = rz
+    var fz = -rx
+    if (forwardCheckX.isFinite() && forwardCheckZ.isFinite()) {
+        val checkLen = hypot(forwardCheckX, forwardCheckZ)
+        if (checkLen > 0.05f && fx * forwardCheckX + fz * forwardCheckZ < 0f) {
+            fx = -fx
+            fz = -fz
+        }
+    }
+
+    val rawYaw = atan2(-fx, -fz)
+    val yaw = if (rawYaw == 0f) 0f else rawYaw
+    val safeMin = minSeatDistanceMeters.coerceAtLeast(0.1f)
+    val safeMax = maxSeatDistanceMeters.coerceAtLeast(safeMin)
+    val safeDefault =
+        (if (defaultSeatDistanceMeters.isFinite()) defaultSeatDistanceMeters
+            else DEFAULT_STAGE_WINDOW_SEAT_DISTANCE_METERS)
+            .coerceIn(safeMin, safeMax)
+    val seatDistance =
+        if (eyeX != null && eyeZ != null && eyeX.isFinite() && eyeZ.isFinite()) {
+            ((windowX - eyeX) * fx + (windowZ - eyeZ) * fz).coerceIn(safeMin, safeMax)
+        } else {
+            safeDefault
+        }
+    return WindowAlignedStageOrigin(
+        origin =
+            StageOrigin(
+                x = windowX - seatDistance * fx,
+                z = windowZ - seatDistance * fz,
+                yaw = yaw,
+            ),
+        seatDistanceMeters = seatDistance,
+    )
+}
+
+fun computeWindowAlignedStageOrigin(
+    windowX: Float,
+    windowZ: Float,
+    rightX: Float,
+    rightZ: Float,
+    forwardCheckX: Float = 0f,
+    forwardCheckZ: Float = 0f,
+    eyeX: Float? = null,
+    eyeZ: Float? = null,
+    defaultSeatDistanceMeters: Float = DEFAULT_STAGE_WINDOW_SEAT_DISTANCE_METERS,
+    minSeatDistanceMeters: Float = MIN_STAGE_WINDOW_SEAT_DISTANCE_METERS,
+    maxSeatDistanceMeters: Float = MAX_STAGE_WINDOW_SEAT_DISTANCE_METERS,
+): StageOrigin? =
+    computeWindowAlignedStageOriginSample(
+        windowX = windowX,
+        windowZ = windowZ,
+        rightX = rightX,
+        rightZ = rightZ,
+        forwardCheckX = forwardCheckX,
+        forwardCheckZ = forwardCheckZ,
+        eyeX = eyeX,
+        eyeZ = eyeZ,
+        defaultSeatDistanceMeters = defaultSeatDistanceMeters,
+        minSeatDistanceMeters = minSeatDistanceMeters,
+        maxSeatDistanceMeters = maxSeatDistanceMeters,
+    )?.origin
+
+/** Unsigned shortest angular distance in radians `[0, π]`, wrapping cleanly across `±π`. */
+fun angularDiffRad(a: Float, b: Float): Float {
+    if (!a.isFinite() || !b.isFinite()) return 0f
+    val twoPi = 2.0 * PI
+    var diff = (a.toDouble() - b.toDouble()) % twoPi
+    if (diff > PI) diff -= twoPi
+    if (diff < -PI) diff += twoPi
+    return abs(diff).toFloat()
+}
+
+/**
+ * Deadzone guard for steady-state window pose following (`> 3 cm` or `> 0.8°`) so tiny tracking
+ * noise never jitters the Stage room while intentional Recenter or CaptionBar drags snap cleanly.
+ */
+fun shouldSyncStageOrigin(
+    current: StageOrigin,
+    target: StageOrigin,
+    posThresholdMeters: Float = STAGE_ORIGIN_SYNC_POS_THRESHOLD_METERS,
+    yawThresholdRad: Float = STAGE_ORIGIN_SYNC_YAW_THRESHOLD_RAD,
+): Boolean {
+    if (
+        !current.x.isFinite() || !current.z.isFinite() || !current.yaw.isFinite() ||
+            !target.x.isFinite() || !target.z.isFinite() || !target.yaw.isFinite()
+    ) {
+        return false
+    }
+    val posDelta = hypot(target.x - current.x, target.z - current.z)
+    val yawDelta = angularDiffRad(current.yaw, target.yaw)
+    return posDelta > posThresholdMeters || yawDelta > yawThresholdRad
+}
+
+/**
+ * Projects a world-space horizontal displacement `(dxWorld, dzWorld)` onto the Stage screen's
+ * right-pointing axis `(cos(yaw), 0, -sin(yaw))` so horizontal gesture scrubbing tracks the screen
+ * plane faithfully regardless of which direction the viewer was facing on entry.
+ */
+fun projectStagePoseHorizontalMeters(dxWorld: Float, dzWorld: Float, originYawRad: Float): Float {
+    if (!dxWorld.isFinite() || !dzWorld.isFinite() || !originYawRad.isFinite()) return 0f
+    return dxWorld * cos(originYawRad) - dzWorld * sin(originYawRad)
+}
+
+/**
+ * Screen placement in Stage meters reported by a [StageScenePresenter] so `StageVideoBridge` and
+ * `StageOverlayHost` can position the borrowed `videoEntity`, subtitles, overhead danmaku, and
+ * backdrop domes without hardcoding any specific theater's dimensions.
+ */
+data class StageScreenPlacement(
+    val screenWidth: Float,
+    val screenHeight: Float,
+    val screenY: Float,
+    val screenZ: Float,
+    val floorY: Float,
+    val ceilingY: Float,
+    val domeRadius: Float = 20f,
+)
+
+/**
+ * Minimum +Z separation (meters) between the borrowed Stage video plane (`z = 0`, vignette at
+ * `z = +0.0015 m`) and Stage `AttachmentPanel` overlays so 7–13 m distant screens never suffer
+ * depth-buffer Z-fighting on PICO OS 6.
+ */
+const val STAGE_CAPTION_MIN_Z_CLEARANCE_METERS = 0.02f
+const val STAGE_DANMAKU_CEILING_GAP_METERS = 0.05f
+
+/**
+ * Computes physical Stage +Z offset (meters) for the caption/on-screen-danmaku `AttachmentPanel`,
+ * preserving `v1.0.58`'s [dev.njzy.purevideo.core.model.CAPTION_ANTI_Z_FIGHT_FLOOR_DP] floor
+ * (`3 dp`) scaled to Stage screen meters AND never dropping below
+ * [STAGE_CAPTION_MIN_Z_CLEARANCE_METERS] (`2 cm`).
+ */
+fun computeStageCaptionZOffsetMeters(
+    metersPerDp: Float,
+    isStereo3d: Boolean,
+    userDepthDp: Float,
+): Float {
+    val safeMetersPerDp = if (metersPerDp.isFinite() && metersPerDp > 0f) metersPerDp else 0.0008f
+    val floorDp = resolveCaptionZOffsetDp(isStereo3d = isStereo3d, userDepthDp = userDepthDp)
+    val scaledMeters = floorDp * safeMetersPerDp
+    return maxOf(STAGE_CAPTION_MIN_Z_CLEARANCE_METERS, scaledMeters).coerceAtMost(0.48f)
+}
+
+/** Bottom-edge placement in the Stage pivot's coordinates (meters above floor and ahead of screen). */
+data class StageDanmakuStripLayout(
+    val heightDp: Float,
+    val y: Float,
+    val z: Float,
+    val tiltDegrees: Float,
+)
+
+/**
+ * Computes overhead danmaku strip geometry inside a Stage-owning scene:
+ * - Clamps visible lanes to available space below `placement.ceilingY` so text never clips the ceiling.
+ * - Enforces both [STAGE_CAPTION_MIN_Z_CLEARANCE_METERS] and `v1.0.58`'s
+ *   [ON_SCREEN_DANMAKU_ANTI_Z_FIGHT_FLOOR_DP] before adding user `dmDepth`.
+ */
+fun computeStageAboveDanmakuStripLayout(
+    placement: StageScreenPlacement,
+    videoHeightDp: Float,
+    p: Prefs,
+): StageDanmakuStripLayout {
+    val safeH = videoHeightDp.coerceAtLeast(1f)
+    val metersPerDp = placement.screenHeight / safeH
+    val gap = STAGE_DANMAKU_CEILING_GAP_METERS
+    val bottom = placement.screenY + placement.screenHeight * 0.5f + gap
+    val availableDp = ((placement.ceilingY - bottom - gap) / metersPerDp).coerceAtLeast(0f)
+    val baseAntiZFight =
+        maxOf(
+            STAGE_CAPTION_MIN_Z_CLEARANCE_METERS,
+            ON_SCREEN_DANMAKU_ANTI_Z_FIGHT_FLOOR_DP * metersPerDp,
+        )
+    return StageDanmakuStripLayout(
+        heightDp = minOf(computeAboveScreenDanmakuHeightDp(safeH, p.area), availableDp),
+        y = bottom - placement.floorY,
+        z = baseAntiZFight + resolveDanmakuZOffsetDp(p.dmDepth) * metersPerDp,
+        tiltDegrees = resolveDanmakuTiltDeg(p.dmTilt),
+    )
+}
+
+/**
+ * Stage presenter SPI implemented by Stage-owning scene plugins (`builtin.grand_cinema` in M2,
+ * external `.pvscene.zip` loaders in M3). `CinemaSceneHost` owns the single Mixed Stage,
+ * `videoEntity`/`vignetteEntity` borrow & return, HMD origin, Recenter, captions/danmaku overlays,
+ * and `v1.0.56` spatial gestures; the presenter supplies ONLY geometry, scenery, and lighting.
+ */
+interface StageScenePresenter {
+    fun computePlacement(params: Map<String, String>, videoAspect: Float): StageScreenPlacement
+
+    fun transitionDurationMs(from: StageScreenPlacement, to: StageScreenPlacement): Long =
+        if (abs(to.screenZ - from.screenZ) > 3f) 440L else 340L
+
+    fun transitionProgress(elapsedMs: Long, durationMs: Long): Float {
+        val t = (elapsedMs.toFloat() / durationMs.coerceAtLeast(1L)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+
+    /**
+     * Builds scenery under [sceneryParent] (off-screen child of pivot) and returns a handle that
+     * releases its GPU resources AFTER the host destroys [sceneryParent].
+     */
+    suspend fun mountScenery(
+        sceneryParent: Entity,
+        placement: StageScreenPlacement,
+        params: Map<String, String>,
+        dynamicLighting: Boolean,
+    ): AutoCloseable
+
+    fun onScreenWidthChanged(screenWidthMeters: Float)
+
+    suspend fun runDynamicLightingLoop(
+        ambientFieldProvider: () -> AmbientField,
+        isPlayingProvider: () -> Boolean,
+        aiStereoActive: Boolean,
+        videoSessionKey: Any,
+    )
+
+    fun closeScenery() {}
+}

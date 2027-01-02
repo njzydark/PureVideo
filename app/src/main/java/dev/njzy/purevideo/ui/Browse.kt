@@ -576,7 +576,7 @@ fun Art(
 fun sourcePillTitle(source: SourceInstance): String =
     if (source.kind == Kind.BILI) "B 站" else source.name
 
-private fun sourceIcon(kind: Kind): ImageVector =
+private fun sourceIcon(kind: Kind, pluginIcon: String = ""): ImageVector =
     when (kind) {
         Kind.BILI -> PVIcons.BrandBilibili
         Kind.OFFLINE -> PVIcons.BrandOffline
@@ -585,6 +585,7 @@ private fun sourceIcon(kind: Kind): ImageVector =
         Kind.DAV -> PVIcons.BrandWebDav
         Kind.SMB -> PVIcons.SmbServer
         Kind.LOCAL -> icons.Folder
+        Kind.PLUGIN -> PVIcons.resolvePluginIcon(pluginIcon)
         Kind.LINK -> icons.Link
     }
 
@@ -608,9 +609,20 @@ fun TopNavBar(
         remember(l.shelf.nodes, activeId) {
             partitionNavLibraryNodes(l.shelf.nodes, activeId, maxInlineWithoutOverflow = 5)
         }
+    val pluginIconKey =
+        if (s.kind == Kind.PLUGIN) l.plugins.getInstalled(s.pluginId.orEmpty())?.manifest?.icon.orEmpty()
+        else ""
     val navTabs =
         remember(s.id, s.kind, s.secret, libraryPartition.visibleNodes) {
             buildList {
+                if (s.kind == Kind.PLUGIN) {
+                    if (libraryPartition.visibleNodes.isNotEmpty()) {
+                        libraryPartition.visibleNodes.forEach { add(it) }
+                    } else {
+                        add(NavigationNode("home", "推荐"))
+                    }
+                    return@buildList
+                }
                 add(
                     NavigationNode(
                         "home",
@@ -731,7 +743,7 @@ fun TopNavBar(
                         .background(Color.White.copy(alpha = 0.12f))
                 )
                 Glyph(
-                    sourceIcon(s.kind),
+                    sourceIcon(s.kind, pluginIconKey),
                     label = "切换来源 · ${sourcePillTitle(s)}",
                     color = Color.White.copy(alpha = 0.94f),
                     size = 20.dp,
@@ -2080,7 +2092,7 @@ internal fun resolveCardCoverOverlays(
 ): CardCoverOverlays {
     val showEpisodeBadge = isEmbyEpisodeCard && hasSubtitle
     val showBiliHistoryBadge = isBiliHistoryCard && hasSubtitle
-    val showDurationBadge = durationMs > 0 && (kind == Kind.BILI || isEmbyEpisodeCard)
+    val showDurationBadge = durationMs > 0 && (kind == Kind.BILI || kind == Kind.PLUGIN || isEmbyEpisodeCard)
     val showProgressBar = progressMs > 0 && durationMs > 0
     return CardCoverOverlays(
         showEpisodeBadge = showEpisodeBadge,
@@ -2290,6 +2302,10 @@ fun MediaCard(l: Library, e: Entry, sec: Section, m: Modifier) {
 
     if (l.s.kind == Kind.BILI && e.itemType == "bili_up") {
         CreatorCard(l, e, m)
+        return
+    }
+    if (l.s.kind == Kind.PLUGIN && e.folder && e.itemType == "Channel") {
+        CreatorCard(l, e, m, label = "频道")
         return
     }
     if (l.s.kind == Kind.BILI && sec.wide && !(l.frame.detail != null && sec.action == "play")) {
@@ -2523,6 +2539,16 @@ fun MediaCard(l: Library, e: Entry, sec: Section, m: Modifier) {
                         color = Color.White.copy(alpha = 0.64f),
                     )
                 }
+            } else if (l.s.kind == Kind.PLUGIN && e.subtitle.isNotBlank()) {
+                PVText(
+                    e.subtitle,
+                    style =
+                        PicoTheme.typography.bodySmall.copy(
+                            fontSize = 12.sp,
+                            fontFeatureSettings = "tnum",
+                        ),
+                    color = Color.White.copy(alpha = 0.66f),
+                )
             } else if (isBiliCard && e.note.isNotBlank()) {
                 val parts = e.note.split(" · ", limit = 2)
                 Row(
@@ -2860,7 +2886,7 @@ private fun BrowseSkeletonContent(l: Library, winW: Dp, winH: Dp) {
             }
 
             else -> {
-                val wide = l.s.kind == Kind.BILI
+                val wide = l.s.kind == Kind.BILI || l.s.kind == Kind.PLUGIN
                 val cols =
                     if (wide) {
                         when {
@@ -2924,6 +2950,16 @@ fun Browse(l: Library) {
     val detail = f.detail != null
     val files = l.s.caps.files
     val isBiliFeed = l.s.kind == Kind.BILI && !detail && p.hero == null
+    val isPluginFeed = l.s.kind == Kind.PLUGIN && !detail && p.hero == null
+    val isPluginPersonal =
+        isPluginFeed &&
+            p.leftRailItems.isNotEmpty() &&
+            (p.profileHeader == null || p.profileHeader.isLoggedIn)
+    val isPluginGuestLocked =
+        isPluginFeed &&
+            p.profileHeader?.isLoggedIn == false &&
+            p.sections.all { it.entries.isEmpty() } &&
+            !l.busy
     val isBiliPgcIndex = isBiliFeed && f.node.id.startsWith("pgc_index:")
     val pgcIndexSeasonType =
         if (isBiliPgcIndex) f.node.id.removePrefix("pgc_index:").toIntOrNull() ?: 1 else 0
@@ -2962,9 +2998,10 @@ fun Browse(l: Library) {
             p.filters.isNotEmpty() &&
             !(l.s.kind == Kind.BILI && f.node.id.startsWith("up:") && p.profileHeader != null)
     val showBiliQuickBar =
-        isBiliFeed &&
+        (isBiliFeed || isPluginFeed) &&
             !hasFilterStrip &&
             !showUtilityHeader &&
+            !isPluginGuestLocked &&
             !(f.node.id == "dynamic" && (p.upList.isNotEmpty() || p.profileHeader?.isLoggedIn == false))
 
     // Seamless infinite pagination for BOTH Bilibili feeds and Media Server poster walls:
@@ -3041,6 +3078,22 @@ fun Browse(l: Library) {
                 BiliUgcDetailView(l = l, page = p, winW = winW, winH = winH)
                 return@BoxWithConstraints
             }
+        }
+
+        if (l.s.kind == Kind.PLUGIN && detail && p.hero != null) {
+            PluginVideoDetailView(
+                l = l,
+                hero = p.hero,
+                sections = p.sections,
+                winW = winW,
+                winH = winH,
+                initialInteractions = p.pluginInteractions,
+            )
+            return@BoxWithConstraints
+        }
+
+        if (isPluginPersonal) {
+            PluginPersonalRail(l = l, winH = winH)
         }
 
         val offlineTasks by l.offline.tasks.collectAsState()
@@ -3223,11 +3276,14 @@ fun Browse(l: Library) {
         }
 
         val biliRefreshLabel =
-            if (isBiliFeed && f.node.id == "home" && (f.filterId.isBlank() || f.filterId == "home")) "换一换"
-            else "刷新"
+            when {
+                isBiliFeed && f.node.id == "home" && (f.filterId.isBlank() || f.filterId == "home") -> "换一换"
+                isPluginFeed && f.node.id == "home" -> "换一换"
+                else -> "刷新"
+            }
 
         SpatialPullToRefreshBox(
-            enabled = isBiliFeed,
+            enabled = isBiliFeed || isPluginFeed,
             isRefreshing = f.refreshing,
             refreshLabel = biliRefreshLabel,
             onRefresh = { l.refresh() },
@@ -3463,6 +3519,25 @@ fun Browse(l: Library) {
                 }
             }
 
+            if (isPluginGuestLocked) {
+                item(key = "plugin_guest_prompt") {
+                    Column(
+                        Modifier.fillMaxWidth().padding(vertical = 88.dp, horizontal = 36.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Glyph(icons.Person, color = PVColors.textTertiary, size = 44.dp)
+                        PVText(
+                            "登录 ${l.s.name} 账号以同步历史记录、订阅与稍后再看",
+                            style = PicoTheme.typography.titleMedium,
+                            color = PVColors.textSecondary,
+                            textAlign = TextAlign.Center,
+                        )
+                        Pill("登录账号", icons.Person, white = true) { l.openPluginAuth(l.s) }
+                    }
+                }
+            }
+
             if (l.s.kind == Kind.BILI && !detail && f.node.id == "dynamic") {
                 if (p.profileHeader?.isLoggedIn == false) {
                     item(key = "bili_dynamic_guest_prompt") {
@@ -3498,6 +3573,17 @@ fun Browse(l: Library) {
                 }
             }
 
+            if (l.s.kind == Kind.PLUGIN && !detail && f.node.id.startsWith("ch:") && p.profileHeader != null) {
+                item(key = "plugin_channel_header_${f.node.id}") {
+                    PluginChannelHeader(
+                        l = l,
+                        channelId = f.node.id.removePrefix("ch:"),
+                        header = p.profileHeader,
+                        initialInteractions = p.pluginInteractions,
+                    )
+                }
+            }
+
             if (hasFilterStrip) {
                 item {
                     Row(
@@ -3508,6 +3594,7 @@ fun Browse(l: Library) {
                     ) {
                         LazyRow(
                             Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -3700,9 +3787,13 @@ fun Browse(l: Library) {
                     val isDetailCreator = detail && sec.name == "UP 主"
                     val hideRedundantSeriesEpisodesHeader =
                         detail && p.seasons.isNotEmpty() && sec.name == "剧集"
+                    val hideRedundantPluginFeedHeader =
+                        isPluginFeed &&
+                            p.sections.size == 1 &&
+                            (sec.name == f.node.name || sec.name == "推荐" || sec.name.isBlank())
                     val displaySectionName =
                         when {
-                            hideRedundantSeriesEpisodesHeader -> ""
+                            hideRedundantSeriesEpisodesHeader || hideRedundantPluginFeedHeader -> ""
                             isDetailParts -> "选集"
                             else -> sec.name
                         }
@@ -4007,7 +4098,7 @@ fun Browse(l: Library) {
                 }
             }
 
-            if (p.hero == null && p.sections.all { it.entries.isEmpty() } && !l.busy && !(l.s.kind == Kind.BILI && f.node.id == "dynamic" && p.profileHeader?.isLoggedIn == false)) {
+            if (p.hero == null && p.sections.all { it.entries.isEmpty() } && !l.busy && !isPluginGuestLocked && !(l.s.kind == Kind.BILI && f.node.id == "dynamic" && p.profileHeader?.isLoggedIn == false)) {
                 item {
                     val hasInlineErr = f.loadError.isNotBlank()
                     Column(
@@ -4316,6 +4407,34 @@ fun WindowContainerScope.HomePage() {
     val local: () -> Unit = {
         l.cancel()
         picker.launch(null)
+    }
+
+    val pluginFilePicker =
+        rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) {
+                l.scope.launch {
+                    val res =
+                        withContext(Dispatchers.IO) {
+                            runCatching {
+                                val raw =
+                                    ctx.contentResolver
+                                        .openInputStream(uri)
+                                        ?.bufferedReader(Charsets.UTF_8)
+                                        ?.use { it.readText() }
+                                        ?: throw Failure("无法读取所选插件文件")
+                                l.installPluginFromRawText(raw, sourceUrl = uri.toString())
+                            }
+                        }
+                    res.onFailure { err ->
+                        l.error = (err as? Failure)?.label ?: "导入插件失败：${err.message}"
+                    }
+                }
+            }
+        }
+    val pickPluginFile: () -> Unit = {
+        pluginFilePicker.launch(
+            arrayOf("application/json", "text/javascript", "application/javascript", "text/plain", "*/*")
+        )
     }
 
     val notifPermLauncher =
@@ -4741,6 +4860,7 @@ fun WindowContainerScope.HomePage() {
                             when (val route = resolvePortalCtaAction(item)) {
                                 is PortalRouteOutcome.OpenSheet -> l.modal(route.sheetName)
                                 PortalRouteOutcome.PickLocalDir -> local()
+                                is PortalRouteOutcome.PluginAction -> l.activatePortalPlugin(route.pluginId)
                                 else -> Unit
                             }
                         }
@@ -4962,6 +5082,7 @@ fun WindowContainerScope.HomePage() {
                         when (val route = resolvePortalCtaAction(item)) {
                             is PortalRouteOutcome.OpenSheet -> l.modal(route.sheetName)
                             PortalRouteOutcome.PickLocalDir -> local()
+                            is PortalRouteOutcome.PluginAction -> l.activatePortalPlugin(route.pluginId)
                             else -> Unit
                         }
                     },
@@ -4991,7 +5112,7 @@ fun WindowContainerScope.HomePage() {
             )
         }
 
-        if (l.sheet != "" || l.error != "") Dialogs(l, local, discovery)
+        if (l.sheet != "" || l.error != "") Dialogs(l, local, discovery, pickPluginFile)
     }
     }
 }

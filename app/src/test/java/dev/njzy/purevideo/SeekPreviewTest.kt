@@ -837,6 +837,7 @@ class SeekPreviewTest {
         assertFalse(isLocalOrOfflinePlaybackUrl(Kind.BILI, "https://upos.bilivideo.com/a.m4s"))
         assertFalse(isLocalOrOfflinePlaybackUrl(Kind.SMB, "smb://nas/movies/a.mkv"))
         assertFalse(isLocalOrOfflinePlaybackUrl(Kind.DAV, "https://dav.local/a.mkv"))
+        assertFalse(isLocalOrOfflinePlaybackUrl(Kind.PLUGIN, "https://rr1---sn.googlevideo.com/videoplayback"))
 
         // Fraction clamp
         assertEquals(0f, computeBufferedTrackFraction(0L, 60_000L), 1e-6f)

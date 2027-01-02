@@ -1819,7 +1819,7 @@ internal fun CommentLinkButton(
 }
 
 @Composable
-private fun TimestampedCommentBody(
+internal fun TimestampedCommentBody(
     text: String,
     maxDurationMs: Long,
     modifier: Modifier = Modifier,

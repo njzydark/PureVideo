@@ -12,6 +12,7 @@ enum class Kind {
     SMB,
     LINK,
     OFFLINE,
+    PLUGIN,
 }
 
 const val DEFAULT_PUREVIDEO_VERSION = "1.0.58"
@@ -229,9 +230,14 @@ class SourceInstance(
     val customDeviceName: String? = null,
     val customClientVersion: String? = null,
     val customUserAgent: String? = null,
+    // Dynamic JS plugin identifier (`Kind.PLUGIN` only); null for built-in sources and legacy Vault JSON
+    val pluginId: String? = null,
 ) {
     val isMediaServer: Boolean
         get() = kind == Kind.EMBY || kind == Kind.JELLYFIN
+
+    val isPlugin: Boolean
+        get() = kind == Kind.PLUGIN && !pluginId.isNullOrBlank()
 
     val resolvedIdentityMode: ClientIdentityMode
         get() = ClientIdentityMode.fromId(identityMode)
@@ -253,8 +259,8 @@ class SourceInstance(
     val caps
         get() =
             Capabilities(
-                isMediaServer || kind == Kind.BILI,
-                isMediaServer || (kind == Kind.BILI && secret.isNotBlank()),
+                isMediaServer || kind == Kind.BILI || kind == Kind.PLUGIN,
+                isMediaServer || (kind == Kind.BILI && secret.isNotBlank()) || kind == Kind.PLUGIN,
                 kind == Kind.BILI,
                 kind == Kind.LOCAL || kind == Kind.DAV || kind == Kind.SMB,
             )
@@ -710,6 +716,7 @@ data class Page(
     val pgcIndexCondition: BiliPgcIndexCondition? = null,
     val rawViews: List<NavigationNode> = emptyList(),
     val leftRailItems: List<NavigationNode> = emptyList(),
+    val pluginInteractions: dev.njzy.purevideo.core.plugin.PluginInteractionState? = null,
 )
 
 data class BiliCodecVariant(
@@ -850,6 +857,7 @@ class PlaybackTarget(
     val skipSegments: List<MediaSkipSegment> = emptyList(),
     val externalIds: ExternalMediaIds? = null,
     val seekPreview: SeekPreviewSpec? = null,
+    val pluginPlayback: dev.njzy.purevideo.core.plugin.PluginPlaybackDescriptor? = null,
 ) {
     val key
         get() =
@@ -913,6 +921,7 @@ class PlaybackTarget(
             skipSegments = skipSegments,
             externalIds = externalIds,
             seekPreview = seekPreview,
+            pluginPlayback = pluginPlayback,
         )
 }
 
@@ -921,6 +930,7 @@ enum class AutoNextKind {
     BILI_PART,
     BILI_SEASON_EPISODE,
     BILI_RELATED,
+    PLUGIN_RELATED,
 }
 
 data class AutoNextCandidate(
@@ -933,16 +943,18 @@ data class AutoNextCandidate(
 /**
  * Pure JVM auto-next candidate resolver following strict priority order:
  * 1. Live streams never auto-next (`null`).
- * 2. Explicit `target.nextEpisode` (Emby/Jellyfin series or Bilibili PGC bangumi/drama).
+ * 2. Explicit `target.nextEpisode` (Emby/Jellyfin series, Bilibili PGC bangumi/drama, or plugin playlists).
  * 3. Bilibili multi-part (`分 P`) next part matched by `version`/`cid`.
  * 4. Bilibili UGC collection/season (`合集`) next episode matched by `item.id`.
  * 5. First non-self Bilibili related recommendation (`相关推荐`).
+ * 6. First non-self non-live `Kind.PLUGIN` related recommendation (`相关推荐`).
  */
 fun resolveAutoNextCandidate(
     target: PlaybackTarget,
     biliParts: List<Entry> = emptyList(),
     biliSeasonEpisodes: List<Entry> = emptyList(),
     biliRelated: List<Entry> = emptyList(),
+    pluginRelated: List<Entry> = emptyList(),
 ): AutoNextCandidate? {
     if (target.isLive) return null
 
@@ -957,6 +969,24 @@ fun resolveAutoNextCandidate(
                 preserveEpisodeQueue = true,
             )
         }
+    }
+
+    if (target.source.kind == Kind.PLUGIN) {
+        val nextPluginRelated =
+            pluginRelated.firstOrNull { cand ->
+                cand.id.isNotBlank() &&
+                    cand.id != target.item.id &&
+                    !cand.itemType.equals("Live", ignoreCase = true)
+            }
+        if (nextPluginRelated != null) {
+            return AutoNextCandidate(
+                entry = nextPluginRelated,
+                kind = AutoNextKind.PLUGIN_RELATED,
+                countdownTitlePrefix = "即将播放相关推荐",
+                preserveEpisodeQueue = false,
+            )
+        }
+        return null
     }
 
     if (target.source.kind != Kind.BILI) return null
@@ -1113,6 +1143,9 @@ data class Prefs(
     val pureBlack: Boolean = false,
     // Stored as hide-flag (default false = hands VISIBLE) so Gson deserializing legacy prefs defaults to visible hands
     val pureBlackHideHands: Boolean = false,
+    // Unified CinemaScenePlugin SPI persistence (replaces per-theater hardcoded flags; "" derives from legacy pureBlack/envDim)
+    val activeSceneId: String = "",
+    val sceneParams: Map<String, Map<String, String>> = emptyMap(),
     val corner: Int = 0,
     // Auto-advance to the next TV episode after a short countdown when current episode finishes
     val autoPlayNext: Boolean = true,
@@ -1124,6 +1157,8 @@ data class Prefs(
     val browseWindowPlacement: String = DEFAULT_BROWSE_WINDOW_PLACEMENT,
     // Bilibili VOD one-tap dual-wing mode (Left = Detail/Playlist, Right = Comments; Tier 3 persisted across videos)
     val biliDualWings: Boolean = false,
+    // Plugin VOD one-tap dual-wing mode (Left = Detail/Related, Right = Comments; Tier 3 persisted across videos)
+    val pluginDualWings: Boolean = false,
     // Spatial screen shortcut gestures (Tier 3 global prefs, persisted via GlobalCinemaPrefs)
     val gestureHudPosition: Int = GestureHudPosition.BELOW_SCREEN.prefValue,
     val gestureDoubleTapPlayPause: Boolean = true,
@@ -1275,6 +1310,7 @@ fun resolveEffectivePlaybackSpeed(baseSpeed: Float, tempBoostSpeed: Float?): Flo
 }
 
 const val DEFAULT_COLOR_MAP_PREF = 2 // ColorMappingMode.PASSTHROUGH.prefValue
+const val SQUARE_CORNER_LEVEL = 3 // 0–2 are the existing rounded presets; 3 is explicit 90° square screen.
 const val DEFAULT_AUTO_CROP_PREF = 1 // 1 = OFF (guarantees default 100% zero-copy P010 HDR passthrough)
 const val DEFAULT_MVC_AUTO_CROP_PREF = 0 // 0 = ON (crops baked-in 2.39:1 Blu-ray bars for 3D MVC)
 const val DEFAULT_SUBTITLE_SIZE_SP = 34f // Crisp cinema subtitle size matching PICO OS 6 system cinema
@@ -1548,6 +1584,8 @@ data class GlobalCinemaPrefs(
     val envTint: Boolean = true,
     val pureBlack: Boolean = false,
     val pureBlackHideHands: Boolean = false,
+    val activeSceneId: String = "",
+    val sceneParams: Map<String, Map<String, String>> = emptyMap(),
     val corner: Int = 0,
     val dmMode: Int = 0,
     val dmPosition: Int = 0,
@@ -1565,6 +1603,7 @@ data class GlobalCinemaPrefs(
     val separateCinemaWindow: Boolean = true,
     val browseWindowPlacement: String = DEFAULT_BROWSE_WINDOW_PLACEMENT,
     val biliDualWings: Boolean = false,
+    val pluginDualWings: Boolean = false,
     val gestureHudPosition: Int = GestureHudPosition.BELOW_SCREEN.prefValue,
     val gestureDoubleTapPlayPause: Boolean = true,
     val gestureLongPressSpeed: Float = DEFAULT_GESTURE_LONG_PRESS_SPEED,
@@ -1615,11 +1654,101 @@ fun parseGlobalCinemaPrefsJson(
                 DEFAULT_SUBTITLE_SIZE_SP
             else -> parsed.size
         }
+    val rawSceneParams =
+        runCatching {
+            val spObj = jsonObj.get("sceneParams")?.takeIf { it.isJsonObject }?.asJsonObject
+            if (spObj != null) {
+                val out = LinkedHashMap<String, Map<String, String>>()
+                for ((sceneKey, sceneEl) in spObj.entrySet()) {
+                    val innerObj = sceneEl?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                    val innerMap = LinkedHashMap<String, String>()
+                    for ((k, v) in innerObj.entrySet()) {
+                        if (v != null && !v.isJsonNull) {
+                            runCatching { v.asString }.getOrNull()?.let { innerMap[k] = it }
+                        }
+                    }
+                    if (innerMap.isNotEmpty()) {
+                        out[dev.njzy.purevideo.core.scene.normalizeSceneId(sceneKey)] = innerMap
+                    }
+                }
+                out
+            } else emptyMap()
+        }.getOrDefault(emptyMap())
+    val hasExplicitActiveScene =
+        jsonObj.has("activeSceneId") &&
+            !jsonObj.get("activeSceneId").isJsonNull &&
+            runCatching { jsonObj.get("activeSceneId").asString.isNotBlank() }.getOrDefault(false)
+    val migratedSceneParams = LinkedHashMap(rawSceneParams)
+    val resolvedActiveSceneId =
+        if (hasExplicitActiveScene) {
+            dev.njzy.purevideo.core.scene.normalizeSceneId(jsonObj.get("activeSceneId").asString)
+        } else {
+            // Backward compatibility for legacy JSON saved before CinemaScenePlugin SPI:
+            // never promote legacy pureBlack-only prefs into a Stage theater; map legacy fields losslessly.
+            val legacyGrandCinema =
+                parsed.pureBlack &&
+                    jsonObj.has("grandCinema") &&
+                    !jsonObj.get("grandCinema").isJsonNull &&
+                    runCatching { jsonObj.get("grandCinema").asBoolean }.getOrDefault(false)
+            if (legacyGrandCinema) {
+                val rowIdx =
+                    if (jsonObj.has("cinemaRow") && !jsonObj.get("cinemaRow").isJsonNull)
+                        runCatching { jsonObj.get("cinemaRow").asInt }.getOrDefault(1)
+                    else 1
+                val balcony =
+                    jsonObj.has("cinemaBalcony") &&
+                        !jsonObj.get("cinemaBalcony").isJsonNull &&
+                        runCatching { jsonObj.get("cinemaBalcony").asBoolean }.getOrDefault(false)
+                val dynLight =
+                    if (jsonObj.has("dynamicCinemaLight") && !jsonObj.get("dynamicCinemaLight").isJsonNull)
+                        runCatching { jsonObj.get("dynamicCinemaLight").asBoolean }.getOrDefault(true)
+                    else true
+                val rowValue = when (rowIdx) { 0 -> "front"; 2 -> "back"; else -> "middle" }
+                migratedSceneParams.putIfAbsent(
+                    dev.njzy.purevideo.core.scene.SCENE_ID_GRAND_CINEMA,
+                    mapOf(
+                        "row" to rowValue,
+                        "level" to if (balcony) "balcony" else "floor",
+                        "dynamic_light" to dynLight.toString(),
+                        dev.njzy.purevideo.core.scene.PARAM_SHOW_HANDS to (!parsed.pureBlackHideHands).toString(),
+                    ),
+                )
+                dev.njzy.purevideo.core.scene.SCENE_ID_GRAND_CINEMA
+            } else {
+                when (resolveCinemaEnvMode(parsed.pureBlack, parsed.envDim)) {
+                    CinemaEnvMode.PURE_BLACK -> {
+                        migratedSceneParams.putIfAbsent(
+                            dev.njzy.purevideo.core.scene.SCENE_ID_PURE_BLACK,
+                            mapOf(dev.njzy.purevideo.core.scene.PARAM_SHOW_HANDS to (!parsed.pureBlackHideHands).toString()),
+                        )
+                        dev.njzy.purevideo.core.scene.SCENE_ID_PURE_BLACK
+                    }
+                    CinemaEnvMode.DIMMED -> {
+                        val safeDim = clampFinite(parsed.envDim, 0.60f, 0.05f, 0.90f)
+                        val safeTint =
+                            if (jsonObj.has("envTint") && !jsonObj.get("envTint").isJsonNull)
+                                parsed.envTint
+                            else true
+                        migratedSceneParams.putIfAbsent(
+                            dev.njzy.purevideo.core.scene.SCENE_ID_DIMMED,
+                            mapOf(
+                                dev.njzy.purevideo.core.scene.PARAM_DIM_LEVEL to String.format(java.util.Locale.US, "%.4f", safeDim).trimEnd('0').trimEnd('.'),
+                                dev.njzy.purevideo.core.scene.PARAM_DIM_TINT to safeTint.toString(),
+                            ),
+                        )
+                        dev.njzy.purevideo.core.scene.SCENE_ID_DIMMED
+                    }
+                    CinemaEnvMode.PASSTHROUGH -> dev.njzy.purevideo.core.scene.SCENE_ID_PASSTHROUGH
+                }
+            }
+        }
     val resolved =
         parsed.copy(
             size = upgradedSize,
             dim = upgradedDim,
             subtitleStyleVersion = CURRENT_SUBTITLE_STYLE_VERSION,
+            activeSceneId = resolvedActiveSceneId,
+            sceneParams = migratedSceneParams,
             dmAlpha =
                 if (jsonObj.has("dmAlpha") && !jsonObj.get("dmAlpha").isJsonNull)
                     parsed.dmAlpha
@@ -1655,6 +1784,10 @@ fun parseGlobalCinemaPrefsJson(
             biliDualWings =
                 if (jsonObj.has("biliDualWings") && !jsonObj.get("biliDualWings").isJsonNull)
                     parsed.biliDualWings
+                else false,
+            pluginDualWings =
+                if (jsonObj.has("pluginDualWings") && !jsonObj.get("pluginDualWings").isJsonNull)
+                    parsed.pluginDualWings
                 else false,
             gestureHudPosition =
                 if (jsonObj.has("gestureHudPosition") && !jsonObj.get("gestureHudPosition").isJsonNull)
@@ -1724,7 +1857,15 @@ fun sanitizeGlobalCinemaPrefs(g: GlobalCinemaPrefs): GlobalCinemaPrefs =
         envTint = g.envTint,
         pureBlack = g.pureBlack,
         pureBlackHideHands = g.pureBlackHideHands,
-        corner = g.corner.coerceIn(0, 2),
+        activeSceneId =
+            if (g.activeSceneId.isNotBlank()) dev.njzy.purevideo.core.scene.normalizeSceneId(g.activeSceneId)
+            else when (resolveCinemaEnvMode(g.pureBlack, g.envDim)) {
+                CinemaEnvMode.PURE_BLACK -> dev.njzy.purevideo.core.scene.SCENE_ID_PURE_BLACK
+                CinemaEnvMode.DIMMED -> dev.njzy.purevideo.core.scene.SCENE_ID_DIMMED
+                CinemaEnvMode.PASSTHROUGH -> dev.njzy.purevideo.core.scene.SCENE_ID_PASSTHROUGH
+            },
+        sceneParams = dev.njzy.purevideo.core.scene.sanitizeRawSceneParamsMap(g.sceneParams),
+        corner = g.corner.coerceIn(0, SQUARE_CORNER_LEVEL),
         dmMode = g.dmMode.coerceIn(0, 2),
         dmPosition = g.dmPosition.coerceIn(0, 1),
         dmDepth = clampFinite(g.dmDepth, 0f, 0f, 24f),
@@ -1742,6 +1883,7 @@ fun sanitizeGlobalCinemaPrefs(g: GlobalCinemaPrefs): GlobalCinemaPrefs =
         separateCinemaWindow = g.separateCinemaWindow,
         browseWindowPlacement = sanitizeBrowseWindowPlacement(g.browseWindowPlacement),
         biliDualWings = g.biliDualWings,
+        pluginDualWings = g.pluginDualWings,
         gestureHudPosition = GestureHudPosition.fromPref(g.gestureHudPosition).prefValue,
         gestureDoubleTapPlayPause = g.gestureDoubleTapPlayPause,
         gestureLongPressSpeed = sanitizeGestureLongPressSpeed(g.gestureLongPressSpeed),
@@ -1760,6 +1902,8 @@ fun extractGlobalCinemaPrefs(
     previousBiliArea: Float? = null,
     previousBiliDm: Boolean? = null,
     previousBiliDualWings: Boolean = false,
+    isPlugin: Boolean = false,
+    previousPluginDualWings: Boolean = false,
 ): GlobalCinemaPrefs =
     sanitizeGlobalCinemaPrefs(
         GlobalCinemaPrefs(
@@ -1782,6 +1926,8 @@ fun extractGlobalCinemaPrefs(
             envTint = p.envTint,
             pureBlack = p.pureBlack,
             pureBlackHideHands = p.pureBlackHideHands,
+            activeSceneId = dev.njzy.purevideo.core.scene.resolveRequestedSceneId(p),
+            sceneParams = dev.njzy.purevideo.core.scene.sanitizeRawSceneParamsMap(p.sceneParams),
             corner = p.corner,
             dmMode = p.dmMode,
             dmPosition = p.dmPosition,
@@ -1798,6 +1944,7 @@ fun extractGlobalCinemaPrefs(
             separateCinemaWindow = p.separateCinemaWindow,
             browseWindowPlacement = sanitizeBrowseWindowPlacement(p.browseWindowPlacement),
             biliDualWings = if (isBili) p.biliDualWings else previousBiliDualWings,
+            pluginDualWings = if (isPlugin) p.pluginDualWings else previousPluginDualWings,
             gestureHudPosition = GestureHudPosition.fromPref(p.gestureHudPosition).prefValue,
             gestureDoubleTapPlayPause = p.gestureDoubleTapPlayPause,
             gestureLongPressSpeed = sanitizeGestureLongPressSpeed(p.gestureLongPressSpeed),
@@ -1823,8 +1970,16 @@ fun applyGlobalCinemaPrefs(
     global: GlobalCinemaPrefs,
     isBili: Boolean = false,
     detectedStereo: StereoAutoDetect? = null,
+    isPlugin: Boolean = false,
+    sceneRegistry: dev.njzy.purevideo.core.scene.CinemaSceneRegistry = dev.njzy.purevideo.core.scene.CinemaSceneRegistry.default,
 ): Prefs {
     val g = sanitizeGlobalCinemaPrefs(global)
+    val resolvedPlugin = sceneRegistry.resolveOrFallback(g.activeSceneId, nativeSurface = false)
+    val unknownPersistedScene =
+        g.activeSceneId.isNotBlank() && sceneRegistry.find(g.activeSceneId) == null
+    val effectiveSceneId = resolvedPlugin.id
+    val effectivePureBlack = if (unknownPersistedScene) false else g.pureBlack
+    val effectiveEnvDim = if (unknownPersistedScene) 0f else g.envDim
     return Prefs(
         // Tier 2: per-video persisted state
         pos = base.pos.coerceAtLeast(0L),
@@ -1868,16 +2023,19 @@ fun applyGlobalCinemaPrefs(
         feather = g.feather,
         glow = g.glow,
         glowEnabled = g.glowEnabled,
-        envDim = g.envDim,
+        envDim = effectiveEnvDim,
         envTint = g.envTint,
-        pureBlack = g.pureBlack,
+        pureBlack = effectivePureBlack,
         pureBlackHideHands = g.pureBlackHideHands,
+        activeSceneId = effectiveSceneId,
+        sceneParams = g.sceneParams,
         corner = g.corner,
         autoPlayNext = g.autoPlayNext,
         autoPauseOnDoff = g.autoPauseOnDoff,
         separateCinemaWindow = g.separateCinemaWindow,
         browseWindowPlacement = g.browseWindowPlacement,
         biliDualWings = if (isBili) g.biliDualWings else false,
+        pluginDualWings = if (isPlugin) g.pluginDualWings else false,
         gestureHudPosition = g.gestureHudPosition,
         gestureDoubleTapPlayPause = g.gestureDoubleTapPlayPause,
         gestureLongPressSpeed = g.gestureLongPressSpeed,
@@ -1898,6 +2056,37 @@ fun shouldAutoOpenBiliDualWings(
     biliDualWingsPref: Boolean,
 ): Boolean = isBili && !isLive && biliDualWingsPref
 
+/** Returns true when a newly opened `Kind.PLUGIN` VOD should immediately auto-open dual wings. */
+fun shouldAutoOpenPluginDualWings(
+    isPlugin: Boolean,
+    isLive: Boolean,
+    supportsDualWings: Boolean,
+    pluginDualWingsPref: Boolean,
+): Boolean = isPlugin && !isLive && supportsDualWings && pluginDualWingsPref
+
+/**
+ * Pure toggle resolver for the single bottom-left Plugin Dual Wings button (100% parity with Bilibili):
+ * - When both wings are currently open -> collapses both wings and persists `pluginDualWings = false`.
+ * - Otherwise -> opens Left Wing (`"详情"`) + Right Wing (`"评论"` / `"画质"` / `"银幕"`) and persists `pluginDualWings = true`.
+ */
+fun resolvePluginDualWingsToggle(
+    currentLeftPanel: String,
+    currentRightPanel: String,
+    hasComments: Boolean,
+    hasQuality: Boolean,
+): Triple<String, String, Boolean> =
+    if (currentLeftPanel.isNotEmpty() && currentRightPanel.isNotEmpty()) {
+        Triple("", "", false)
+    } else {
+        val right =
+            when {
+                hasComments -> "评论"
+                hasQuality -> "画质"
+                else -> "银幕"
+            }
+        Triple("详情", right, true)
+    }
+
 /**
  * Pure toggle resolver for the single bottom-left Bilibili Dual Wings button:
  * - When both wings are currently open -> collapses both wings and persists `biliDualWings = false`.
@@ -1913,7 +2102,7 @@ fun resolveBiliDualWingsToggle(
         Triple("详情", "评论", true)
     }
 
-/** Clears persisted Bilibili dual-wing preference when the user manually closes both wings. */
+/** Clears persisted Bilibili/Plugin dual-wing preference when the user manually closes both wings. */
 fun shouldClearBiliDualWingsOnWingClose(
     remainingLeftPanel: String,
     remainingRightPanel: String,
@@ -1932,6 +2121,7 @@ fun resolveOpenedVideoPrefs(
     isBili: Boolean,
     defaultPos: Long,
     detectedStereo: StereoAutoDetect,
+    isPlugin: Boolean = false,
 ): Prefs {
     val safePos = (savedVideo?.pos ?: defaultPos).coerceAtLeast(0L)
     val safeAudio = savedVideo?.audio.orEmpty()
@@ -1960,6 +2150,7 @@ fun resolveOpenedVideoPrefs(
             global = global,
             isBili = isBili,
             detectedStereo = detectedStereo,
+            isPlugin = isPlugin,
         )
     } else {
         base
