@@ -28,7 +28,7 @@ class StageTransitionMathTest {
         // 1. Simulate at 90 Hz: strictly monotonic toward target with 0.000% overshoot
         var state90 = SpringAxisState(start, 0f)
         var prev = start
-        repeat(120) { step ->
+        repeat(180) { step ->
             state90 = stepCriticallyDampedSpring(state90, target, duration, 1f / 90f)
             assertTrue("Must not move backwards at step $step", state90.value <= prev + 1e-6f)
             assertTrue("Must NEVER overshoot target ($target), got ${state90.value}", state90.value >= target - 1e-6f)
@@ -70,7 +70,7 @@ class StageTransitionMathTest {
 
         // Reverse mid-flight back toward Front (-12.0): decelerates smoothly without snapping or overshooting -12.0
         var rev = state
-        repeat(150) {
+        repeat(200) {
             rev = stepCriticallyDampedSpring(rev, -12.0f, STAGE_SEAT_NEAR_DURATION_SEC, 1f / 90f)
             assertTrue("Reversal must never overshoot -12.0f, got ${rev.value}", rev.value <= -12.0f + 1e-5f)
         }
@@ -119,6 +119,28 @@ class StageTransitionMathTest {
         )
         assertEquals(-1.68f, z.value, 0.05f)
         assertEquals(1.0f, s.value, 0.03f)
+
+        // 3. Vision Pro composed weightless seat glide pacing (0.82 s near -> ~1.0 s settle; 1.10 s far -> ~1.4 s)
+        assertEquals(0.82f, STAGE_SEAT_NEAR_DURATION_SEC, 1e-5f)
+        assertEquals(1.10f, STAGE_SEAT_FAR_DURATION_SEC, 1e-5f)
+        assertEquals(0.62f, STAGE_ENTER_DURATION_SEC, 1e-5f)
+        assertEquals(0.46f, STAGE_EXIT_DURATION_SEC, 1e-5f)
+
+        fun simulateSeatSettleMs(fromZ: Float, toZ: Float, durationSec: Float): Long {
+            var axis = SpringAxisState(fromZ, 0f)
+            var t = 0f
+            val cap = durationSec * STAGE_SPRING_MAX_ELAPSED_FACTOR
+            while (t < cap) {
+                axis = stepCriticallyDampedSpring(axis, toZ, durationSec, dt)
+                t += dt
+                if (isSpringAxisSettled(axis, toZ)) break
+            }
+            return (t * 1000f).toLong()
+        }
+        val midToFrontMs = simulateSeatSettleMs(-16.5f, -12.0f, STAGE_SEAT_NEAR_DURATION_SEC)
+        val frontToBackMs = simulateSeatSettleMs(-12.0f, -21.5f, STAGE_SEAT_FAR_DURATION_SEC)
+        assertTrue("Mid->Front settle (${midToFrontMs}ms) should feel composed in [850, 1150] ms", midToFrontMs in 850L..1150L)
+        assertTrue("Front->Back settle (${frontToBackMs}ms) should feel composed in [1200, 1550] ms", frontToBackMs in 1200L..1550L)
     }
 
     @Test
@@ -192,7 +214,7 @@ class StageTransitionMathTest {
         assertEquals(0f, pCenter.screenX, 1e-6f)
         assertEquals(-5.0f, pBox.screenX, 1e-6f)
 
-        // Adjacent rows (4.5 m & 5.0 m <= 6.5 m) -> 0.58 s; front<->back (9.5 m) & far lateral box (7.20 m > 6.5 m) -> 0.68 s
+        // Adjacent rows (4.5 m & 5.0 m <= 6.5 m) -> 0.82 s; front<->back (9.5 m) & far lateral box (7.20 m > 6.5 m) -> 1.10 s
         assertEquals(6.5f, STAGE_SEAT_FAR_SPAN_METERS, 1e-5f)
         val pFront = pCenter.copy(screenZ = -12.0f)
         val pBack = pCenter.copy(screenZ = -21.5f)

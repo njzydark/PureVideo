@@ -9,14 +9,17 @@ class GrandCinemaTexturesTest {
     @Test
     fun nyquistSafeDepthResolutionAndPitchSurviveIsotropicMipmapping() {
         assertEquals(1024, GrandCinemaTextures.TEXTURE_HEIGHT)
-        assertEquals(256, GrandCinemaTextures.DYNAMIC_WIDTH)
+        assertEquals(128, GrandCinemaTextures.DYNAMIC_WIDTH)
+        assertEquals(6, GrandCinemaTextures.DYNAMIC_SYMMETRIC_PAIRS)
         assertEquals(256, GrandCinemaTextures.STATIC_WIDTH)
-        assertEquals(0.18f, GrandCinemaTextures.CEILING_PITCH_METERS, 1e-5f)
+        assertEquals(64, GrandCinemaTextures.SIDE_WING_WIDTH)
+        assertEquals(128, GrandCinemaTextures.SIDE_WING_HEIGHT)
+        assertEquals(0.16f, GrandCinemaTextures.CEILING_PITCH_METERS, 1e-5f)
         assertEquals(0.15f, GrandCinemaTextures.FLOOR_PITCH_METERS, 1e-5f)
     }
 
     @Test
-    fun architecturalRibModulation_providesRefinedVelvetCeilingAndFloorMicroTexture() {
+    fun architecturalRibModulation_differentiatesFineCeilingWeaveFromNearSmoothVelvetFloor() {
         val depth = 24.6f
         val step = depth / GrandCinemaTextures.TEXTURE_HEIGHT
 
@@ -38,18 +41,26 @@ class GrandCinemaTexturesTest {
 
             // Silky C∞ velvet wave (no harsh corrugated / Venetian-blind steps)
             assertTrue("Ceiling step too harsh at i=$i: delta=${abs(c - prevCeil)}", abs(c - prevCeil) < 0.10f)
-            assertTrue("Floor step too harsh at i=$i: delta=${abs(f - prevFloor)}", abs(f - prevFloor) < 0.10f)
+            assertTrue("Floor step too harsh at i=$i: delta=${abs(f - prevFloor)}", abs(f - prevFloor) < 0.04f)
             prevCeil = c
             prevFloor = f
         }
 
-        // Ceiling: restrained 15% velvet acoustic micro-texture 0.85..1.00 near screen
-        assertTrue("Ceiling min $ceilMin out of [0.85, 0.87]", ceilMin in 0.85f..0.87f)
+        // Ceiling: refined 14% fine acoustic louver weave (0.86..1.00 near screen)
+        assertTrue("Ceiling min $ceilMin out of [0.858, 0.875]", ceilMin in 0.858f..0.875f)
         assertTrue("Ceiling max $ceilMax should reach >= 0.99", ceilMax >= 0.99f)
 
-        // Floor: restrained 13% velvet architectural micro-texture 0.87..1.00 near screen
-        assertTrue("Floor min $floorMin out of [0.87, 0.89]", floorMin in 0.87f..0.89f)
+        // Floor: near-smooth matte velvet ground (4.5% whisper relief, 0.955..1.00 near screen)
+        assertTrue("Floor min $floorMin out of [0.954, 0.965]", floorMin in 0.954f..0.965f)
         assertTrue("Floor max $floorMax should reach >= 0.99", floorMax >= 0.99f)
+
+        // Clear visual material differentiation: ceiling weave relief > 2.5× floor velvet relief
+        val ceilSpan = ceilMax - ceilMin
+        val floorSpan = floorMax - floorMin
+        assertTrue(
+            "Ceiling relief ($ceilSpan) must be > 2.5x floor velvet relief ($floorSpan)",
+            ceilSpan > floorSpan * 2.5f,
+        )
     }
 
     @Test
@@ -76,7 +87,7 @@ class GrandCinemaTexturesTest {
         val (nearFloorLo, nearFloorHi) = rangeAt(0.4f, 4.5f, ceiling = false)
         val (farFloorLo, farFloorHi) = rangeAt(15.0f, 18.0f, ceiling = false)
         assertTrue("Far floor must damp vs near", (farFloorHi - farFloorLo) < (nearFloorHi - nearFloorLo) * 0.55f)
-        assertTrue("Far floor settles >= 0.93, got $farFloorLo", farFloorLo >= 0.93f)
+        assertTrue("Far floor settles >= 0.975, got $farFloorLo", farFloorLo >= 0.975f)
 
         // Floor GGX grazing sheen peaks near screen (0.85 m), stays lush through ~3 m, and vanishes far
         val peakSpec = GrandCinemaTextures.floorGrazingSpecular(0.85f)
@@ -119,6 +130,10 @@ class GrandCinemaTexturesTest {
         assertEquals(0f, linearToUnlitSrgb(Float.NaN), 0f)
         assertEquals(1f, linearToUnlitSrgb(1f), 1e-5f)
         assertEquals(1f, linearToUnlitSrgb(2.5f), 1e-5f)
+
+        assertEquals(0.66f, CINEMA_FLOOR_LIGHT_GAIN, 1e-5f)
+        assertEquals(0.60f, CINEMA_CEILING_LIGHT_GAIN, 1e-5f)
+        assertEquals(0.24f, CINEMA_SIDE_WING_LIGHT_GAIN, 1e-5f)
 
         val floorSrgb = linearToUnlitSrgb(0.35f * CINEMA_FLOOR_LIGHT_GAIN)
         val ceilSrgb = linearToUnlitSrgb(0.35f * CINEMA_CEILING_LIGHT_GAIN)

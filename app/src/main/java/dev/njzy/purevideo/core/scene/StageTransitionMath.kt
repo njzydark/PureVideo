@@ -14,8 +14,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 const val STAGE_SPRING_MAX_DT_SEC = 0.05f
 const val STAGE_SPRING_FIRST_FRAME_DT_SEC = 1f / 90f
-const val STAGE_SEAT_NEAR_DURATION_SEC = 0.58f
-const val STAGE_SEAT_FAR_DURATION_SEC = 0.68f
+const val STAGE_SEAT_NEAR_DURATION_SEC = 0.82f
+const val STAGE_SEAT_FAR_DURATION_SEC = 1.10f
 const val STAGE_SEAT_FAR_SPAN_METERS = 6.5f
 const val STAGE_ENTER_DURATION_SEC = 0.62f
 const val STAGE_EXIT_DURATION_SEC = 0.46f
@@ -260,9 +260,9 @@ fun computeExitSceneryAlpha(progress: Float): Float =
     1f - stageSmoothstep(0.0f, 0.55f, progress)
 
 /**
- * Selects visionOS-aligned critically damped spring duration for seat/level/box switches:
- * - Adjacent rows or floor ↔ balcony (`<= 6.5 m` 3D span): `0.58 s`
- * - Large spans (`> 6.5 m`, e.g. front ↔ back 9.5 m): `0.68 s`
+ * Selects visionOS-aligned weightless critically damped spring duration for seat/level/box switches:
+ * - Adjacent rows or floor ↔ balcony (`<= 6.5 m` 3D span): `0.82 s` (~1.0 s real settle)
+ * - Large spans (`> 6.5 m`, e.g. front ↔ back 9.5 m): `1.10 s` (~1.35–1.48 s real settle)
  */
 fun resolveStageSeatTransitionDurationSec(
     from: StageScreenPlacement,

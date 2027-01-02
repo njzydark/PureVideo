@@ -170,18 +170,24 @@ internal class GrandCinemaStagePresenter : StageScenePresenter {
         val geometry = grandCinemaRoom(seat, aspect, level, minTopClearance = requestedTopClearance)
         lastGeometry = geometry
 
-        val (floorBmp, ceilingBmp) =
+        val (floorBitmaps, ceilingBitmaps, sideWingBitmap) =
             withContext(Dispatchers.Default) {
-                GrandCinemaTextures.surface(ceiling = false, dynamic = dynamicLighting, geometry = geometry) to
-                    GrandCinemaTextures.surface(ceiling = true, dynamic = dynamicLighting, geometry = geometry)
+                val floors =
+                    if (dynamicLighting) GrandCinemaTextures.dynamicStrips(ceiling = false)
+                    else listOf(GrandCinemaTextures.surface(ceiling = false, dynamic = false, geometry = geometry))
+                val ceilings =
+                    if (dynamicLighting) GrandCinemaTextures.dynamicStrips(ceiling = true)
+                    else listOf(GrandCinemaTextures.surface(ceiling = true, dynamic = false, geometry = geometry))
+                Triple(floors, ceilings, GrandCinemaTextures.sideWingMask())
             }
         val surfaces = GrandCinemaSurfaces()
         try {
             surfaces.mount(
                 parent = sceneryParent,
                 geometry = geometry,
-                floor = floorBmp,
-                ceiling = ceilingBmp,
+                floorBitmaps = floorBitmaps,
+                ceilingBitmaps = ceilingBitmaps,
+                sideWingBitmap = sideWingBitmap,
                 dynamic = dynamicLighting,
             )
             surfaces.matchGeometry(geometry.screenWidth, geometry.ceilingY - geometry.floorY)
@@ -193,8 +199,9 @@ internal class GrandCinemaStagePresenter : StageScenePresenter {
             surfaces.close()
             throw error
         } finally {
-            floorBmp.recycle()
-            ceilingBmp.recycle()
+            floorBitmaps.forEach { it.recycle() }
+            ceilingBitmaps.forEach { it.recycle() }
+            sideWingBitmap.recycle()
         }
         activeSurfaces = surfaces
         return AutoCloseable {

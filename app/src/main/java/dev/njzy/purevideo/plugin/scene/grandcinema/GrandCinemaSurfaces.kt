@@ -27,11 +27,16 @@ import dev.njzy.purevideo.core.scene.STAGE_SINGLE_ROW_DANMAKU_MAX_TOP_CLEARANCE_
 import dev.njzy.purevideo.ui.Rgb
 import kotlin.math.pow
 
-// Calibrated Apple Vision Pro auditorium-scale linear-radiance gains matching PICO Filament's
-// sRGB-decoded UnlitMaterial Color4: rich luminous bounce pools sweeping 10–14 m down the hall
-// while keeping pure-black scenes bit-exact `#000000` with zero lifted grey floor.
-internal const val CINEMA_FLOOR_LIGHT_GAIN = 0.82f
-internal const val CINEMA_CEILING_LIGHT_GAIN = 0.74f
+// Restrained Apple Vision Pro auditorium-scale linear-radiance gains matching PICO Filament's
+// sRGB-decoded UnlitMaterial Color4: screen always stays the brightest focal point while deep
+// semi-elliptical canopy/floor bounce and whisper-dark curved charcoal side wings frame the hall.
+internal const val CINEMA_FLOOR_LIGHT_GAIN = 0.66f
+internal const val CINEMA_CEILING_LIGHT_GAIN = 0.60f
+internal const val CINEMA_SIDE_WING_LIGHT_GAIN = 0.24f
+
+private const val SIDE_WING_SEGMENTS = 10
+private const val SIDE_WING_DEPTH_METERS = 4.2f
+private const val SIDE_WING_FLARE_METERS = 1.8f
 
 /**
  * Encodes a linear radiance value in `[0, 1]` to sRGB for PICO Spatial SDK's `UnlitMaterial.setBaseColor`,
@@ -59,6 +64,65 @@ private fun linearRgbToUnlitColor4(c: Rgb, gain: Float): Color4 =
 private val Entity.surfaceTransform: TransformComponent
     get() = checkNotNull(components[TransformComponent::class.java])
 
+/**
+ * Builds a gentle 10-segment curved vertical side-curtain wing (`y in [0, 1]` unit height so
+ * `matchGeometry(screenWidth, roomHeight)` scales it cleanly floor-to-ceiling including when
+ * above-screen single-row danmaku gently lifts the ceiling).
+ */
+private fun buildCurvedSideWingModel(rightSide: Boolean, startZ: Float): Pair<MeshModel, BoundingBox> {
+    val cols = SIDE_WING_SEGMENTS + 1
+    val positions = ArrayList<Vector3>(cols * 2)
+    val normals = ArrayList<Vector3>(cols * 2)
+    val uvs = ArrayList<Vector2>(cols * 2)
+    val indices = ArrayList<Int>(SIDE_WING_SEGMENTS * 6)
+    val sign = if (rightSide) 1f else -1f
+
+    for (i in 0..SIDE_WING_SEGMENTS) {
+        val t = i.toFloat() / SIDE_WING_SEGMENTS.toFloat()
+        val flare = SIDE_WING_FLARE_METERS * t.pow(1.35f)
+        val x = sign * flare
+        val z = startZ + t * SIDE_WING_DEPTH_METERS
+        // Inward tangent/normal facing toward auditorium center
+        val dxDt = sign * SIDE_WING_FLARE_METERS * 1.35f * t.coerceAtLeast(1e-4f).pow(0.35f)
+        val dzDt = SIDE_WING_DEPTH_METERS
+        val nxRaw = if (rightSide) -dzDt else dzDt
+        val nzRaw = if (rightSide) dxDt else -dxDt
+        val nLen = kotlin.math.hypot(nxRaw, nzRaw).coerceAtLeast(1e-4f)
+        val normal = Vector3(nxRaw / nLen, 0f, nzRaw / nLen)
+
+        positions.add(Vector3(x, 0f, z))
+        normals.add(normal)
+        uvs.add(Vector2(t, 0f))
+
+        positions.add(Vector3(x, 1f, z))
+        normals.add(normal)
+        uvs.add(Vector2(t, 1f))
+    }
+
+    for (i in 0 until SIDE_WING_SEGMENTS) {
+        val b0 = i * 2
+        val t0 = b0 + 1
+        val b1 = (i + 1) * 2
+        val t1 = b1 + 1
+        indices.add(b0); indices.add(t0); indices.add(b1)
+        indices.add(b1); indices.add(t0); indices.add(t1)
+    }
+
+    val centerX = sign * SIDE_WING_FLARE_METERS * 0.5f
+    val centerZ = startZ + SIDE_WING_DEPTH_METERS * 0.5f
+    val bounds =
+        BoundingBox(
+            Vector3(centerX, 0.5f, centerZ),
+            Vector3(SIDE_WING_FLARE_METERS * 0.5f + 0.05f, 0.55f, SIDE_WING_DEPTH_METERS * 0.5f + 0.05f),
+        )
+    return MeshModel(
+        positions = positions,
+        triangleIndices = indices,
+        normals = normals,
+        uv0 = uvs,
+    ) to bounds
+}
+
 /** Caller owns the bitmaps and destroys the parent entity tree BEFORE calling [close]. */
 internal class GrandCinemaSurfaces : AutoCloseable {
     private val resources = mutableListOf<Resource>()
@@ -66,12 +130,18 @@ internal class GrandCinemaSurfaces : AutoCloseable {
     private val ceilingLights = ArrayList<UnlitMaterial>()
     private val backingEntities = ArrayList<Entity>()
     private val lightEntities = ArrayList<Entity>()
+    private var leftSideWingMat: UnlitMaterial? = null
+    private var rightSideWingMat: UnlitMaterial? = null
+    private var leftSideWingEntity: Entity? = null
+    private var rightSideWingEntity: Entity? = null
     private var strips: Entity? = null
     private var ceilingBacking: Entity? = null
     private var ceilingStrips: Entity? = null
     private var mountedCeilingY: Float = 0f
     private var mountedFloorY: Float = 0f
     private var previousDiffused: GrandCinemaRoomLight? = null
+    private var previousLeftSide: Rgb? = null
+    private var previousRightSide: Rgb? = null
     private var lastRawLight: GrandCinemaRoomLight? = null
     private var visibilityAlpha: Float = 1f
     private var opaqueBackdropSealed: Boolean = true
@@ -85,8 +155,9 @@ internal class GrandCinemaSurfaces : AutoCloseable {
     fun mount(
         parent: Entity,
         geometry: GrandCinemaRoomGeometry,
-        floor: Bitmap,
-        ceiling: Bitmap,
+        floorBitmaps: List<Bitmap>,
+        ceilingBitmaps: List<Bitmap>,
+        sideWingBitmap: Bitmap,
         dynamic: Boolean,
     ) {
         val w = geometry.halfRoomWidth
@@ -94,22 +165,46 @@ internal class GrandCinemaSurfaces : AutoCloseable {
         val centerZ = geometry.frontZ + d
         val height = geometry.ceilingY - geometry.floorY
 
-        val horizontalModel =
-            MeshModel(
-                positions =
-                    listOf(
-                        Vector3(-w, 0f, -d),
-                        Vector3(w, 0f, -d),
-                        Vector3(-w, 0f, d),
-                        Vector3(w, 0f, d),
-                    ),
-                triangleIndices = listOf(0, 2, 1, 1, 2, 3),
-                normals = List(4) { Vector3(0f, 1f, 0f) },
-                // PICO maps top bitmap row to v = 1; both surfaces face the same screen wall.
-                uv0 = listOf(Vector2(0f, 1f), Vector2(1f, 1f), Vector2(0f, 0f), Vector2(1f, 0f)),
+        val horizontalPositions =
+            listOf(
+                Vector3(-w, 0f, -d),
+                Vector3(w, 0f, -d),
+                Vector3(-w, 0f, d),
+                Vector3(w, 0f, d),
             )
+        val horizontalIndices = listOf(0, 2, 1, 1, 2, 3)
+        val horizontalNormals = List(4) { Vector3(0f, 1f, 0f) }
         val planeBounds = BoundingBox(Vector3(0f, 0f, 0f), Vector3(w, 0.01f, d))
-        val plane = own(MeshResource.createWithMeshModel(horizontalModel, planeBounds, "PureVideoGrandCinemaPlane"))
+
+        val plane =
+            own(
+                MeshResource.createWithMeshModel(
+                    MeshModel(
+                        positions = horizontalPositions,
+                        triangleIndices = horizontalIndices,
+                        normals = horizontalNormals,
+                        // PICO maps top bitmap row to v = 1; both surfaces face the same screen wall.
+                        uv0 = listOf(Vector2(0f, 1f), Vector2(1f, 1f), Vector2(0f, 0f), Vector2(1f, 0f)),
+                    ),
+                    planeBounds,
+                    "PureVideoGrandCinemaPlane",
+                )
+            )
+        // Horizontally mirrored UV mesh (positive scale, identical winding/normals) lets right-half
+        // strips 11..6 reuse left-half bitmaps 0..5 for bit-exact semi-elliptical canopy symmetry.
+        val planeMirroredUV =
+            own(
+                MeshResource.createWithMeshModel(
+                    MeshModel(
+                        positions = horizontalPositions,
+                        triangleIndices = horizontalIndices,
+                        normals = horizontalNormals,
+                        uv0 = listOf(Vector2(1f, 1f), Vector2(0f, 1f), Vector2(1f, 0f), Vector2(0f, 0f)),
+                    ),
+                    planeBounds,
+                    "PureVideoGrandCinemaPlaneMirrored",
+                )
+            )
 
         fun texture(bitmap: Bitmap): MaterialTextureParameter {
             val options =
@@ -167,16 +262,55 @@ internal class GrandCinemaSurfaces : AutoCloseable {
             return material
         }
 
+        fun attachSideWing(rightSide: Boolean, mask: MaterialTextureParameter): Pair<Entity, UnlitMaterial> {
+            val (meshModel, bounds) = buildCurvedSideWingModel(rightSide = rightSide, startZ = geometry.screenZ - 0.04f)
+            val mesh =
+                own(
+                    MeshResource.createWithMeshModel(
+                        meshModel,
+                        bounds,
+                        if (rightSide) "PureVideoGrandCinemaSideWingRight" else "PureVideoGrandCinemaSideWingLeft",
+                    )
+                )
+            val material = own(UnlitMaterial.create(BlendingMode.ADD))
+            material.setDepthTest(true)
+            material.setDepthWrite(false)
+            material.setCullingMode(MaterialCullingMode.NONE)
+            material.setBaseColor(Color4(0f, 0f, 0f, 1f))
+            material.setBaseColorTextureParameter(mask)
+            val child = ModelEntity(mesh, material)
+            try {
+                val xEdge = (geometry.screenWidth * 0.5f + 0.02f) * (if (rightSide) 1f else -1f)
+                child.surfaceTransform
+                    .setPosition(Vector3(xEdge, geometry.floorY, 0f))
+                    .setScaleVector(Vector3(1f, height.coerceAtLeast(1f), 1f))
+                check(parent.addChild(child)) { "Cannot attach cinema side wing" }
+                lightEntities.add(child)
+            } catch (error: Exception) {
+                runCatching { child.destroy() }
+                throw error
+            }
+            return child to material
+        }
+
         mountedFloorY = geometry.floorY
         mountedCeilingY = geometry.ceilingY
         val ceilingGroup = Entity().also { check(parent.addChild(it)) }
         ceilingBacking = ceilingGroup
 
         // Pure-black opaque backing planes occlude the backdrop dome ONLY while the pure-black
-        // dome is fully sealed; additive floor/ceiling reflections (both dynamic & static!) dissolve
-        // cleanly to 100% transparent over an opening passthrough/dimmed curtain with zero black slabs.
+        // dome is fully sealed; additive floor/ceiling/side-wing reflections dissolve cleanly to
+        // 100% transparent over an opening passthrough/dimmed curtain with zero black slabs.
         attachHorizontal(plane, geometry.floorY - 0.015f, centerZ, additiveLightSurface = false)
         attachHorizontal(plane, geometry.ceilingY + 0.015f, centerZ, parentOverride = ceilingGroup, additiveLightSurface = false)
+
+        val sideWingMask = texture(sideWingBitmap)
+        val (leftWing, leftWingMat) = attachSideWing(rightSide = false, mask = sideWingMask)
+        val (rightWing, rightWingMat) = attachSideWing(rightSide = true, mask = sideWingMask)
+        leftSideWingEntity = leftWing
+        rightSideWingEntity = rightWing
+        leftSideWingMat = leftWingMat
+        rightSideWingMat = rightWingMat
 
         if (dynamic) {
             val stripRoot = Entity().also { check(parent.addChild(it)) }
@@ -184,11 +318,24 @@ internal class GrandCinemaSurfaces : AutoCloseable {
             lightEntities.add(stripRoot)
             val ceilStripGroup = Entity().also { check(stripRoot.addChild(it)) }
             ceilingStrips = ceilStripGroup
-            val floorMask = texture(floor)
-            val ceilingMask = texture(ceiling)
+            val floorMasks = floorBitmaps.map(::texture)
+            val ceilingMasks = ceilingBitmaps.map(::texture)
+            val halfZones = ROOM_ZONES / 2
             repeat(ROOM_ZONES) { i ->
-                floorLights.add(attachHorizontal(plane, geometry.floorY, centerZ, floorMask, i))
-                ceilingLights.add(attachHorizontal(plane, geometry.ceilingY, centerZ, ceilingMask, i, parentOverride = ceilStripGroup))
+                val isRightHalf = i >= halfZones
+                val pairIdx = (if (isRightHalf) ROOM_ZONES - 1 - i else i).coerceIn(0, floorMasks.lastIndex)
+                val stripMesh = if (isRightHalf) planeMirroredUV else plane
+                floorLights.add(attachHorizontal(stripMesh, geometry.floorY, centerZ, floorMasks[pairIdx], i))
+                ceilingLights.add(
+                    attachHorizontal(
+                        stripMesh,
+                        geometry.ceilingY,
+                        centerZ,
+                        ceilingMasks[pairIdx.coerceIn(0, ceilingMasks.lastIndex)],
+                        i,
+                        parentOverride = ceilStripGroup,
+                    )
+                )
             }
         } else {
             floorLights.add(
@@ -196,7 +343,7 @@ internal class GrandCinemaSurfaces : AutoCloseable {
                     mesh = plane,
                     y = geometry.floorY,
                     z = centerZ,
-                    mask = texture(floor),
+                    mask = texture(floorBitmaps.first()),
                     additiveLightSurface = true,
                 )
             )
@@ -205,12 +352,12 @@ internal class GrandCinemaSurfaces : AutoCloseable {
                     mesh = plane,
                     y = geometry.ceilingY,
                     z = centerZ,
-                    mask = texture(ceiling),
+                    mask = texture(ceilingBitmaps.first()),
                     parentOverride = ceilingGroup,
                     additiveLightSurface = true,
                 )
             )
-            setLight(GrandCinemaRoomLight.uniform(Rgb(0.145f, 0.152f, 0.165f)))
+            setLight(GrandCinemaRoomLight.uniform(Rgb(0.135f, 0.142f, 0.154f)))
         }
         // Matte pure-black front backing wall behind the giant screen frame (tall enough for max 7.45m
         // height + max 0.72m above-screen danmaku ceiling clearance so no gap ever opens when lifted).
@@ -233,6 +380,14 @@ internal class GrandCinemaSurfaces : AutoCloseable {
         val deltaY = targetCeilingY - mountedCeilingY
         ceilingBacking?.surfaceTransform?.setPosition(Vector3(0f, deltaY, 0f))
         ceilingStrips?.surfaceTransform?.setPosition(Vector3(0f, deltaY, 0f))
+        val safeH = roomHeight.coerceAtLeast(1f)
+        val xEdge = width * 0.5f + 0.02f
+        leftSideWingEntity?.surfaceTransform
+            ?.setPosition(Vector3(-xEdge, mountedFloorY, 0f))
+            ?.setScaleVector(Vector3(1f, safeH, 1f))
+        rightSideWingEntity?.surfaceTransform
+            ?.setPosition(Vector3(xEdge, mountedFloorY, 0f))
+            ?.setScaleVector(Vector3(1f, safeH, 1f))
     }
 
     fun setVisibilityAlpha(alpha: Float, opaqueBackdropSealed: Boolean = true) {
@@ -267,6 +422,7 @@ internal class GrandCinemaSurfaces : AutoCloseable {
         val alpha = visibilityAlpha
         val ceilGain = CINEMA_CEILING_LIGHT_GAIN * alpha
         val floorGain = CINEMA_FLOOR_LIGHT_GAIN * alpha
+        val sideGain = CINEMA_SIDE_WING_LIGHT_GAIN * alpha
         fun update(materials: List<UnlitMaterial>, next: List<Rgb>, last: List<Rgb>?, gain: Float) {
             for (i in materials.indices) {
                 val c = next[i]
@@ -277,6 +433,16 @@ internal class GrandCinemaSurfaces : AutoCloseable {
         }
         update(ceilingLights, diffused.ceiling, previousDiffused?.ceiling, ceilGain)
         update(floorLights, diffused.floor, previousDiffused?.floor, floorGain)
+        val leftSide = sideWallBounce(diffused, rightSide = false)
+        val rightSide = sideWallBounce(diffused, rightSide = true)
+        if (force || leftSide != previousLeftSide) {
+            leftSideWingMat?.setBaseColor(linearRgbToUnlitColor4(leftSide, sideGain))
+            previousLeftSide = leftSide
+        }
+        if (force || rightSide != previousRightSide) {
+            rightSideWingMat?.setBaseColor(linearRgbToUnlitColor4(rightSide, sideGain))
+            previousRightSide = rightSide
+        }
         previousDiffused = diffused
     }
 
@@ -284,7 +450,13 @@ internal class GrandCinemaSurfaces : AutoCloseable {
         strips = null
         ceilingBacking = null
         ceilingStrips = null
+        leftSideWingMat = null
+        rightSideWingMat = null
+        leftSideWingEntity = null
+        rightSideWingEntity = null
         previousDiffused = null
+        previousLeftSide = null
+        previousRightSide = null
         lastRawLight = null
         visibilityAlpha = 1f
         opaqueBackdropSealed = true

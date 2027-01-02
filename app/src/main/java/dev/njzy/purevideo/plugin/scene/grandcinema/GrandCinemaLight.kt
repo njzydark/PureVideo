@@ -140,14 +140,14 @@ internal fun roomLight(field: AmbientField): GrandCinemaRoomLight {
 private fun Rgb.bounce(): Rgb {
     val peak = maxOf(r, g, b)
     if (peak <= 0.02f) return Rgb()
-    // Compress bright peaks gently while preserving 78% chromatic fidelity (rich warm fire / cool
-    // cinema blues without washing into grey) and keeping true black <= 0.02 strictly #000000.
+    // Compress bright peaks gently while preserving 74% chromatic fidelity (calm, true-to-film warm
+    // fire & cool cinema blues without overpowering screen contrast) and keeping <= 0.02 strict #000000.
     val t = (peak - 0.02f) / 0.98f
     val gain = 0.46f * t * (1.75f - 0.75f * t) / peak
-    val neutral = (r + g + b) * (0.22f / 3f)
+    val neutral = (r + g + b) * (0.26f / 3f)
     return Rgb(
-        (neutral + 0.78f * r) * gain,
-        (neutral + 0.78f * g) * gain,
-        (neutral + 0.78f * b) * gain,
+        (neutral + 0.74f * r) * gain,
+        (neutral + 0.74f * g) * gain,
+        (neutral + 0.74f * b) * gain,
     )
 }

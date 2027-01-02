@@ -169,16 +169,25 @@ class GrandCinemaLightTest {
     }
 
     @Test
-    fun bouncePreserves78PercentChromaticFidelityForWarmFireAndCoolBlue() {
+    fun bouncePreserves74PercentChromaticFidelityAndSideWingStaysRestrainedCharcoal() {
         val fullWarm = light { _, _ -> warm }
         val fullCool = light { _, _ -> cool }
         val w = fullWarm.floor.first()
         val c = fullCool.floor.first()
-        // 0.22 neutral + 0.78 color gives ~4.45x dominant/minor channel ratio (rich warm fire / deep blue, never grey)
-        assertTrue("Expected rich warm saturation ratio r/b > 4.0, got ${w.r / w.b}", w.r / w.b > 4.0f)
-        assertTrue("Expected rich cool saturation ratio b/r > 4.0, got ${c.b / c.r}", c.b / c.r > 4.0f)
-        // Near-black input (<= 0.02) stays bit-exact #000000
+        // 0.26 neutral + 0.74 color gives ~4.03x dominant/minor channel ratio (calm, rich film palette)
+        assertTrue("Expected rich warm saturation ratio r/b > 3.8, got ${w.r / w.b}", w.r / w.b > 3.8f)
+        assertTrue("Expected rich cool saturation ratio b/r > 3.8, got ${c.b / c.r}", c.b / c.r > 3.8f)
+        // Near-black input (<= 0.02) stays bit-exact #000000 including side curtain wings
         val nearBlack = light { _, _ -> Rgb(0.019f, 0.015f, 0.010f) }
         assertEquals(GrandCinemaRoomLight(dark, dark), nearBlack)
+        assertEquals(Rgb(), sideWallBounce(nearBlack, rightSide = false))
+        assertEquals(Rgb(), sideWallBounce(nearBlack, rightSide = true))
+
+        // Full white frame produces ultra-restrained dark charcoal side-wing linear radiance (~0.017 linear -> ~rgb 10-16 post-tonemap)
+        val fullWhite = light { _, _ -> white }
+        val wingLinearPeak = sideWallBounce(fullWhite, rightSide = false).r * CINEMA_SIDE_WING_LIGHT_GAIN * 0.86f
+        assertTrue("Side-wing bright-white linear peak ($wingLinearPeak) must stay restrained in [0.012, 0.024]", wingLinearPeak in 0.012f..0.024f)
+        val wingPreTonemapSrgb255 = linearToUnlitSrgb(wingLinearPeak) * 255f
+        assertTrue("Side-wing pre-tonemap sRGB ($wingPreTonemapSrgb255) must stay in [28, 42]", wingPreTonemapSrgb255 in 28f..42f)
     }
 }
