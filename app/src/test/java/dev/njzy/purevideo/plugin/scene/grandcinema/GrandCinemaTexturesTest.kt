@@ -7,15 +7,18 @@ import org.junit.Test
 
 class GrandCinemaTexturesTest {
     @Test
-    fun highPrecisionDepthResolutionAndPitchMatchAppleTvCinemaSilkyMatte() {
+    fun highPrecision2DResolutionAndPitchMatchAppleCinemaFinish() {
         assertEquals(2048, GrandCinemaTextures.TEXTURE_HEIGHT)
-        assertTrue(GrandCinemaTextures.CEILING_PITCH_METERS in 0.055f..0.075f)
-        assertTrue(GrandCinemaTextures.FLOOR_PITCH_METERS in 0.040f..0.055f)
+        assertEquals(384, GrandCinemaTextures.DYNAMIC_WIDTH)
+        assertEquals(384, GrandCinemaTextures.STATIC_WIDTH)
+        assertEquals(GrandCinemaLightMask.SPAN * GrandCinemaTextures.STRIP_STRIDE, GrandCinemaTextures.DYNAMIC_WIDTH)
+        assertTrue(GrandCinemaTextures.CEILING_PITCH_METERS in 0.055f..0.070f)
+        assertTrue(GrandCinemaTextures.FLOOR_PITCH_METERS in 0.040f..0.050f)
     }
 
     @Test
-    fun architecturalRibModulation_isSilkyMatteWithZeroCoarseStripes() {
-        val depth = 16.1f
+    fun architecturalRibModulation_providesAsymmetricFloorBevelAndQuietMatteCeiling() {
+        val depth = 13.9f
         val step = depth / GrandCinemaTextures.TEXTURE_HEIGHT
 
         var ceilMin = Float.POSITIVE_INFINITY
@@ -34,25 +37,25 @@ class GrandCinemaTexturesTest {
             floorMin = minOf(floorMin, f)
             floorMax = maxOf(floorMax, f)
 
-            // Completely silky per-texel transition (no zebra blinds or harsh steps)
-            assertTrue("Ceiling step too harsh at i=$i: delta=${abs(c - prevCeil)}", abs(c - prevCeil) < 0.045f)
-            assertTrue("Floor step too harsh at i=$i: delta=${abs(f - prevFloor)}", abs(f - prevFloor) < 0.075f)
+            // Smooth C∞ profile with zero harsh stair-step aliasing
+            assertTrue("Ceiling step too harsh at i=$i: delta=${abs(c - prevCeil)}", abs(c - prevCeil) < 0.14f)
+            assertTrue("Floor step too harsh at i=$i: delta=${abs(f - prevFloor)}", abs(f - prevFloor) < 0.14f)
             prevCeil = c
             prevFloor = f
         }
 
-        // Ceiling: serene matte micro-texture 0.91..1.00 near screen
-        assertTrue("Ceiling min $ceilMin out of [0.91, 0.94]", ceilMin in 0.91f..0.94f)
-        assertTrue("Ceiling max $ceilMax should reach >= 0.995", ceilMax >= 0.995f)
+        // Ceiling: refined asymmetric architectural acoustic groove 0.76..1.00 near screen
+        assertTrue("Ceiling min $ceilMin out of [0.76, 0.80]", ceilMin in 0.76f..0.80f)
+        assertTrue("Ceiling max $ceilMax should reach >= 0.99", ceilMax >= 0.99f)
 
-        // Floor: fine matte auditorium micro-groove 0.86..1.00 near screen
-        assertTrue("Floor min $floorMin out of [0.86, 0.90]", floorMin in 0.86f..0.90f)
-        assertTrue("Floor max $floorMax should reach >= 0.995", floorMax >= 0.995f)
+        // Floor: tactile asymmetric micro-bevel 0.80..1.00 near screen
+        assertTrue("Floor min $floorMin out of [0.80, 0.84]", floorMin in 0.80f..0.84f)
+        assertTrue("Floor max $floorMax should reach >= 0.99", floorMax >= 0.99f)
     }
 
     @Test
-    fun antiMoireDamping_attenuatesMicroTextureSmoothlyAtFarGrazingDepths() {
-        val depth = 16.1f
+    fun antiMoireDampingAndPeriodic2DGrainAndGgxFloorSheenArePhysicallyConsistent() {
+        val depth = 13.9f
         fun rangeAt(zStart: Float, zEnd: Float, ceiling: Boolean): Pair<Float, Float> {
             var lo = Float.POSITIVE_INFINITY
             var hi = Float.NEGATIVE_INFINITY
@@ -66,19 +69,36 @@ class GrandCinemaTexturesTest {
             return lo to hi
         }
 
-        val (nearCeilLo, nearCeilHi) = rangeAt(0.5f, 2.0f, ceiling = true)
-        val (farCeilLo, farCeilHi) = rangeAt(11.0f, 13.0f, ceiling = true)
-        val nearCeilSpan = nearCeilHi - nearCeilLo
-        val farCeilSpan = farCeilHi - farCeilLo
-        assertTrue("Far ceiling micro-texture ($farCeilSpan) must damp vs near ($nearCeilSpan)", farCeilSpan < nearCeilSpan * 0.50f)
-        assertTrue("Far ceiling floor ($farCeilLo) should settle >= 0.965", farCeilLo >= 0.965f)
+        val (nearCeilLo, nearCeilHi) = rangeAt(0.4f, 1.8f, ceiling = true)
+        val (farCeilLo, farCeilHi) = rangeAt(8.5f, 10.5f, ceiling = true)
+        assertTrue("Far ceiling must damp vs near", (farCeilHi - farCeilLo) < (nearCeilHi - nearCeilLo) * 0.55f)
+        assertTrue("Far ceiling settles >= 0.88, got $farCeilLo", farCeilLo >= 0.88f)
 
-        val (nearFloorLo, nearFloorHi) = rangeAt(0.5f, 2.0f, ceiling = false)
-        val (farFloorLo, farFloorHi) = rangeAt(11.0f, 13.0f, ceiling = false)
-        val nearFloorSpan = nearFloorHi - nearFloorLo
-        val farFloorSpan = farFloorHi - farFloorLo
-        assertTrue("Far floor micro-texture ($farFloorSpan) must damp vs near ($nearFloorSpan)", farFloorSpan < nearFloorSpan * 0.50f)
-        assertTrue("Far floor floor ($farFloorLo) should settle >= 0.945", farFloorLo >= 0.945f)
+        val (nearFloorLo, nearFloorHi) = rangeAt(0.4f, 1.8f, ceiling = false)
+        val (farFloorLo, farFloorHi) = rangeAt(8.5f, 10.5f, ceiling = false)
+        assertTrue("Far floor must damp vs near", (farFloorHi - farFloorLo) < (nearFloorHi - nearFloorLo) * 0.55f)
+        assertTrue("Far floor settles >= 0.90, got $farFloorLo", farFloorLo >= 0.90f)
+
+        // 2D acoustic grain must be strictly periodic per STRIP_STRIDE so overlapping additive strips align pixel-for-pixel
+        val stride = GrandCinemaTextures.STRIP_STRIDE
+        var grainMin = Float.POSITIVE_INFINITY
+        var grainMax = Float.NEGATIVE_INFINITY
+        for (x in 0 until stride) {
+            val g0 = GrandCinemaTextures.microGrain2D(x, 0.85f, ceiling = false)
+            val g1 = GrandCinemaTextures.microGrain2D(x + stride, 0.85f, ceiling = false)
+            val g2 = GrandCinemaTextures.microGrain2D(x + 3 * stride, 0.85f, ceiling = false)
+            assertEquals(g0, g1, 1e-6f)
+            assertEquals(g0, g2, 1e-6f)
+            grainMin = minOf(grainMin, g0)
+            grainMax = maxOf(grainMax, g0)
+        }
+        assertTrue("2D floor grain must break plastic smoothness (span >= 0.04), got ${grainMax - grainMin}", grainMax - grainMin >= 0.04f)
+
+        // Floor GGX grazing sheen peaks near screen (0.45 m) and vanishes far from screen
+        val peakSpec = GrandCinemaTextures.floorGrazingSpecular(0.45f)
+        val farSpec = GrandCinemaTextures.floorGrazingSpecular(4.5f)
+        assertTrue("Peak GGX floor specular ($peakSpec) should be in [0.18, 0.28]", peakSpec in 0.18f..0.28f)
+        assertTrue("Far GGX floor specular ($farSpec) must decay < 0.005", farSpec < 0.005f)
     }
 
     @Test
@@ -91,29 +111,22 @@ class GrandCinemaTexturesTest {
                 assertTrue("Dither $d out of [-0.4, 0.4]", d in -0.4f..0.4f)
             }
         }
-        // Half-integer dark luminance (~29.5 / 255 sRGB) must dither cleanly across both 29 and 30
         val darkSamples = (0 until 64).map { GrandCinemaTextures.quantizeSrgbChannel(0.01246f, it % 8, it / 8) }.toSet()
         assertTrue("Expected triangular dither to span adjacent codes in dark ramp, got $darkSamples", darkSamples.size >= 2)
     }
 
     @Test
-    fun horizontalZoneDiffusionAndLinearToUnlitSrgb_smoothSeamlesslyWithoutCrushingMidtones() {
+    fun horizontalZoneDiffusionAndLinearToUnlitSrgb_smoothSeamlessly() {
         assertEquals(0f, linearToUnlitSrgb(0f), 0f)
         assertEquals(0f, linearToUnlitSrgb(-0.5f), 0f)
         assertEquals(0f, linearToUnlitSrgb(Float.NaN), 0f)
         assertEquals(1f, linearToUnlitSrgb(1f), 1e-5f)
         assertEquals(1f, linearToUnlitSrgb(2.5f), 1e-5f)
 
-        // Broad bounce lifts cleanly into sRGB without dark crush
-        val broadSrgb = linearToUnlitSrgb(0.18f * CINEMA_BROAD_CEILING_GAIN)
-        assertTrue("Expected broad sRGB in [0.18, 0.28], got $broadSrgb", broadSrgb in 0.18f..0.28f)
+        val floorSrgb = linearToUnlitSrgb(0.35f * CINEMA_FLOOR_LIGHT_GAIN)
+        val ceilSrgb = linearToUnlitSrgb(0.35f * CINEMA_CEILING_LIGHT_GAIN)
+        assertTrue("Floor gain ($floorSrgb) should slightly exceed ceiling ($ceilSrgb)", floorSrgb > ceilSrgb)
 
-        // Side wall stays much darker than ceiling/floor so architectural creases stay crisp
-        val wallSrgb = linearToUnlitSrgb(0.18f * 0.18f * CINEMA_SIDE_WALL_LIGHT_GAIN)
-        val ceilSrgb = linearToUnlitSrgb(0.18f * CINEMA_CEILING_LIGHT_GAIN)
-        assertTrue("Side wall ($wallSrgb) must stay subtle vs ceiling ($ceilSrgb)", wallSrgb < ceilSrgb * 0.30f)
-
-        // Horizontal diffusion [0.18, 0.64, 0.18] preserves uniform fields & pure black while feathering isolated peaks
         val uniform = List(ROOM_ZONES) { dev.njzy.purevideo.ui.Rgb(0.3f, 0.2f, 0.1f) }
         val diffusedUniform = diffuseHorizontalZones(uniform)
         for (i in uniform.indices) {

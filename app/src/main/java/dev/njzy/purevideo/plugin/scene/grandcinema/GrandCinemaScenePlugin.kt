@@ -140,20 +140,11 @@ internal class GrandCinemaStagePresenter : StageScenePresenter {
         val geometry = grandCinemaRoom(seat, aspect, level)
         lastGeometry = geometry
 
-        val (floor, ceiling, sideWall, broadFloor, broadCeiling) =
+        val (floorBmp, ceilingBmp) =
             withContext(Dispatchers.Default) {
-                val f = GrandCinemaTextures.surface(ceiling = false, dynamic = dynamicLighting)
-                val c = GrandCinemaTextures.surface(ceiling = true, dynamic = dynamicLighting)
-                val sw = GrandCinemaTextures.sideWallSurface(dynamic = dynamicLighting)
-                val bf = if (dynamicLighting) GrandCinemaTextures.broadBounceSurface(ceiling = false) else null
-                val bc = if (dynamicLighting) GrandCinemaTextures.broadBounceSurface(ceiling = true) else null
-                arrayOf(f, c, sw, bf, bc)
+                GrandCinemaTextures.surface(ceiling = false, dynamic = dynamicLighting, geometry = geometry) to
+                    GrandCinemaTextures.surface(ceiling = true, dynamic = dynamicLighting, geometry = geometry)
             }
-        val floorBmp = floor as android.graphics.Bitmap
-        val ceilingBmp = ceiling as android.graphics.Bitmap
-        val sideWallBmp = sideWall as android.graphics.Bitmap
-        val broadFloorBmp = broadFloor as? android.graphics.Bitmap
-        val broadCeilingBmp = broadCeiling as? android.graphics.Bitmap
         val surfaces = GrandCinemaSurfaces()
         try {
             surfaces.mount(
@@ -161,12 +152,9 @@ internal class GrandCinemaStagePresenter : StageScenePresenter {
                 geometry = geometry,
                 floor = floorBmp,
                 ceiling = ceilingBmp,
-                sideWall = sideWallBmp,
-                broadFloor = broadFloorBmp,
-                broadCeiling = broadCeilingBmp,
                 dynamic = dynamicLighting,
             )
-            surfaces.matchWidth(geometry.screenWidth)
+            surfaces.matchGeometry(geometry.screenWidth, geometry.ceilingY - geometry.floorY)
             if (dynamicLighting) {
                 surfaces.setLight(GrandCinemaLightFilter.idle)
             }
@@ -176,9 +164,6 @@ internal class GrandCinemaStagePresenter : StageScenePresenter {
         } finally {
             floorBmp.recycle()
             ceilingBmp.recycle()
-            sideWallBmp.recycle()
-            broadFloorBmp?.recycle()
-            broadCeilingBmp?.recycle()
         }
         activeSurfaces = surfaces
         return AutoCloseable {
@@ -188,7 +173,7 @@ internal class GrandCinemaStagePresenter : StageScenePresenter {
     }
 
     override fun onScreenWidthChanged(screenWidthMeters: Float) {
-        activeSurfaces?.matchWidth(screenWidthMeters)
+        activeSurfaces?.matchGeometry(screenWidthMeters, lastGeometry.ceilingY - lastGeometry.floorY)
     }
 
     override suspend fun runDynamicLightingLoop(

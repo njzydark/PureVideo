@@ -37,44 +37,55 @@ class GrandCinemaGeometryTest {
     }
 
     @Test
-    fun wideScreenHasEqualFloorAndCeilingClearance() {
-        val room = grandCinemaRoom(GrandCinemaSeat.MIDDLE, 2.39f)
-        assertEquals(14f, room.screenWidth, 1e-5f)
-        assertEquals(14f / 2.39f, room.screenHeight, 1e-5f)
-        assertEquals(0f, room.floorY, 1e-5f)
-        assertEquals(0.6f, room.screenY - room.screenHeight * 0.5f, 1e-5f)
-        assertEquals(0.6f, room.ceilingY - room.screenY - room.screenHeight * 0.5f, 1e-5f)
+    fun hybridLargeFormatEnvelopeHasTightFloorAndCeilingReveals() {
+        val scope = grandCinemaRoom(GrandCinemaSeat.MIDDLE, 2.39f)
+        assertEquals(15.6f, scope.screenWidth, 1e-5f)
+        assertEquals(15.6f / 2.39f, scope.screenHeight, 1e-5f)
+        assertEquals(-0.75f, scope.floorY, 1e-5f)
+        assertEquals(0.30f, scope.screenY - scope.screenHeight * 0.5f - scope.floorY, 1e-5f)
+        assertEquals(0.26f, scope.ceilingY - scope.screenY - scope.screenHeight * 0.5f, 1e-5f)
+
+        // 16:9 unfolds to 13.24 m × 7.45 m (+61% area vs legacy 10.42 m × 5.86 m)
+        val hd = grandCinemaRoom(GrandCinemaSeat.MIDDLE, 16f / 9f)
+        assertEquals(7.45f, hd.screenHeight, 1e-5f)
+        assertEquals(7.45f * 16f / 9f, hd.screenWidth, 1e-4f)
+        assertTrue(hd.screenWidth * hd.screenHeight > 98f)
+        assertEquals(0.30f, hd.screenY - hd.screenHeight * 0.5f - hd.floorY, 1e-5f)
+        assertEquals(0.26f, hd.ceilingY - hd.screenY - hd.screenHeight * 0.5f, 1e-5f)
     }
 
     @Test
     fun seatChangeTranslatesBothWallsWithTheScreen() {
         val seats =
             listOf(
-                GrandCinemaSeat.FRONT to 7f,
-                GrandCinemaSeat.MIDDLE to 10f,
-                GrandCinemaSeat.BACK to 13f,
+                GrandCinemaSeat.FRONT to 6.2f,
+                GrandCinemaSeat.MIDDLE to 8.4f,
+                GrandCinemaSeat.BACK to 10.8f,
             )
         for ((seat, distance) in seats) {
             val room = grandCinemaRoom(seat, 2.39f)
             assertEquals(-distance, room.screenZ, 1e-5f)
             assertEquals(-distance - 0.1f, room.frontZ, 1e-5f)
-            assertEquals(16f - distance, room.backZ, 1e-5f)
-            assertEquals(16.1f, room.backZ - room.frontZ, 1e-5f)
-            assertEquals(11f, room.halfRoomWidth, 1e-5f)
+            assertEquals(13.8f - distance, room.backZ, 1e-5f)
+            assertEquals(13.9f, room.backZ - room.frontZ, 1e-5f)
+            assertEquals(room.screenWidth * 0.5f + 2.6f, room.halfRoomWidth, 1e-5f)
         }
     }
 
     @Test
     fun balconyLowersTheWholeRoomWithoutChangingRowOrScreenSize() {
+        val levelDelta = GrandCinemaLevel.FLOOR.floorY - GrandCinemaLevel.BALCONY.floorY
+        assertEquals(1.0f, levelDelta, 1e-5f)
+        assertEquals(-1.75f, GrandCinemaLevel.BALCONY.floorY, 1e-5f)
         for (seat in GrandCinemaSeat.entries) {
             for (aspect in listOf(16f / 9f, 2.39f, 2.76f)) {
                 val floor = grandCinemaRoom(seat, aspect, GrandCinemaLevel.FLOOR)
                 assertEquals(floor, grandCinemaRoom(seat, aspect))
                 val expected =
                     floor.copy(
-                        screenY = floor.screenY - 2f,
-                        floorY = floor.floorY - 2f,
-                        ceilingY = floor.ceilingY - 2f,
+                        screenY = floor.screenY - levelDelta,
+                        floorY = floor.floorY - levelDelta,
+                        ceilingY = floor.ceilingY - levelDelta,
                     )
                 assertEquals(expected, grandCinemaRoom(seat, aspect, GrandCinemaLevel.BALCONY))
             }
@@ -82,15 +93,17 @@ class GrandCinemaGeometryTest {
     }
 
     @Test
-    fun imageFitsFrameWithoutStretchOrVerticalShift() {
-        val frame = grandCinemaRoom(GrandCinemaSeat.FRONT, 2.39f)
-        for (aspect in listOf(9f / 16f, 4f / 3f, 16f / 9f, 2.76f, 4f)) {
+    fun imageFitsHybridEnvelopeWithoutStretchAndTightlyWrapsCeiling() {
+        val kneeAspect = CINEMA_FRAME_WIDTH / CINEMA_MAX_HEIGHT
+        for (aspect in listOf(9f / 16f, 4f / 3f, 16f / 9f, 2.39f, 2.76f, 4f)) {
             val room = grandCinemaRoom(GrandCinemaSeat.FRONT, aspect)
             assertEquals(aspect, room.screenWidth / room.screenHeight, 1e-5f)
-            assertEquals(frame.screenY, room.screenY, 1e-5f)
-            assertTrue(room.screenWidth <= frame.screenWidth && room.screenHeight <= frame.screenHeight)
-            if (aspect < 2.39f) assertEquals(frame.screenHeight, room.screenHeight, 1e-5f)
-            else assertEquals(frame.screenWidth, room.screenWidth, 1e-5f)
+            assertTrue(room.screenWidth <= CINEMA_FRAME_WIDTH + 1e-5f)
+            assertTrue(room.screenHeight <= CINEMA_MAX_HEIGHT + 1e-5f)
+            assertEquals(CINEMA_BOTTOM_CLEARANCE, room.screenY - room.screenHeight * 0.5f - room.floorY, 1e-5f)
+            assertEquals(CINEMA_TOP_CLEARANCE, room.ceilingY - room.screenY - room.screenHeight * 0.5f, 1e-5f)
+            if (aspect < kneeAspect) assertEquals(CINEMA_MAX_HEIGHT, room.screenHeight, 1e-5f)
+            else assertEquals(CINEMA_FRAME_WIDTH, room.screenWidth, 1e-5f)
         }
     }
 

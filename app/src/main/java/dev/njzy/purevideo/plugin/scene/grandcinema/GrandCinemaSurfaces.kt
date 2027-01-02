@@ -26,20 +26,16 @@ import com.pico.spatial.core.math.Vector3
 import dev.njzy.purevideo.ui.Rgb
 import kotlin.math.pow
 
-// Calibrated linear-radiance gains matching PICO Filament's sRGB-decoded UnlitMaterial Color4
-// and Apple Vision Pro's native Cinema Environment exposure curve (~45-85/255 translucent bright
-// pools, crisp diagonal architectural creases at ±8.2 m matte side walls, exact #000000 on black).
-internal const val CINEMA_FLOOR_LIGHT_GAIN = 0.92f
-internal const val CINEMA_CEILING_LIGHT_GAIN = 0.78f
-internal const val CINEMA_BROAD_FLOOR_GAIN = 0.22f
-internal const val CINEMA_BROAD_CEILING_GAIN = 0.20f
-internal const val CINEMA_SIDE_WALL_LIGHT_GAIN = 0.09f
+// Calibrated Apple-Cinema linear-radiance gains matching PICO Filament's sRGB-decoded UnlitMaterial
+// Color4: translucent ~55-80/255 pools directly ahead of bright screen regions, rapid velvet decay
+// to pure `#000000` toward the viewer's feet and beyond the screen edges (no grey-box wash).
+internal const val CINEMA_FLOOR_LIGHT_GAIN = 0.68f
+internal const val CINEMA_CEILING_LIGHT_GAIN = 0.58f
 
 /**
  * Encodes a linear radiance value in `[0, 1]` to sRGB for PICO Spatial SDK's `UnlitMaterial.setBaseColor`,
  * which decodes `Color4` from sRGB to linear light before multiplying with `TextureEncoding.SRGB` masks.
- * Encoding here preserves exact linear additive superposition across the 12 localized strips, broad
- * Lambertian bounce planes, and ultra-dark matte side walls while preventing mid/low-light crush.
+ * Preserves exact linear additive superposition across the 12 overlapping area-light strips.
  */
 internal fun linearToUnlitSrgb(linear: Float): Float {
     if (!linear.isFinite() || linear <= 0f) return 0f
@@ -67,12 +63,11 @@ internal class GrandCinemaSurfaces : AutoCloseable {
     private val resources = mutableListOf<Resource>()
     private val floorLights = ArrayList<UnlitMaterial>()
     private val ceilingLights = ArrayList<UnlitMaterial>()
-    private var floorBroadBounce: UnlitMaterial? = null
-    private var ceilingBroadBounce: UnlitMaterial? = null
-    private var leftWallLight: UnlitMaterial? = null
-    private var rightWallLight: UnlitMaterial? = null
     private var strips: Entity? = null
-    private var previousRaw: GrandCinemaRoomLight? = null
+    private var ceilingBacking: Entity? = null
+    private var ceilingStrips: Entity? = null
+    private var mountedCeilingY: Float = 0f
+    private var mountedFloorY: Float = 0f
     private var previousDiffused: GrandCinemaRoomLight? = null
 
     private fun <T : Resource> own(resource: T): T {
@@ -86,12 +81,9 @@ internal class GrandCinemaSurfaces : AutoCloseable {
         geometry: GrandCinemaRoomGeometry,
         floor: Bitmap,
         ceiling: Bitmap,
-        sideWall: Bitmap,
-        broadFloor: Bitmap? = null,
-        broadCeiling: Bitmap? = null,
         dynamic: Boolean,
     ) {
-        val w = geometry.boxHalfWidth
+        val w = geometry.halfRoomWidth
         val d = (geometry.backZ - geometry.frontZ) * 0.5f
         val centerZ = geometry.frontZ + d
         val height = geometry.ceilingY - geometry.floorY
@@ -112,25 +104,6 @@ internal class GrandCinemaSurfaces : AutoCloseable {
             )
         val planeBounds = BoundingBox(Vector3(0f, 0f, 0f), Vector3(w, 0.01f, d))
         val plane = own(MeshResource.createWithMeshModel(horizontalModel, planeBounds, "PureVideoGrandCinemaPlane"))
-        val frontWall = own(MeshResource.createVideoPanel(w * 2f, height, 0f))
-
-        // Undecorated pure matte architectural side-wall quad: u=0 at screen wall (-d), u=1 at back wall (+d).
-        val halfH = height * 0.5f
-        val sideWallModel =
-            MeshModel(
-                positions =
-                    listOf(
-                        Vector3(0f, -halfH, -d),
-                        Vector3(0f, -halfH, d),
-                        Vector3(0f, halfH, -d),
-                        Vector3(0f, halfH, d),
-                    ),
-                triangleIndices = listOf(0, 1, 2, 2, 1, 3),
-                normals = List(4) { Vector3(1f, 0f, 0f) },
-                uv0 = listOf(Vector2(0f, 0f), Vector2(1f, 0f), Vector2(0f, 1f), Vector2(1f, 1f)),
-            )
-        val sideBounds = BoundingBox(Vector3(0f, 0f, 0f), Vector3(0.01f, halfH, d))
-        val sideWallMesh = own(MeshResource.createWithMeshModel(sideWallModel, sideBounds, "PureVideoGrandCinemaSideWall"))
 
         fun texture(bitmap: Bitmap): MaterialTextureParameter {
             val options =
@@ -154,6 +127,7 @@ internal class GrandCinemaSurfaces : AutoCloseable {
             z: Float,
             mask: MaterialTextureParameter? = null,
             strip: Int? = null,
+            parentOverride: Entity? = null,
         ): UnlitMaterial {
             val mode = if (strip == null) BlendingMode.OPAQUE else BlendingMode.ADD
             val material = own(UnlitMaterial.create(mode))
@@ -164,7 +138,7 @@ internal class GrandCinemaSurfaces : AutoCloseable {
             if (mask != null) material.setBaseColorTextureParameter(mask)
             val child = ModelEntity(mesh, material)
             try {
-                val root = if (strip == null) parent else checkNotNull(strips)
+                val root = parentOverride ?: if (strip == null) parent else checkNotNull(strips)
                 val pitch = CINEMA_FRAME_WIDTH / ROOM_ZONES
                 val x = if (strip == null) 0f else (strip + 0.5f - ROOM_ZONES * 0.5f) * pitch
                 child.surfaceTransform.setPosition(Vector3(x, y, z))
@@ -181,82 +155,43 @@ internal class GrandCinemaSurfaces : AutoCloseable {
             return material
         }
 
-        fun attachSideWall(xPos: Float, mask: MaterialTextureParameter): UnlitMaterial {
-            val material = own(UnlitMaterial.create(BlendingMode.OPAQUE))
-            material.setDepthTest(true)
-            material.setDepthWrite(true)
-            material.setCullingMode(MaterialCullingMode.NONE)
-            material.setBaseColor(Color4(0f, 0f, 0f, 1f))
-            material.setBaseColorTextureParameter(mask)
-            val child = ModelEntity(sideWallMesh, material)
-            try {
-                child.surfaceTransform.setPosition(Vector3(xPos, geometry.floorY + halfH, centerZ))
-                check(parent.addChild(child)) { "Cannot attach cinema side wall" }
-            } catch (error: Exception) {
-                runCatching { child.destroy() }
-                throw error
-            }
-            return material
-        }
+        mountedFloorY = geometry.floorY
+        mountedCeilingY = geometry.ceilingY
+        val ceilingGroup = Entity().also { check(parent.addChild(it)) }
+        ceilingBacking = ceilingGroup
 
-        val sideWallMask = texture(sideWall)
         if (dynamic) {
-            // Opaque backing occludes the backdrop curtain; 1 broad Lambertian room-wide plane +
-            // 12 narrow local strips combine cleanly without depth write for Apple Vision Pro creases.
+            // Pure-black opaque backing planes occlude the backdrop sphere; 12 localized additive
+            // area-light strips paint high-contrast 2D-textured reflection pools that roll off
+            // organically into pure velvet `#000000` past the screen edges and toward the seats.
             attachHorizontal(plane, geometry.floorY - 0.015f, centerZ)
-            attachHorizontal(plane, geometry.ceilingY + 0.015f, centerZ)
-            if (broadFloor != null) {
-                floorBroadBounce = attachBroadBounce(parent, plane, geometry.floorY - 0.005f, centerZ, texture(broadFloor))
-            }
-            if (broadCeiling != null) {
-                ceilingBroadBounce = attachBroadBounce(parent, plane, geometry.ceilingY + 0.005f, centerZ, texture(broadCeiling))
-            }
+            attachHorizontal(plane, geometry.ceilingY + 0.015f, centerZ, parentOverride = ceilingGroup)
             strips = Entity().also { check(parent.addChild(it)) }
+            val ceilStripGroup = Entity().also { check(checkNotNull(strips).addChild(it)) }
+            ceilingStrips = ceilStripGroup
             val floorMask = texture(floor)
             val ceilingMask = texture(ceiling)
             repeat(ROOM_ZONES) { i ->
                 floorLights.add(attachHorizontal(plane, geometry.floorY, centerZ, floorMask, i))
-                ceilingLights.add(attachHorizontal(plane, geometry.ceilingY, centerZ, ceilingMask, i))
+                ceilingLights.add(attachHorizontal(plane, geometry.ceilingY, centerZ, ceilingMask, i, parentOverride = ceilStripGroup))
             }
-            leftWallLight = attachSideWall(-w, sideWallMask)
-            rightWallLight = attachSideWall(w, sideWallMask)
         } else {
             floorLights.add(attachHorizontal(plane, geometry.floorY, centerZ, texture(floor)))
-            ceilingLights.add(attachHorizontal(plane, geometry.ceilingY, centerZ, texture(ceiling)))
-            leftWallLight = attachSideWall(-w, sideWallMask)
-            rightWallLight = attachSideWall(w, sideWallMask)
-            setLight(GrandCinemaRoomLight.uniform(Rgb(0.095f, 0.102f, 0.114f)))
+            ceilingLights.add(attachHorizontal(plane, geometry.ceilingY, centerZ, texture(ceiling), parentOverride = ceilingGroup))
+            setLight(GrandCinemaRoomLight.uniform(Rgb(0.115f, 0.122f, 0.134f)))
         }
-        // Matte pure-black front backing wall behind the 14m screen frame
-        attachHorizontal(frontWall, geometry.floorY + halfH, geometry.frontZ)
+        // Matte pure-black front backing wall behind the giant screen frame (tall enough for max 7.45m height)
+        val frontWallH = maxOf(height, CINEMA_MAX_HEIGHT + CINEMA_BOTTOM_CLEARANCE + CINEMA_TOP_CLEARANCE + 0.4f)
+        val fullFrontWall = own(MeshResource.createVideoPanel(CINEMA_FRAME_WIDTH + 6f, frontWallH, 0f))
+        attachHorizontal(fullFrontWall, geometry.floorY + frontWallH * 0.5f, geometry.frontZ)
     }
 
-    private fun attachBroadBounce(
-        parent: Entity,
-        mesh: MeshResource,
-        y: Float,
-        z: Float,
-        mask: MaterialTextureParameter,
-    ): UnlitMaterial {
-        val material = own(UnlitMaterial.create(BlendingMode.ADD))
-        material.setDepthTest(true)
-        material.setDepthWrite(false)
-        material.setCullingMode(MaterialCullingMode.NONE)
-        material.setBaseColor(Color4(0f, 0f, 0f, 1f))
-        material.setBaseColorTextureParameter(mask)
-        val child = ModelEntity(mesh, material)
-        try {
-            child.surfaceTransform.setPosition(Vector3(0f, y, z))
-            check(parent.addChild(child)) { "Cannot attach broad bounce surface" }
-        } catch (error: Exception) {
-            runCatching { child.destroy() }
-            throw error
-        }
-        return material
-    }
-
-    fun matchWidth(width: Float) {
+    fun matchGeometry(width: Float, roomHeight: Float) {
         strips?.surfaceTransform?.setScaleVector(Vector3(width / CINEMA_FRAME_WIDTH, 1f, 1f))
+        val targetCeilingY = mountedFloorY + roomHeight
+        val deltaY = targetCeilingY - mountedCeilingY
+        ceilingBacking?.surfaceTransform?.setPosition(Vector3(0f, deltaY, 0f))
+        ceilingStrips?.surfaceTransform?.setPosition(Vector3(0f, deltaY, 0f))
     }
 
     fun setLight(light: GrandCinemaRoomLight) {
@@ -275,42 +210,16 @@ internal class GrandCinemaSurfaces : AutoCloseable {
         }
         update(ceilingLights, diffused.ceiling, previousDiffused?.ceiling, CINEMA_CEILING_LIGHT_GAIN)
         update(floorLights, diffused.floor, previousDiffused?.floor, CINEMA_FLOOR_LIGHT_GAIN)
-
-        val broadC = broadSurfaceBounce(light.ceiling)
-        val prevBroadC = previousRaw?.let { broadSurfaceBounce(it.ceiling) }
-        if (broadC != prevBroadC) {
-            ceilingBroadBounce?.setBaseColor(linearRgbToUnlitColor4(broadC, CINEMA_BROAD_CEILING_GAIN))
-        }
-        val broadF = broadSurfaceBounce(light.floor)
-        val prevBroadF = previousRaw?.let { broadSurfaceBounce(it.floor) }
-        if (broadF != prevBroadF) {
-            floorBroadBounce?.setBaseColor(linearRgbToUnlitColor4(broadF, CINEMA_BROAD_FLOOR_GAIN))
-        }
-
-        val leftC = sideWallBounce(light, rightSide = false)
-        val prevLeftC = previousRaw?.let { sideWallBounce(it, rightSide = false) }
-        if (leftC != prevLeftC) {
-            leftWallLight?.setBaseColor(linearRgbToUnlitColor4(leftC, CINEMA_SIDE_WALL_LIGHT_GAIN))
-        }
-        val rightC = sideWallBounce(light, rightSide = true)
-        val prevRightC = previousRaw?.let { sideWallBounce(it, rightSide = true) }
-        if (rightC != prevRightC) {
-            rightWallLight?.setBaseColor(linearRgbToUnlitColor4(rightC, CINEMA_SIDE_WALL_LIGHT_GAIN))
-        }
-        previousRaw = light
         previousDiffused = diffused
     }
 
     override fun close() {
         strips = null
-        previousRaw = null
+        ceilingBacking = null
+        ceilingStrips = null
         previousDiffused = null
         floorLights.clear()
         ceilingLights.clear()
-        floorBroadBounce = null
-        ceilingBroadBounce = null
-        leftWallLight = null
-        rightWallLight = null
         // Release materials before their textures even on partial/failed mount.
         for (resource in resources.asReversed()) runCatching { resource.close() }
         resources.clear()

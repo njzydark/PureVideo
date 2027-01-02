@@ -3,26 +3,41 @@ package dev.njzy.purevideo.plugin.scene.grandcinema
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan
+import kotlin.math.exp
+import kotlin.math.pow
 import kotlin.math.sqrt
 
 /**
- * One strip of a Lambertian area light. With `ROOM_ZONES = 12`, `SPAN = 6` restores the full
- * 7.0 m physical strip width (`6 * 14 m / 12 = 7.0 m`) so adjacent strips overlap smoothly with
- * zero vertical light-pillar seams on high-contrast scenes while preserving left/right locality.
+ * One strip of a Lambertian area light. With `ROOM_ZONES = 12`, `SPAN = 6` gives each strip a
+ * generous `7.8 m` physical footprint (`6 * 15.6 m / 12`) so overlapping strips stay 100% free of
+ * vertical seams while rolling off smoothly past the screen edges into pure velvet `#000000`.
  */
 internal object GrandCinemaLightMask {
     const val SPAN = 6
     private const val STRIP = CINEMA_FRAME_WIDTH / ROOM_ZONES
+    private const val VELVET_DECAY_METERS = 2.15f
+    private const val VELVET_DECAY_POWER = 1.90f
 
-    // Integrate cos(screen) * cos(surface) / distance^2 over a vertical rectangular emitter.
-    // The same geometry applies to the floor and ceiling; only tints and micro-texture profiles differ.
+    /** Tight Apple-Cinema velvet depth total energy at distance [z] ahead of the screen wall. */
+    internal fun totalEnergyAtDepth(z: Float): Float {
+        if (z <= 0f) return 0f
+        val near = 0.28f
+        val far = near + CINEMA_MAX_HEIGHT
+        val a = sqrt(z * z + near * near)
+        val b = sqrt(z * z + far * far)
+        val velvet = exp(-(z / VELVET_DECAY_METERS).pow(VELVET_DECAY_POWER))
+        return (0.58f * (PI.toFloat() * 0.5f) * z * (1f / a - 1f / b) * velvet).coerceIn(0f, 1f)
+    }
+
+    // Integrate cos(screen) * cos(surface) / distance^2 over a vertical rectangular emitter,
+    // modulated by the tight velvet depth decay so far floor/ceiling sink cleanly to `#000000`.
     fun row(z: Float, weights: FloatArray) {
         if (z <= 0f) {
             weights.fill(0f)
             return
         }
-        val near = CINEMA_CLEARANCE
-        val far = near + CINEMA_FRAME_HEIGHT
+        val near = 0.28f
+        val far = near + CINEMA_MAX_HEIGHT
         val a = sqrt(z * z + near * near)
         val b = sqrt(z * z + far * far)
         fun primitive(x: Float) = atan(x / a) / a - atan(x / b) / b
@@ -34,7 +49,7 @@ internal object GrandCinemaLightMask {
             weights[i] = energy * edge * edge * (3f - 2f * edge)
         }
         // Restore energy lost to the finite footprint so uniform scenes produce zero vertical seams.
-        val total = 0.89f * (PI.toFloat() * 0.5f) * z * (1f / a - 1f / b) / (1f + z * z / 18f)
+        val total = totalEnergyAtDepth(z)
         val stride = weights.size / SPAN
         for (i in 0 until stride) {
             var columnSum = 0f

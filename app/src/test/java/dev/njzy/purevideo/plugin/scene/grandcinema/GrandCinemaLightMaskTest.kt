@@ -29,14 +29,16 @@ class GrandCinemaLightMaskTest {
     }
 
     @Test
-    fun lightSoftensAndFallsOffAsItReachesTheSeats() {
-        val near = row(1f)
-        val middle = row(4f)
-        val far = row(10f)
+    fun lightSoftensAndFallsOffSwiftlyIntoVelvetBlackTowardSeats() {
+        val near = row(0.9f)
+        val middle = row(2.8f)
+        val far = row(5.0f)
         val center = near.size / 2
         val wing = near.size / 6
         assertEquals(0f, row(0f).sum(), 0f)
-        assertTrue(near.sum() > middle.sum() && middle.sum() > far.sum() * 4)
+        assertTrue(near.sum() > middle.sum() * 4f)
+        assertTrue(middle.sum() > far.sum() * 10f)
+        assertTrue("Far floor energy at 5 m must decay near pure black (< 0.01), got ${GrandCinemaLightMask.totalEnergyAtDepth(5.0f)}", GrandCinemaLightMask.totalEnergyAtDepth(5.0f) < 0.01f)
         assertTrue(near[center] > 2f * near[wing])
         assertTrue(far[wing] / far[center] > near[wing] / near[center])
     }

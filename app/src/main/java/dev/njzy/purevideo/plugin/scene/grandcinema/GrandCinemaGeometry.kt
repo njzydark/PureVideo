@@ -2,21 +2,27 @@ package dev.njzy.purevideo.plugin.scene.grandcinema
 
 import dev.njzy.purevideo.core.scene.StageScreenPlacement
 
-internal const val CINEMA_FRAME_WIDTH = 14f
-internal const val CINEMA_FRAME_HEIGHT = CINEMA_FRAME_WIDTH / 2.39f
-internal const val CINEMA_CLEARANCE = 0.6f
+/**
+ * Cinema hybrid large-format envelope (Apple Cinema / IMAX scale):
+ * - 2.39:1 scope unfolds to `15.60 m × 6.53 m`
+ * - 16:9 standard unfolds to `13.24 m × 7.45 m` (+61% area vs legacy 14 m constant-height frame)
+ */
+internal const val CINEMA_FRAME_WIDTH = 15.6f
+internal const val CINEMA_MAX_HEIGHT = 7.45f
+internal const val CINEMA_FRAME_HEIGHT = CINEMA_MAX_HEIGHT
+internal const val CINEMA_TOP_CLEARANCE = 0.26f
+internal const val CINEMA_BOTTOM_CLEARANCE = 0.30f
+internal const val CINEMA_CLEARANCE = CINEMA_BOTTOM_CLEARANCE
 internal const val CINEMA_DOME_RADIUS = 20f
-/** Minimalist architectural box half-width framing the 14 m screen with crisp perspective creases. */
-internal const val CINEMA_BOX_HALF_WIDTH = 8.2f
 
 internal enum class GrandCinemaSeat(
     val paramValue: String,
     val label: String,
     val distance: Float,
 ) {
-    FRONT("front", "前排", 7f),
-    MIDDLE("middle", "中排", 10f),
-    BACK("back", "后排", 13f);
+    FRONT("front", "前排", 6.2f),
+    MIDDLE("middle", "中排", 8.4f),
+    BACK("back", "后排", 10.8f);
 
     companion object {
         fun fromParam(raw: String?): GrandCinemaSeat =
@@ -24,14 +30,15 @@ internal enum class GrandCinemaSeat(
     }
 }
 
-// Keep tracked head poses untouched. Lower the entire hall to elevate the viewer onto the balcony.
+// Keep tracked head poses untouched. Lower the hall so Floor centers the towering 7.45 m screen
+// comfortably at eye height while Balcony elevates the viewer to a panoramic `-1.75 m` vantage.
 internal enum class GrandCinemaLevel(
     val paramValue: String,
     val label: String,
     val floorY: Float,
 ) {
-    FLOOR("floor", "池座", 0f),
-    BALCONY("balcony", "楼座", -2f);
+    FLOOR("floor", "池座", -0.75f),
+    BALCONY("balcony", "楼座", -1.75f);
 
     companion object {
         fun fromParam(raw: String?): GrandCinemaLevel =
@@ -49,7 +56,6 @@ internal data class GrandCinemaRoomGeometry(
     val halfRoomWidth: Float,
     val frontZ: Float,
     val backZ: Float,
-    val boxHalfWidth: Float = CINEMA_BOX_HALF_WIDTH,
 ) {
     fun toStagePlacement(): StageScreenPlacement =
         StageScreenPlacement(
@@ -63,22 +69,31 @@ internal data class GrandCinemaRoomGeometry(
         )
 }
 
-/** Stage meters. The image fits the fixed 14m 2.39:1 frame, and changing seats translates the hall. */
+/**
+ * Stage meters. Fits the image cleanly inside the `15.6 m × 7.45 m` hybrid IMAX envelope with
+ * tight architectural floor (`0.30 m`) and ceiling (`0.26 m`) shadow reveals hugging the active
+ * screen height; changing seats translates the entire hall without rotating tracked head poses.
+ */
 internal fun grandCinemaRoom(
     seat: GrandCinemaSeat,
     aspect: Float,
     level: GrandCinemaLevel = GrandCinemaLevel.FLOOR,
 ): GrandCinemaRoomGeometry {
     val ratio = if (aspect.isFinite() && aspect > 0f) aspect else 16f / 9f
+    val screenWidth = minOf(CINEMA_FRAME_WIDTH, CINEMA_MAX_HEIGHT * ratio)
+    val screenHeight = minOf(CINEMA_MAX_HEIGHT, CINEMA_FRAME_WIDTH / ratio)
     val screenZ = -seat.distance
+    val floorY = level.floorY
+    val screenY = floorY + CINEMA_BOTTOM_CLEARANCE + screenHeight * 0.5f
+    val ceilingY = floorY + CINEMA_BOTTOM_CLEARANCE + screenHeight + CINEMA_TOP_CLEARANCE
     return GrandCinemaRoomGeometry(
-        screenWidth = minOf(CINEMA_FRAME_WIDTH, CINEMA_FRAME_HEIGHT * ratio),
-        screenHeight = minOf(CINEMA_FRAME_HEIGHT, CINEMA_FRAME_WIDTH / ratio),
-        screenY = CINEMA_CLEARANCE + CINEMA_FRAME_HEIGHT * 0.5f + level.floorY,
+        screenWidth = screenWidth,
+        screenHeight = screenHeight,
+        screenY = screenY,
         screenZ = screenZ,
-        floorY = level.floorY,
-        ceilingY = CINEMA_FRAME_HEIGHT + 2f * CINEMA_CLEARANCE + level.floorY,
-        halfRoomWidth = 11f,
+        floorY = floorY,
+        ceilingY = ceilingY,
+        halfRoomWidth = screenWidth * 0.5f + 2.6f,
         frontZ = screenZ - 0.1f,
         backZ = screenZ + GrandCinemaSeat.BACK.distance + 3f,
     )

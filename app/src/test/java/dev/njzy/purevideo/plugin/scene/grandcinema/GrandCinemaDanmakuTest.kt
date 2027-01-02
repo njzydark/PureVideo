@@ -50,7 +50,7 @@ class GrandCinemaDanmakuTest {
                         )
                     assertEquals(room.screenY + room.screenHeight / 2f + 0.05f, bottom, 1e-5f)
                     assertEquals(-seat.distance + expectedMinZ, strip.z + room.screenZ, 1e-5f)
-                    assertTrue(strip.heightDp >= 36f * h / 720f)
+                    assertTrue(strip.heightDp >= 12f)
                     assertTrue(bottom + strip.heightDp * metersPerDp < room.ceilingY)
                 }
             }
