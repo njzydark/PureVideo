@@ -7,6 +7,7 @@ const val HOST_CAP_QUICKJS = "quickjs"
 const val HOST_CAP_SABR = "sabr"
 const val HOST_CAP_STAGE_SCENE = "stage_scene"
 const val HOST_CAP_NATIVE_LIGHT_SAMPLER = "native_light_sampler"
+const val HOST_CAP_SCENE_LIGHT_FIELD = "scene_light_field"
 const val HOST_CAP_DUAL_WINGS = "dual_wings"
 const val HOST_CAP_SPATIAL_GESTURES = "spatial_gestures"
 const val HOST_CAP_GLB_SCENE = "glb_scene"
@@ -19,6 +20,7 @@ val DEFAULT_HOST_CAPABILITIES: Set<String> =
         HOST_CAP_SABR,
         HOST_CAP_STAGE_SCENE,
         HOST_CAP_NATIVE_LIGHT_SAMPLER,
+        HOST_CAP_SCENE_LIGHT_FIELD,
         HOST_CAP_DUAL_WINGS,
         HOST_CAP_SPATIAL_GESTURES,
         HOST_CAP_GLB_SCENE,
@@ -46,6 +48,7 @@ fun formatHostCapabilityLabel(capability: String): String =
         HOST_CAP_SABR -> "SABR 流式传输 ($HOST_CAP_SABR)"
         HOST_CAP_STAGE_SCENE -> "空间影厅 Stage ($HOST_CAP_STAGE_SCENE)"
         HOST_CAP_NATIVE_LIGHT_SAMPLER -> "原生画面取色 ($HOST_CAP_NATIVE_LIGHT_SAMPLER)"
+        HOST_CAP_SCENE_LIGHT_FIELD -> "物理线性光场 ($HOST_CAP_SCENE_LIGHT_FIELD)"
         HOST_CAP_DUAL_WINGS -> "空间双翼 ($HOST_CAP_DUAL_WINGS)"
         HOST_CAP_SPATIAL_GESTURES -> "银幕快捷手势 ($HOST_CAP_SPATIAL_GESTURES)"
         HOST_CAP_GLB_SCENE -> "3D GLB 影厅引擎 ($HOST_CAP_GLB_SCENE)"

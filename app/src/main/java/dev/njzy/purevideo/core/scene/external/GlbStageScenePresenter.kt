@@ -12,11 +12,12 @@ import com.pico.spatial.core.ecs.resource.PhysicallyBasedMaterial
 import com.pico.spatial.core.ecs.resource.UnlitMaterial
 import com.pico.spatial.core.math.Color4
 import com.pico.spatial.core.math.Vector3
+import dev.njzy.purevideo.core.scene.SCENE_LIGHT_LOOP_INTERVAL_MS
+import dev.njzy.purevideo.core.scene.SceneEdgeLightBand
+import dev.njzy.purevideo.core.scene.SceneLightFieldFilter
 import dev.njzy.purevideo.core.scene.SceneStageBackdrop
 import dev.njzy.purevideo.core.scene.StageScenePresenter
 import dev.njzy.purevideo.core.scene.StageScreenPlacement
-import dev.njzy.purevideo.plugin.scene.grandcinema.GrandCinemaLightFilter
-import dev.njzy.purevideo.plugin.scene.grandcinema.GrandCinemaRoomLight
 import dev.njzy.purevideo.ui.AmbientField
 import dev.njzy.purevideo.ui.Rgb
 import java.util.Locale
@@ -39,11 +40,11 @@ data class SceneLightingRuntimeOverride(
 )
 
 /**
- * Pure JVM zone color resolver mapping 6-zone top/bottom [GrandCinemaRoomLight] onto semantic
- * architectural light zones (`left`, `center`, `right`, `top`, `bottom`, `all`, `floor_0..5`,
- * `ceiling_0..5`, `left_top`, `right_top`, `left_bottom`, `right_bottom`).
+ * Pure JVM zone color resolver mapping multi-zone top/bottom [SceneEdgeLightBand] onto semantic
+ * architectural light zones (`left`, `center`, `right`, `top`, `bottom`, `all`, `floor_0..N`,
+ * `ceiling_0..N`, `left_top`, `right_top`, `left_bottom`, `right_bottom`).
  */
-internal fun resolveRoomLightZoneColor(light: GrandCinemaRoomLight, zone: String): Rgb {
+internal fun resolveRoomLightZoneColor(light: SceneEdgeLightBand, zone: String): Rgb {
     fun avg(list: List<Rgb>): Rgb {
         if (list.isEmpty()) return Rgb()
         var r = 0f
@@ -96,8 +97,9 @@ private fun Rgb.scale(s: Float): Rgb = Rgb((r * s).coerceAtLeast(0f), (g * s).co
  * - Asynchronously loads `.glb` via [SceneModelPreloadCache] (`Entity.loadSuspend`) off the UI path.
  * - Mounts real 3D [PointLightComponent] emitters at manifest coordinates and binds named glTF
  *   nodes' [PhysicallyBasedMaterial.setEmissiveColor] / [UnlitMaterial.setBaseColor].
- * - Drives smooth 25 Hz dynamic reflections from `AmbientField` + `GrandCinemaLightFilter`, with
- *   graceful static architectural lighting and optional fallback presenter on extreme failure.
+ * - Drives zero-lag 60 Hz dynamic reflections from `AmbientField` + `SceneLightFieldFilter`
+ *   (`scene_light_field` host capability), with graceful static architectural lighting and optional
+ *   fallback presenter on extreme failure.
  */
 class GlbStageScenePresenter(
     private val manifest: SceneManifest,
@@ -131,7 +133,7 @@ class GlbStageScenePresenter(
     @Volatile private var visibilityAlpha: Float = 1f
     @Volatile private var opaqueBackdropSealed: Boolean = true
     @Volatile private var mountedDynamicMode: Boolean = false
-    @Volatile private var lastDynamicLight: GrandCinemaRoomLight = GrandCinemaLightFilter.idle
+    @Volatile private var lastDynamicLight: SceneEdgeLightBand = SceneLightFieldFilter.defaultIdle
 
     private fun isOpaqueShellVisible(alpha: Float = visibilityAlpha, sealed: Boolean = opaqueBackdropSealed): Boolean {
         val requiresSeal = manifest.resolveStageBackdrop() == SceneStageBackdrop.PURE_BLACK_SEAL
@@ -252,7 +254,7 @@ class GlbStageScenePresenter(
 
                     val built = MountedRig(loadedRoot, pointLights, emissives)
                     mountedDynamicMode = dynamicLighting && manifest.lighting.supportsDynamic
-                    lastDynamicLight = GrandCinemaLightFilter.idle
+                    lastDynamicLight = SceneLightFieldFilter.defaultIdle
                     if (mountedDynamicMode) {
                         applyDynamicLightOnMain(built, lastDynamicLight)
                     } else {
@@ -321,9 +323,9 @@ class GlbStageScenePresenter(
             return
         }
         if (!manifest.lighting.supportsDynamic) return
-        val filter = GrandCinemaLightFilter(ambientFieldProvider(), aiStereoActive)
+        val filter = SceneLightFieldFilter(ambientFieldProvider(), aiStereo = aiStereoActive)
         var lastOverride: SceneLightingRuntimeOverride? = lightingOverrideProvider()
-        var lastLight = GrandCinemaLightFilter.idle
+        var lastLight = filter.idle
         lastDynamicLight = lastLight
         activeRig?.let { rig ->
             withContext(Dispatchers.Main) { applyDynamicLightOnMain(rig, lastLight) }
@@ -352,7 +354,7 @@ class GlbStageScenePresenter(
                     }
                 }
             }
-            delay(40L)
+            delay(SCENE_LIGHT_LOOP_INTERVAL_MS)
         }
     }
 
@@ -393,7 +395,7 @@ class GlbStageScenePresenter(
         }
     }
 
-    private fun applyDynamicLightOnMain(rig: MountedRig, roomLight: GrandCinemaRoomLight) {
+    private fun applyDynamicLightOnMain(rig: MountedRig, roomLight: SceneEdgeLightBand) {
         val visible = isOpaqueShellVisible()
         val alpha = if (visible) visibilityAlpha else 0f
         val (rawGain, overrideTint) = effectiveLightingScaleAndTint()
@@ -425,8 +427,8 @@ class GlbStageScenePresenter(
                         (combined.b / peak).coerceIn(0f, 1f),
                         1f,
                     )
-                    // GrandCinemaLight.bounce() peaks around ~0.46; normalize so bright frames drive full spec intensity
-                    val energy = (maxOf(tinted.r, tinted.g, tinted.b) / 0.45f).coerceIn(0f, 1.45f)
+                    // SceneLightFieldEngine.bounceLinear() peaks around ~0.62; normalize so bright highlights drive full spec intensity
+                    val energy = (maxOf(tinted.r, tinted.g, tinted.b) / 0.60f).coerceIn(0f, 1.45f)
                     val outIntensity = (pl.spec.intensity * energy + pl.spec.staticIntensity * 0.14f) * gain
                     norm to outIntensity
                 } else {

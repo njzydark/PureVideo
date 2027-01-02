@@ -864,11 +864,17 @@ fun Screen(
                 // NativeLightSampler host capability: reads 96x56 SDR thumbnails via PixelCopy
                 // without inserting Eyes.kt or breaking 10-bit P010 HDR passthrough.
                 val lightSource = activeSurface.takeIf { readNativeLight }
+                val nativeLightSampleIntervalMs =
+                    resolveNativeLightSampleIntervalMs(
+                        sceneOwnsScreenGeometry = sceneOwnsScreenGeometry,
+                        sceneDynamicLightingActive = sceneDynamicLightingActive,
+                    )
                 val lifecycleOwner = LocalLifecycleOwner.current
                 LaunchedEffect(
                     lightSource,
                     lifecycleOwner,
                     sceneOwnsScreenGeometry,
+                    nativeLightSampleIntervalMs,
                     stereoLayoutInt,
                     cropLeftFrac,
                     cropTopFrac,
@@ -886,6 +892,7 @@ fun Screen(
                                 top = cropTopFrac,
                                 right = cropRightFrac,
                                 bottom = cropBottomFrac,
+                                sampleIntervalMs = nativeLightSampleIntervalMs,
                             ) { field ->
                                 last = field
                                 rawAmbientFieldRef.set(field)

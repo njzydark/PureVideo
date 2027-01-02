@@ -6,10 +6,10 @@ import dev.njzy.purevideo.core.plugin.HOST_CAP_STAGE_SCENE
 import dev.njzy.purevideo.core.scene.CinemaSceneRegistry
 import dev.njzy.purevideo.core.scene.SCENE_ID_GRAND_CINEMA
 import dev.njzy.purevideo.core.scene.SCENE_ID_PASSTHROUGH
+import dev.njzy.purevideo.core.scene.SceneEdgeLightBand
 import dev.njzy.purevideo.core.scene.external.*
 import dev.njzy.purevideo.core.scene.resolveEffectiveSceneState
 import dev.njzy.purevideo.core.source.Failure
-import dev.njzy.purevideo.plugin.scene.grandcinema.GrandCinemaRoomLight
 import dev.njzy.purevideo.plugin.scene.grandcinema.GrandCinemaScenePlugin
 import dev.njzy.purevideo.ui.Rgb
 import java.io.ByteArrayOutputStream
@@ -376,7 +376,7 @@ class GlbInspectorAndScenePackageTest {
                 Rgb(0f, 0f, 0.5f),
                 Rgb(0f, 0f, 0.5f),
             )
-        val light = GrandCinemaRoomLight(ceiling = ceiling, floor = floor)
+        val light = SceneEdgeLightBand(ceiling = ceiling, floor = floor)
 
         val left = resolveRoomLightZoneColor(light, "left")
         assertEquals(0.75f, left.r, 1e-4f)

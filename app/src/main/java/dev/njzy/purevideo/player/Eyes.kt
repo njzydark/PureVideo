@@ -243,6 +243,7 @@ class Eyes(
     @Volatile private var hasFrame = false
 
     private var frameCounter = 0
+    private var lastAmbientSampleAtMs = 0L
     private var lastCropSampleAtMs = 0L
     private val barStabilizer =
         BlackBarStabilizer(
@@ -897,12 +898,15 @@ class Eyes(
             eglSwapBuffers(display, surface)
 
             // 2. Sample 36x144 tone-mapped FBO (<0.25ms) for 24x14 spatial ambient field & 4-sided black-bar scan.
+            // Ambient runs on a monotonic ~30 Hz (>=32ms) clock (frame-locked 24 Hz on 24fps film, ~30 Hz on 30/60fps).
             // Auto-crop runs on a monotonic ~5.5 Hz (>=180ms) clock regardless of video FPS (24/30/60fps).
             val curFrame = frameCounter++
             val nowMs = SystemClock.elapsedRealtime()
             val wantAmbient = sampleAmbient && (onAmbientField != null || onAmbientPalette != null)
             val wantCropScan = autoCropScan && onDetectedBars != null
-            val doAmbientSample = wantAmbient && (forceSample || curFrame == 0 || curFrame % 4 == 0)
+            val doAmbientSample =
+                wantAmbient &&
+                    (forceSample || curFrame == 0 || lastAmbientSampleAtMs == 0L || (nowMs - lastAmbientSampleAtMs) >= 32L)
             val doCropScan =
                 wantCropScan &&
                     (lastCropSampleAtMs == 0L || (nowMs - lastCropSampleAtMs) >= 180L)
@@ -951,6 +955,7 @@ class Eyes(
                     }
                 }
                 if (doAmbientSample) {
+                    lastAmbientSampleAtMs = nowMs
                     if (onAmbientField != null) {
                         val field =
                             extractAmbientFieldFromRgba(

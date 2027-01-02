@@ -6,6 +6,7 @@ import dev.njzy.purevideo.core.scene.CinemaSceneMetadata
 import dev.njzy.purevideo.core.scene.CinemaScenePlugin
 import dev.njzy.purevideo.core.scene.PARAM_SHOW_HANDS
 import dev.njzy.purevideo.core.scene.SCENE_ID_GRAND_CINEMA
+import dev.njzy.purevideo.core.scene.SCENE_LIGHT_LOOP_INTERVAL_MS
 import dev.njzy.purevideo.core.scene.SceneControlPlacement
 import dev.njzy.purevideo.core.scene.SceneControlSpec
 import dev.njzy.purevideo.core.scene.SceneIconKey
@@ -243,7 +244,7 @@ internal class GrandCinemaStagePresenter : StageScenePresenter {
             if (next != null) {
                 activeSurfaces?.setLight(next)
             }
-            delay(40L)
+            delay(SCENE_LIGHT_LOOP_INTERVAL_MS)
         }
     }
 

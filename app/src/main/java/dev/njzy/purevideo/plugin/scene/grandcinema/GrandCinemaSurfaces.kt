@@ -27,11 +27,11 @@ import dev.njzy.purevideo.core.scene.STAGE_SINGLE_ROW_DANMAKU_MAX_TOP_CLEARANCE_
 import dev.njzy.purevideo.ui.Rgb
 import kotlin.math.pow
 
-// Restrained Apple Vision Pro auditorium-scale linear-radiance gains matching PICO Filament's
-// sRGB-decoded UnlitMaterial Color4: screen always stays the brightest focal point while deep
-// semi-elliptical canopy/floor bounce and whisper-dark curved charcoal side wings frame the hall.
-internal const val CINEMA_FLOOR_LIGHT_GAIN = 0.66f
-internal const val CINEMA_CEILING_LIGHT_GAIN = 0.60f
+// True Apple Vision Pro auditorium reflectance ("ceiling brighter, floor deeper matte"):
+// airy architectural ceiling (0.68) paired with light-absorbing dark cinema floor (0.52, ~76% of ceiling)
+// and whisper-dark curved charcoal side wings framing bright screen edges.
+internal const val CINEMA_FLOOR_LIGHT_GAIN = 0.52f
+internal const val CINEMA_CEILING_LIGHT_GAIN = 0.68f
 internal const val CINEMA_SIDE_WING_LIGHT_GAIN = 0.24f
 
 private const val SIDE_WING_SEGMENTS = 10

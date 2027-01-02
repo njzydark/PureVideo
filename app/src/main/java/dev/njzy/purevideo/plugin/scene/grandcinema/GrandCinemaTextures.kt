@@ -129,17 +129,18 @@ internal object GrandCinemaTextures {
     }
 
     /**
-     * Near-to-mid auditorium GGX-inspired grazing specular sheen band for the floor (`0.2..4.5 m`
-     * ahead of the bottom edge of the screen), catching lush screen-bottom color reflections along
-     * the matte velvet floor while tapering naturally toward the seats.
+     * Focused near-screen GGX-inspired grazing specular sheen band for the matte velvet floor
+     * (`peakZ = 0.65 m`, `tail = 3.2 m`): keeps uniform scenes naturally deeper than the ceiling
+     * ("ceiling brighter, floor deeper"), while letting bright bottom-edge highlights & credits
+     * cast a crisp silky specular pool directly beneath the screen edge.
      */
     internal fun floorGrazingSpecular(zFromScreen: Float): Float {
         if (zFromScreen <= 0f) return 0f
-        val peakZ = 0.85f
+        val peakZ = 0.65f
         val u = zFromScreen / peakZ
         val lobe = u * exp(1f - u)
-        val tail = exp(-(zFromScreen / 4.2f).pow(2f))
-        return (0.24f * lobe * tail).coerceIn(0f, 0.30f)
+        val tail = exp(-(zFromScreen / 3.2f).pow(2f))
+        return (0.15f * lobe * tail).coerceIn(0f, 0.20f)
     }
 
     /**

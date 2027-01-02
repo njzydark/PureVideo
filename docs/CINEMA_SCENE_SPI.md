@@ -11,10 +11,13 @@ flowchart LR
     UI["Cinema.kt / Controls.kt / Screen.kt / Ambient.kt"] --> REG["CinemaSceneRegistry (SPI 发现 + 动态热注册 + 优雅回退)"]
     UI --> HOST["CinemaSceneHost (单 Mixed Stage · 零黑屏切厅 · Stage 字幕/弹幕 · v1.0.56 手势桥)"]
     UI --> DIR["SceneDirectorEngine (IMDb>TMDB>标题 · T-15s 预载 · 600ms 防抖 · 用户主权)"]
-    HOST --> NLS["NativeLightSampler (PixelCopy 96x56 单眼/2D 直通取色)"]
+    HOST --> NLS["NativeLightSampler (PixelCopy 96x56 30Hz/8Hz 单飞取色)"]
+    NLS --> SLF["SceneLightFieldEngine + Filter (core/scene · scene_light_field 物理线性光场)"]
     REG --> BACKDROP["内置环境插件 (builtin.passthrough / dimmed / pure_black)"]
     REG --> GC["内置极简巨幕影厅 plugin/scene/grandcinema/ (builtin.grand_cinema · @pku-hjw)"]
     REG --> EXT["外部 3D 影厅 .pvscene.zip (ScenePackageManager + GlbInspector + GlbStageScenePresenter)"]
+    GC --> SLF
+    EXT --> SLF
     DIR --> PRELOAD["SceneModelPreloadCache (T-15s 后台静默预载)"]
     PRELOAD --> EXT
 ```
@@ -52,8 +55,12 @@ flowchart LR
 - **Stage 1:1 银幕内 HUD 浮层挂载（`CinemaSceneHost.stageOverlayPanel()`）**：处于 Stage 影厅时，所有银幕内浮层（`DO VISION | DO ATMOS` / `HDR10` / `3D MVC` 激活徽章、`跳过片头/片尾`微胶囊、下一集倒计时卡片、居中缓冲与快捷提示胶囊）全部与字幕共享挂载于 Stage 巨幕 1:1 等比 `AttachmentPanel`（位于巨幕 `+z` 防 Z-fighting 平面），同时在近景 `WindowContainer` 中屏蔽重复渲染，确保所有 6 档座位（排：`前/中/后` × 高度：`一楼/包厢`）均严丝合缝贴合巨幕内缘、零视差漂移。
 - **内置巨幕影厅（`builtin.grand_cinema` · `@pku-hjw`）**：
   - 忠于 Apple Vision Pro 原生影院极简深邃丝绒暗空间美学：采用影院混合大画幅包络（`15.6 m × 7.45 m`：2.39:1 展开至 `15.60 m × 6.53 m`，16:9 展开至 `13.24 m × 7.45 m`）、极窄顶/底建筑暗影收口（`0.26 m` / `0.30 m`）随片源画幅动态贴合、宽域反射承载面（`halfRoomWidth >= 14.5 m`）、安全穹顶半径 `38 m`、以及 THX / Vision Pro `IMG_0063.png` 黄金 HFOV 6 档座位（排：`前 12.0 m / 中 16.5 m / 后 21.5 m` × 纯眼高相对高度：`一楼 +0.55 m / 包厢 -0.55 m`）；
-  - **12 区高保真彩色面积光 + 宽阔无边高斯椭圆光域 + 开阔微弧深炭黑侧幕翼（`ROOM_ZONES = 12` · `SPAN = 8`）**：`Rgb.bounce()` 采用 `0.26 neutral + 0.74 color` 真实还原暖金火光与深邃冷蓝（纯黑 `<= 0.02` 严格 `#000000`）；采用 **6 组左右镜像对称 `128 × 1024` `ADD` 条带贴图**（`stride = 16`、右侧复用正向缩放 `planeMirroredUV` 零接缝），每像素乘以宽阔扁椭圆 C∞ 高斯包络 `ellipticalCanopyEnvelope(xWorld, zFromScreen, rx = 16.5 m, rz = 13.8 m)`（`r <= 0.45` 为 `1.0`、`r > 0.45` 走 `exp(-0.5 * ((r - 0.45) / 0.48)^2)`），确保银幕左右角（`±7.8 m`）不提前掐窄、远端自然柔散入纯黑且零飞碟暗环轮廓线；整体曝光再克制 ~18%（`floor 0.66 / ceiling 0.60`），让银幕始终是全场唯一最亮焦点；银幕左右紧贴两片 10 段开阔微弧深炭黑侧幕翼（`4.6 m` 纵深、`2.4 m` 柔和外张、`BlendingMode.ADD` + `64 × 128` 四边柔羽化贴图 + `sideWingGain = 0.24`，亮白仅呈 `rgb(10..16)` 极淡轮廓、随 `roomHeight` 与顶置弹幕抬顶无缝伸缩、退场随 `alpha` 丝滑归零）；
-  - **上下材质差异化建筑贴图（`128 × 1024`）+ Vision Pro 从容换座节奏**：天花板保持精致细密吸音微纹（`16 cm` 节距、`0.86..1.00` → `~0.93..1.00`），地板柔化为近乎平滑的哑光丝绒地坪（`15 cm` 节距、`0.955..1.00` → `~0.98..1.00` + 微淡哑光颗粒 + `peakZ = 0.85 m / 4.2 m` 延展 GGX 掠射光池），彻底消除上下同款纹路的塑料感，并保留 `±0.4 / 255` 三角抖动消灭暗部 8-bit 断层；换座采用解析式临界阻尼弹簧 `0.82 s`（相邻排实测 `~1.0 s`）/ `1.10 s`（跨排实测 `~1.4 s`）从容失重感滑行，同时保持 `0.62 s` 入场与 `0.46 s`（`< 650 ms`）利落退场。
+  - **宿主底层物理光场能力（`core/scene/SceneLightField.kt` · `scene_light_field`）与 30/60 Hz 刀锋追光**：
+    - `NativeLightSampler` 在影厅动态光影模式下单飞 `PixelCopy` 提速至 **`33 ms`（~30 Hz）**，`Eyes.kt` 改用单调时钟 `>= 32 ms`（24fps 逐帧锁帧、30/60fps ~30 Hz）；
+    - `SceneLightFieldEngine` 统一提供标准 IEC `srgbChannelToLinear()` 物理线性解码、`LinearLightGrid2D`（完整 `24×14` 线性光场及 `1..24` 列 `sampleBottomReflectionStrip()` 供未来湖面/水面波纹倒影场景直采）、防单侧白角误裁的对称黑边检测、贴边指数加权 `exp(-0.65 * r)`（无高光截尾、零上下串扰）、`0.24 neutral + 0.76 color` 线性高动态 `bounceLinear()`（`peak <= 0.004` 归纯黑、纯白高光 `~0.62`）与 `[0.06, 0.88, 0.06]` 极轻扩散；
+    - `SceneLightFieldFilter` 跑在 `16 ms`（~60 Hz，时间常数 **黑场 `28 ms` / 变亮 `42 ms` / 变暗 `65 ms`**，稳态零写入），由 `builtin.grand_cinema` 与 `GlbStageScenePresenter` 共同消费，彻底消除核心层对内置影厅插件的任何反向依赖；
+    - `PluginCompatibility.kt` 已在 `DEFAULT_HOST_CAPABILITIES` 注册 `"scene_light_field"`，未来外部 3D 影厅及水面/户外环境包均可直接通过 `requiredHostCapabilities` 声明依赖。
+  - **「上亮下沉」真实影厅反射率 + 材质分离 + 宽阔无边高斯椭圆光域与开阔微弧侧幕**：天花板保持 `16 cm` 精致吸音微格栅与更高通透反射率（`CINEMA_CEILING_LIGHT_GAIN = 0.68`），地板采用深邃吸光哑光丝绒地坪（`15 cm / 4.5%` 极淡微纹、`CINEMA_FLOOR_LIGHT_GAIN = 0.52`、近幕聚焦 GGX 光池 `peakZ = 0.65 m / 3.2 m`），6 组镜像对称 `128 × 1024` `ADD` 条带叠乘宽阔扁椭圆 C∞ 高斯包络（`rx = 16.5 m / rz = 13.8 m`）实现近锐远柔、零竖条接缝与零飞碟暗环，搭配银幕两侧 `4.6 m / 2.4 m` 开阔微弧深炭黑侧幕翼（`sideWingGain = 0.24`）及 Vision Pro 从容换座弹簧（`0.82 s / 1.10 s`、入场 `0.62 s`、退场 `0.46 s < 650 ms`）。
 
 ---
 
@@ -93,7 +100,7 @@ flowchart LR
 }
 ```
 - **模型坐标系约定**：银幕中心正下方地面基准点为 `(0, 0, 0)`，银幕位于 `z = 0` 面朝 `+Z` 观众席；所有建筑前墙与边框应位于 `z <= -0.06 m` 避免与 `videoEntity` Z-fighting。
-- **版本与能力兼容门禁**：复用 `PluginCompatibility.kt` 的 `evaluatePluginCompatibility(...)` 校验 `minAppVersion` / `maxAppVersion` / `requiredHostCapabilities`（已声明 `stage_scene`、`glb_scene`、`scene_director`），拒绝外部包冒充 `builtin.*` 命名空间。
+- **版本与能力兼容门禁**：复用 `PluginCompatibility.kt` 的 `evaluatePluginCompatibility(...)` 校验 `minAppVersion` / `maxAppVersion` / `requiredHostCapabilities`（已声明 `stage_scene`、`native_light_sampler`、`scene_light_field`、`glb_scene`、`scene_director`），拒绝外部包冒充 `builtin.*` 命名空间。
 
 ### 4.2 `GlbInspector` 90 fps GPU 预算与 ZIP 安全门禁
 - **纯 Kotlin glTF 2.0 二进制静态体检（零第三方依赖）**：校验 `glTF` v2 魔数与 chunk 边界、拒绝外部 URI 路径穿越；精确统计实例化总三角面数（`triangleCount`）、Draw Call / Primitive 数、内嵌 PNG/JPEG/WebP/KTX2 贴图解码显存 + 顶点缓冲显存（`estimatedVramBytes`），并逐一核验 `lighting.emissiveBindings[].nodeName` 均真实存在于 `.glb` 节点树中。
@@ -104,7 +111,7 @@ flowchart LR
   - ZIP 安全防护：严禁 `../` / 绝对路径 / 反斜杠路径穿越；流式限制条目数 `<= 256`、总解压体积 `<= 512 MiB` 且解压超过 `4 MiB` 后膨胀比 `> 100×` 立即触发 ZIP 炸弹拦截。
 
 ### 4.3 `GlbStageScenePresenter` 与内置示例目录
-- 通过 `SceneModelPreloadCache` 异步调用 PICO Spatial SDK `6.3.4` `Entity.loadSuspend(...)`（支持 `asset://` 与本地磁盘 `File`），挂载 `PointLightComponent`（`left`/`center`/`right`/`top`/`bottom`/`all`/`accent`）并遍历节点绑定 `PhysicallyBasedMaterial.setEmissiveColor` / `UnlitMaterial.setBaseColor`，以 25 Hz `AmbientField` + `NativeLightSampler` + `GrandCinemaLightFilter` 驱动画面动态反光。
+- 通过 `SceneModelPreloadCache` 异步调用 PICO Spatial SDK `6.3.4` `Entity.loadSuspend(...)`（支持 `asset://` 与本地磁盘 `File`），挂载 `PointLightComponent`（`left`/`center`/`right`/`top`/`bottom`/`all`/`accent`）并遍历节点绑定 `PhysicallyBasedMaterial.setEmissiveColor` / `UnlitMaterial.setBaseColor`，直接消费 `core/scene` 宿主能力 `SceneLightFieldFilter`（60 Hz 物理线性追光）驱动画面动态反光。
 - 随包提供独立示例目录包 `app/src/main/assets/scene_catalog/architectural_hall.pvscene.zip`（`sample.architectural_hall` · **「建筑影厅」**，6,314 面、含嵌入式 PBR 法线/粗糙度贴图、3D 声学格栅侧墙、吊顶横梁、阶梯座椅、U 形楼座护栏及 6 档零遮挡视线校验），可在「插件管理 → 3D 影厅」一键导入与卸载。
 
 ---

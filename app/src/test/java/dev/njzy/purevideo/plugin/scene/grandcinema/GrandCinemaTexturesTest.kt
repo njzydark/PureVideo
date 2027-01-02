@@ -89,13 +89,13 @@ class GrandCinemaTexturesTest {
         assertTrue("Far floor must damp vs near", (farFloorHi - farFloorLo) < (nearFloorHi - nearFloorLo) * 0.55f)
         assertTrue("Far floor settles >= 0.975, got $farFloorLo", farFloorLo >= 0.975f)
 
-        // Floor GGX grazing sheen peaks near screen (0.85 m), stays lush through ~3 m, and vanishes far
-        val peakSpec = GrandCinemaTextures.floorGrazingSpecular(0.85f)
-        val midSpec = GrandCinemaTextures.floorGrazingSpecular(2.5f)
+        // Focused near-screen GGX floor sheen peaks at 0.65 m, tapers smoothly by 3.2 m, vanishes far
+        val peakSpec = GrandCinemaTextures.floorGrazingSpecular(0.65f)
+        val midSpec = GrandCinemaTextures.floorGrazingSpecular(2.2f)
         val farSpec = GrandCinemaTextures.floorGrazingSpecular(9.5f)
-        assertTrue("Peak GGX floor specular ($peakSpec) should be in [0.18, 0.28]", peakSpec in 0.18f..0.28f)
-        assertTrue("Mid GGX floor specular ($midSpec) should remain visible (> 0.05)", midSpec > 0.05f)
-        assertTrue("Far GGX floor specular ($farSpec) must decay < 0.005", farSpec < 0.005f)
+        assertTrue("Peak GGX floor specular ($peakSpec) should be in [0.12, 0.17]", peakSpec in 0.12f..0.17f)
+        assertTrue("Mid GGX floor specular ($midSpec) should remain visible (> 0.015)", midSpec > 0.015f)
+        assertTrue("Far GGX floor specular ($farSpec) must decay < 0.002", farSpec < 0.002f)
 
         // Auditorium-scale 11.5 m bounce sweeps smoothly across 1..15 m and tapers softly toward 21.5 m
         val e1 = GrandCinemaLightMask.totalEnergyAtDepth(1.0f)
@@ -131,13 +131,13 @@ class GrandCinemaTexturesTest {
         assertEquals(1f, linearToUnlitSrgb(1f), 1e-5f)
         assertEquals(1f, linearToUnlitSrgb(2.5f), 1e-5f)
 
-        assertEquals(0.66f, CINEMA_FLOOR_LIGHT_GAIN, 1e-5f)
-        assertEquals(0.60f, CINEMA_CEILING_LIGHT_GAIN, 1e-5f)
+        assertEquals(0.52f, CINEMA_FLOOR_LIGHT_GAIN, 1e-5f)
+        assertEquals(0.68f, CINEMA_CEILING_LIGHT_GAIN, 1e-5f)
         assertEquals(0.24f, CINEMA_SIDE_WING_LIGHT_GAIN, 1e-5f)
 
         val floorSrgb = linearToUnlitSrgb(0.35f * CINEMA_FLOOR_LIGHT_GAIN)
         val ceilSrgb = linearToUnlitSrgb(0.35f * CINEMA_CEILING_LIGHT_GAIN)
-        assertTrue("Floor gain ($floorSrgb) should slightly exceed ceiling ($ceilSrgb)", floorSrgb > ceilSrgb)
+        assertTrue("Ceiling gain ($ceilSrgb) must exceed dark matte floor ($floorSrgb)", ceilSrgb > floorSrgb)
 
         val uniform = List(ROOM_ZONES) { dev.njzy.purevideo.ui.Rgb(0.3f, 0.2f, 0.1f) }
         val diffusedUniform = diffuseHorizontalZones(uniform)
@@ -148,9 +148,9 @@ class GrandCinemaTexturesTest {
         }
         val spike = List(ROOM_ZONES) { if (it == 3) dev.njzy.purevideo.ui.Rgb(1f, 1f, 1f) else dev.njzy.purevideo.ui.Rgb() }
         val diffusedSpike = diffuseHorizontalZones(spike)
-        assertEquals(0.18f, diffusedSpike[2].r, 1e-5f)
-        assertEquals(0.64f, diffusedSpike[3].r, 1e-5f)
-        assertEquals(0.18f, diffusedSpike[4].r, 1e-5f)
+        assertEquals(0.06f, diffusedSpike[2].r, 1e-5f)
+        assertEquals(0.88f, diffusedSpike[3].r, 1e-5f)
+        assertEquals(0.06f, diffusedSpike[4].r, 1e-5f)
         assertEquals(0f, diffusedSpike[8].r, 1e-6f)
     }
 }

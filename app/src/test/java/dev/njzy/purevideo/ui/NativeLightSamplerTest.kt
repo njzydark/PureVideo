@@ -58,4 +58,26 @@ class NativeLightSamplerTest {
         val field = sample(IntArray(width * height) { 0xff000000.toInt() })
         assertTrue(field.isEffectivelyBlack())
     }
+
+    @Test
+    fun resolveNativeLightSampleIntervalMs_boostsTo30HzOnlyForDynamicStageTheater() {
+        assertEquals(
+            NATIVE_LIGHT_THEATER_INTERVAL_MS,
+            resolveNativeLightSampleIntervalMs(sceneOwnsScreenGeometry = true, sceneDynamicLightingActive = true),
+        )
+        assertEquals(33L, NATIVE_LIGHT_THEATER_INTERVAL_MS)
+        assertEquals(
+            NATIVE_LIGHT_DEFAULT_INTERVAL_MS,
+            resolveNativeLightSampleIntervalMs(sceneOwnsScreenGeometry = false, sceneDynamicLightingActive = true),
+        )
+        assertEquals(
+            NATIVE_LIGHT_DEFAULT_INTERVAL_MS,
+            resolveNativeLightSampleIntervalMs(sceneOwnsScreenGeometry = true, sceneDynamicLightingActive = false),
+        )
+        assertEquals(
+            NATIVE_LIGHT_DEFAULT_INTERVAL_MS,
+            resolveNativeLightSampleIntervalMs(sceneOwnsScreenGeometry = false, sceneDynamicLightingActive = false),
+        )
+        assertEquals(125L, NATIVE_LIGHT_DEFAULT_INTERVAL_MS)
+    }
 }
