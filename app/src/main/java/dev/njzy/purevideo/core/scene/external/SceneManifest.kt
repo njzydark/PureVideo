@@ -85,6 +85,7 @@ data class SceneScreenSpec(
             floorY = seat.floorY,
             ceilingY = baseCeiling + seat.floorY,
             domeRadius = domeRadius.coerceAtLeast(12f),
+            screenX = seat.screenX,
         )
     }
 }
@@ -97,6 +98,7 @@ data class SceneSeatSpec(
     val levelLabel: String = "池座",
     val screenZ: Float = -10f,
     val floorY: Float = 0f,
+    val screenX: Float = 0f,
 )
 
 data class ScenePointLightSpec(
@@ -287,7 +289,9 @@ fun validateSceneManifest(
                 seat.screenZ >= -1.0f ||
                 seat.screenZ < -45f ||
                 !seat.floorY.isFinite() ||
-                seat.floorY !in -15f..15f
+                seat.floorY !in -15f..15f ||
+                !seat.screenX.isFinite() ||
+                seat.screenX !in -25f..25f
         }
     if (badSeat != null) {
         return "影厅座位配置无效：${badSeat.id.ifBlank { "(未命名)" }}"
@@ -331,6 +335,7 @@ fun parseSceneManifestJson(raw: String): SceneManifest {
                 levelLabel = obj.optStr("levelLabel").ifBlank { if (level == "balcony") "楼座" else "池座" },
                 screenZ = obj.optFloat("screenZ", -10f),
                 floorY = obj.optFloat("floorY", 0f),
+                screenX = obj.optFloat("screenX", 0f),
             )
         }
 

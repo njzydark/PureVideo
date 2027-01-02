@@ -42,18 +42,36 @@ import dev.njzy.purevideo.core.model.Kind
 import dev.njzy.purevideo.core.model.Prefs
 import dev.njzy.purevideo.core.scene.DEFAULT_STAGE_WINDOW_SEAT_DISTANCE_METERS
 import dev.njzy.purevideo.core.scene.ResolvedCinemaSceneState
+import dev.njzy.purevideo.core.scene.STAGE_ENTER_DURATION_SEC
+import dev.njzy.purevideo.core.scene.STAGE_EXIT_AWAIT_TIMEOUT_MS
+import dev.njzy.purevideo.core.scene.STAGE_EXIT_DURATION_SEC
+import dev.njzy.purevideo.core.scene.STAGE_SPRING_FIRST_FRAME_DT_SEC
+import dev.njzy.purevideo.core.scene.STAGE_SPRING_MAX_DT_SEC
+import dev.njzy.purevideo.core.scene.SpringAxisState
 import dev.njzy.purevideo.core.scene.StageDanmakuStripLayout
 import dev.njzy.purevideo.core.scene.StageOrigin
+import dev.njzy.purevideo.core.scene.StagePose
+import dev.njzy.purevideo.core.scene.StageQuat
 import dev.njzy.purevideo.core.scene.StageScenePresenter
 import dev.njzy.purevideo.core.scene.StageScreenPlacement
+import dev.njzy.purevideo.core.scene.StageTransitionCoordinator
+import dev.njzy.purevideo.core.scene.StageVec3
+import dev.njzy.purevideo.core.scene.baseToReferencePose
+import dev.njzy.purevideo.core.scene.computeEnterSceneryAlpha
+import dev.njzy.purevideo.core.scene.computeExitSceneryAlpha
 import dev.njzy.purevideo.core.scene.computeStageAboveDanmakuStripLayout
 import dev.njzy.purevideo.core.scene.computeStageCaptionZOffsetMeters
 import dev.njzy.purevideo.core.scene.computeStageOrigin
 import dev.njzy.purevideo.core.scene.computeWindowAlignedStageOriginSample
 import dev.njzy.purevideo.core.scene.external.DeclarativeGlbScenePlugin
 import dev.njzy.purevideo.core.scene.external.GlbStageScenePresenter
+import dev.njzy.purevideo.core.scene.isSpringAxisSettled
 import dev.njzy.purevideo.core.scene.projectStagePoseHorizontalMeters
+import dev.njzy.purevideo.core.scene.resolveStageSeatTransitionDurationSec
 import dev.njzy.purevideo.core.scene.shouldSyncStageOrigin
+import dev.njzy.purevideo.core.scene.slerpStageQuat
+import dev.njzy.purevideo.core.scene.stageQuatAngleRad
+import dev.njzy.purevideo.core.scene.stepCriticallyDampedSpring
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.cos
@@ -299,19 +317,87 @@ internal class StageVideoBridge(
     private val domeScales = mutableMapOf<Entity, Vector3>()
     private var windowAnchor: Entity? =
         runCatching { video.getParent() }.getOrNull()?.takeIf { video in window.entities && it.valid && it.scene != null }
+    private var windowVideoLocalOffset: Vector3 =
+        runCatching { video.stageTransform.position }.getOrDefault(Vector3(0f, 0f, 0f))
     private var reference: Entity? = null
     private var pivot: Entity? = null
     private var mount: Entity? = null
     private var scenery: Entity? = null
     private var sceneryHandle: AutoCloseable? = null
     private var overhead: Entity? = null
-    private var floorY = 0f
-    private var screenZ = 0f
+
+    // Continuous 4D+ analytical critically damped spring state & live velocities
+    private var pivotX = SpringAxisState()
+    private var pivotFloorY = SpringAxisState()
+    private var pivotScreenZ = SpringAxisState()
+    private var mountX = SpringAxisState()
+    private var mountY = SpringAxisState()
+    private var mountZ = SpringAxisState()
+    private var mountScale = SpringAxisState(value = 1f, velocity = 0f)
+    private var curMountRot: StageQuat = StageQuat.Identity
+    private var lastMeshWidth: Float = 1f
+    private var lastReportedScreenWidth: Float = -1f
+    private var sceneryVisibilityAlpha: Float = 1f
+    private var hasCompletedInitialEnter: Boolean = false
+
     private var currentDomeRadius = 20f
     private var cachedSeatDistanceMeters = DEFAULT_STAGE_WINDOW_SEAT_DISTANCE_METERS
     private var closed = false
     var currentOrigin: StageOrigin = StageOrigin()
         private set
+
+    private fun sampleEntityPoseInReference(entity: Entity, localOffset: Vector3, origin: StageOrigin): StagePose? {
+        val base = stage.curtain.getParent() ?: return null
+        val pBase = runCatching { entity.convertPositionTo(localOffset, base) }.getOrNull() ?: return null
+        if (!pBase.x.isFinite() || !pBase.y.isFinite() || !pBase.z.isFinite()) return null
+        val qBaseRaw = runCatching { entity.convertRotationTo(Quat(0f, 0f, 0f, 1f), base) }.getOrNull()
+        val qBase =
+            if (qBaseRaw != null) StageQuat(qBaseRaw.x, qBaseRaw.y, qBaseRaw.z, qBaseRaw.w).normalized()
+            else StageQuat.fromYawRad(origin.yaw)
+        val pose = baseToReferencePose(StageVec3(pBase.x, pBase.y, pBase.z), qBase, origin)
+        if (!pose.position.isFinite() || pose.position.length() > 12f || pose.position.z > 2.0f) {
+            return null
+        }
+        return pose
+    }
+
+    private fun fallbackWindowPoseInReference(): StagePose =
+        StagePose(
+            position = StageVec3(0f, 0f, -cachedSeatDistanceMeters),
+            rotation = StageQuat.Identity,
+        )
+
+    private fun applyPivotTransform() {
+        val root = pivot ?: return
+        if (closed || !root.valid) return
+        root.stageTransform.setPosition(Vector3(pivotX.value, pivotFloorY.value, pivotScreenZ.value))
+    }
+
+    private fun applyMountTransform(reportWidthToPresenter: Boolean = true) {
+        val anchor = mount ?: return
+        if (closed || !anchor.valid) return
+        val safeScale = mountScale.value.coerceAtLeast(0.05f)
+        val q = curMountRot.normalized()
+        anchor.stageTransform
+            .setPosition(Vector3(mountX.value, mountY.value, mountZ.value))
+            .setQuaternion(Quat(q.x, q.y, q.z, q.w))
+            .setScaleVector(Vector3(safeScale, safeScale, 1f))
+        if (reportWidthToPresenter && lastMeshWidth > 0f) {
+            val worldWidth = safeScale * lastMeshWidth
+            if (abs(worldWidth - lastReportedScreenWidth) > 0.005f) {
+                lastReportedScreenWidth = worldWidth
+                presenter.onScreenWidthChanged(worldWidth)
+            }
+        }
+    }
+
+    private fun applySceneryAlpha(alpha: Float) {
+        val clamped = if (alpha.isFinite()) alpha.coerceIn(0f, 1f) else 1f
+        sceneryVisibilityAlpha = clamped
+        if (!closed) {
+            presenter.setSceneryVisibilityAlpha(clamped)
+        }
+    }
 
     private fun resolveLiveWindowAnchor(): Entity? {
         if (mount == null && video.valid && video in window.entities) {
@@ -486,9 +572,27 @@ internal class StageVideoBridge(
         }
     }
 
-    fun enter(placement: StageScreenPlacement, meshWidth: Float, origin: StageOrigin) {
+    fun enter(
+        placement: StageScreenPlacement,
+        meshWidth: Float,
+        origin: StageOrigin,
+        animateEnter: Boolean = true,
+    ) {
         check(!closed && video.valid && stage.curtain.scene != null)
+        check(meshWidth.isFinite() && meshWidth > 0f)
+        lastMeshWidth = meshWidth
         currentDomeRadius = placement.domeRadius
+
+        // Sample videoEntity's live pose in aligned reference space BEFORE reparenting it to Stage
+        // so the Enter Glide takes off with 0-pixel jump from the near window!
+        windowVideoLocalOffset = runCatching { video.stageTransform.position }.getOrDefault(Vector3(0f, 0f, 0f))
+        val startWindowPose =
+            if (animateEnter) {
+                sampleEntityPoseInReference(video, Vector3(0f, 0f, 0f), origin) ?: fallbackWindowPoseInReference()
+            } else {
+                null
+            }
+
         val frame = Entity()
         reference = frame
         stage.content.addEntity(frame)
@@ -503,13 +607,34 @@ internal class StageVideoBridge(
         val root = Entity()
         pivot = root
         check(frame.addChild(root))
-        position(placement.floorY, placement.screenZ)
+        pivotX = SpringAxisState(placement.screenX, 0f)
+        pivotFloorY = SpringAxisState(placement.floorY, 0f)
+        pivotScreenZ = SpringAxisState(placement.screenZ, 0f)
+        applyPivotTransform()
 
         val anchor = Entity()
         mount = anchor
         check(root.addChild(anchor))
-        anchor.stageTransform.setPosition(Vector3(0f, placement.screenY - placement.floorY, 0f))
-        resize(placement, meshWidth)
+        val targetScale = (placement.screenWidth / meshWidth).also { check(it.isFinite() && it > 0f) }
+        if (animateEnter && startWindowPose != null) {
+            mountX = SpringAxisState(startWindowPose.position.x - placement.screenX, 0f)
+            mountY = SpringAxisState(startWindowPose.position.y - placement.floorY, 0f)
+            mountZ = SpringAxisState(startWindowPose.position.z - placement.screenZ, 0f)
+            mountScale = SpringAxisState(1f, 0f)
+            curMountRot = startWindowPose.rotation
+            hasCompletedInitialEnter = false
+            applySceneryAlpha(0f)
+        } else {
+            mountX = SpringAxisState(0f, 0f)
+            mountY = SpringAxisState(placement.screenY - placement.floorY, 0f)
+            mountZ = SpringAxisState(0f, 0f)
+            mountScale = SpringAxisState(targetScale, 0f)
+            curMountRot = StageQuat.Identity
+            hasCompletedInitialEnter = true
+            applySceneryAlpha(1f)
+        }
+        applyMountTransform(reportWidthToPresenter = true)
+
         for (panel in panels) {
             check(panel.valid && panel in window.entities)
             val parent = checkNotNull(panel.getParent())
@@ -541,7 +666,8 @@ internal class StageVideoBridge(
         try {
             next.enabled = false
             check(checkNotNull(pivot).addChild(next))
-            next.stageTransform.setPosition(Vector3(0f, -placement.floorY, -placement.screenZ))
+            next.stageTransform.setPosition(Vector3(-placement.screenX, -placement.floorY, -placement.screenZ))
+            nextPresenter.setSceneryVisibilityAlpha(sceneryVisibilityAlpha)
             nextHandle =
                 nextPresenter.mountScenery(
                     sceneryParent = next,
@@ -549,7 +675,11 @@ internal class StageVideoBridge(
                     params = params,
                     dynamicLighting = dynamicLighting,
                 )
-            nextPresenter.onScreenWidthChanged(placement.screenWidth)
+            val currentWidth =
+                if (lastMeshWidth > 0f) mountScale.value.coerceAtLeast(0.05f) * lastMeshWidth
+                else placement.screenWidth
+            nextPresenter.onScreenWidthChanged(currentWidth)
+            nextPresenter.setSceneryVisibilityAlpha(sceneryVisibilityAlpha)
             next.enabled = true
         } catch (error: Exception) {
             runCatching { next.destroy() }
@@ -562,6 +692,7 @@ internal class StageVideoBridge(
         presenter = nextPresenter
         scenery = next
         sceneryHandle = nextHandle
+        lastReportedScreenWidth = -1f
         // Destroy old ECS entities BEFORE closing their GPU meshes/materials/textures.
         runCatching { oldEntity?.destroy() }
         runCatching { oldHandle?.close() }
@@ -570,38 +701,311 @@ internal class StageVideoBridge(
         }
     }
 
-    private fun resize(placement: StageScreenPlacement, meshWidth: Float) {
-        val scale = placement.screenWidth / meshWidth
-        check(!closed && scale.isFinite() && scale > 0f)
-        presenter.onScreenWidthChanged(placement.screenWidth)
-        checkNotNull(mount).stageTransform.setScaleVector(Vector3(scale, scale, 1f))
-    }
+    /**
+     * 90 Hz Choreographer VSync (`withFrameNanos`) analytical critically damped spring glide
+     * supporting:
+     * - Enter / mid-exit re-enter glide (`0.72 s`): smoothly flies `mount` from the near window
+     *   (or mid-air reversal pose) to the giant cinema screen while blooming scenery illumination.
+     * - Seat / floor / box / aspect transitions (`0.72 s` near, `0.82 s` > 3m): preserves real-time
+     *   velocities across rapid clicks for C² zero-overshoot continuity.
+     */
+    suspend fun glideTo(placement: StageScreenPlacement, meshWidth: Float) {
+        if (closed) return
+        check(meshWidth.isFinite() && meshWidth > 0f)
+        if (placement.domeRadius > currentDomeRadius) {
+            currentDomeRadius = placement.domeRadius
+            align(currentOrigin)
+        }
+        // Keep physical screen scale invariant if meshWidth changed while mid-flight
+        if (abs(meshWidth - lastMeshWidth) > 1e-4f && lastMeshWidth > 0f) {
+            val ratio = lastMeshWidth / meshWidth
+            mountScale = SpringAxisState(mountScale.value * ratio, mountScale.velocity * ratio)
+        }
+        lastMeshWidth = meshWidth
 
-    private fun position(y: Float, z: Float) {
-        floorY = y
-        screenZ = z
-        checkNotNull(pivot).stageTransform.setPosition(Vector3(0f, y, z))
-    }
+        val targetScale = (placement.screenWidth / meshWidth).also { check(it.isFinite() && it > 0f) }
+        val targetMountX = 0f
+        val targetMountY = placement.screenY - placement.floorY
+        val targetMountZ = 0f
+        val targetMountRot = StageQuat.Identity
 
-    suspend fun moveTo(placement: StageScreenPlacement, meshWidth: Float) {
-        resize(placement, meshWidth)
-        val startY = floorY
-        val startZ = screenZ
-        if (startY == placement.floorY && startZ == placement.screenZ) return
-        val fromPlacement = placement.copy(floorY = startY, screenZ = startZ)
-        val duration = presenter.transitionDurationMs(fromPlacement, placement)
-        val start = SystemClock.elapsedRealtime()
-        while (!closed) {
-            val t = presenter.transitionProgress(SystemClock.elapsedRealtime() - start, duration)
-            if (t >= 1f) {
-                position(placement.floorY, placement.screenZ)
-                break
-            }
-            position(
-                startY + (placement.floorY - startY) * t,
-                startZ + (placement.screenZ - startZ) * t,
+        val isEnterGlide =
+            !hasCompletedInitialEnter ||
+                abs(mountX.value) > 0.02f ||
+                abs(mountZ.value) > 0.02f ||
+                stageQuatAngleRad(curMountRot, targetMountRot) > 0.01f ||
+                sceneryVisibilityAlpha < 0.99f
+
+        val alreadySettled =
+            !isEnterGlide &&
+                isSpringAxisSettled(pivotX, placement.screenX, 0.002f, 0.015f) &&
+                isSpringAxisSettled(pivotFloorY, placement.floorY, 0.002f, 0.015f) &&
+                isSpringAxisSettled(pivotScreenZ, placement.screenZ, 0.002f, 0.015f) &&
+                isSpringAxisSettled(mountX, targetMountX, 0.002f, 0.015f) &&
+                isSpringAxisSettled(mountY, targetMountY, 0.002f, 0.015f) &&
+                isSpringAxisSettled(mountZ, targetMountZ, 0.002f, 0.015f) &&
+                isSpringAxisSettled(mountScale, targetScale, 0.002f, 0.015f) &&
+                stageQuatAngleRad(curMountRot, targetMountRot) <= 0.003f
+        if (alreadySettled) {
+            pivotX = SpringAxisState(placement.screenX, 0f)
+            pivotFloorY = SpringAxisState(placement.floorY, 0f)
+            pivotScreenZ = SpringAxisState(placement.screenZ, 0f)
+            mountX = SpringAxisState(targetMountX, 0f)
+            mountY = SpringAxisState(targetMountY, 0f)
+            mountZ = SpringAxisState(targetMountZ, 0f)
+            mountScale = SpringAxisState(targetScale, 0f)
+            curMountRot = targetMountRot
+            applyPivotTransform()
+            applyMountTransform(reportWidthToPresenter = true)
+            applySceneryAlpha(1f)
+            return
+        }
+
+        val currentPlacement =
+            placement.copy(
+                screenX = pivotX.value,
+                floorY = pivotFloorY.value,
+                screenZ = pivotScreenZ.value,
             )
-            delay(11L)
+        val durationSec =
+            if (isEnterGlide) STAGE_ENTER_DURATION_SEC
+            else resolveStageSeatTransitionDurationSec(currentPlacement, placement)
+        val kind = if (isEnterGlide) "enter" else "seat"
+
+        val startWorldPos = StageVec3(pivotX.value + mountX.value, pivotFloorY.value + mountY.value, pivotScreenZ.value + mountZ.value)
+        val targetWorldPos = StageVec3(placement.screenX, placement.screenY, placement.screenZ)
+        val startScale = mountScale.value
+        val rotStart = curMountRot.normalized()
+        var rotProgress = SpringAxisState(0f, 0f)
+        val startAlpha = sceneryVisibilityAlpha
+        var progressSpring = SpringAxisState(0f, 0f)
+
+        val startWallMs = SystemClock.elapsedRealtime()
+        Log.i(
+            SCENE_HOST_TAG,
+            String.format(
+                Locale.US,
+                "transition[%s] start from=(%.2f,%.2f,%.2f,s=%.2f) to=(%.2f,%.2f,%.2f,s=%.2f) dur=%dms",
+                kind,
+                startWorldPos.x,
+                startWorldPos.y,
+                startWorldPos.z,
+                startScale,
+                targetWorldPos.x,
+                targetWorldPos.y,
+                targetWorldPos.z,
+                targetScale,
+                (durationSec * 1000f).toInt(),
+            ),
+        )
+
+        var lastNanos = 0L
+        var frames = 0
+        var elapsedSec = 0f
+        var interrupted = true
+        val maxElapsedSec = durationSec * 1.75f
+        try {
+            while (!closed) {
+                val frameNanos = withFrameNanos { it }
+                val dtSec =
+                    if (lastNanos == 0L) {
+                        STAGE_SPRING_FIRST_FRAME_DT_SEC
+                    } else {
+                        ((frameNanos - lastNanos) * 1e-9).toFloat().coerceIn(0f, STAGE_SPRING_MAX_DT_SEC)
+                    }
+                lastNanos = frameNanos
+                frames++
+                elapsedSec += dtSec
+
+                pivotX = stepCriticallyDampedSpring(pivotX, placement.screenX, durationSec, dtSec)
+                pivotFloorY = stepCriticallyDampedSpring(pivotFloorY, placement.floorY, durationSec, dtSec)
+                pivotScreenZ = stepCriticallyDampedSpring(pivotScreenZ, placement.screenZ, durationSec, dtSec)
+
+                mountX = stepCriticallyDampedSpring(mountX, targetMountX, durationSec, dtSec)
+                mountY = stepCriticallyDampedSpring(mountY, targetMountY, durationSec, dtSec)
+                mountZ = stepCriticallyDampedSpring(mountZ, targetMountZ, durationSec, dtSec)
+                mountScale = stepCriticallyDampedSpring(mountScale, targetScale, durationSec, dtSec)
+
+                rotProgress = stepCriticallyDampedSpring(rotProgress, 1f, durationSec, dtSec)
+                curMountRot = slerpStageQuat(rotStart, targetMountRot, rotProgress.value.coerceIn(0f, 1f))
+
+                if (isEnterGlide) {
+                    progressSpring = stepCriticallyDampedSpring(progressSpring, 1f, durationSec, dtSec)
+                    val curveAlpha = computeEnterSceneryAlpha(progressSpring.value.coerceIn(0f, 1f))
+                    applySceneryAlpha(startAlpha + (1f - startAlpha) * curveAlpha)
+                }
+
+                applyPivotTransform()
+                applyMountTransform(reportWidthToPresenter = true)
+
+                val settled =
+                    elapsedSec >= maxElapsedSec ||
+                        (isSpringAxisSettled(pivotX, placement.screenX, 0.002f, 0.015f) &&
+                            isSpringAxisSettled(pivotFloorY, placement.floorY, 0.002f, 0.015f) &&
+                            isSpringAxisSettled(pivotScreenZ, placement.screenZ, 0.002f, 0.015f) &&
+                            isSpringAxisSettled(mountX, targetMountX, 0.002f, 0.015f) &&
+                            isSpringAxisSettled(mountY, targetMountY, 0.002f, 0.015f) &&
+                            isSpringAxisSettled(mountZ, targetMountZ, 0.002f, 0.015f) &&
+                            isSpringAxisSettled(mountScale, targetScale, 0.002f, 0.015f) &&
+                            stageQuatAngleRad(curMountRot, targetMountRot) <= 0.003f)
+                if (settled) {
+                    pivotX = SpringAxisState(placement.screenX, 0f)
+                    pivotFloorY = SpringAxisState(placement.floorY, 0f)
+                    pivotScreenZ = SpringAxisState(placement.screenZ, 0f)
+                    mountX = SpringAxisState(targetMountX, 0f)
+                    mountY = SpringAxisState(targetMountY, 0f)
+                    mountZ = SpringAxisState(targetMountZ, 0f)
+                    mountScale = SpringAxisState(targetScale, 0f)
+                    curMountRot = targetMountRot
+                    applyPivotTransform()
+                    applyMountTransform(reportWidthToPresenter = true)
+                    applySceneryAlpha(1f)
+                    hasCompletedInitialEnter = true
+                    interrupted = false
+                    break
+                }
+            }
+        } finally {
+            val endPos = StageVec3(pivotX.value + mountX.value, pivotFloorY.value + mountY.value, pivotScreenZ.value + mountZ.value)
+            Log.i(
+                SCENE_HOST_TAG,
+                String.format(
+                    Locale.US,
+                    "transition[%s] end ms=%d frames=%d pos=(%.2f,%.2f,%.2f) scale=%.2f alpha=%.2f interrupted=%s",
+                    kind,
+                    SystemClock.elapsedRealtime() - startWallMs,
+                    frames,
+                    endPos.x,
+                    endPos.y,
+                    endPos.z,
+                    mountScale.value,
+                    sceneryVisibilityAlpha,
+                    interrupted,
+                ),
+            )
+        }
+    }
+
+    /**
+     * Smoothly glides `mount` back to `windowAnchor`'s live pose (`0.56 s` critically damped spring
+     * on VSync) while fading theater scenery illumination `1 -> 0`. Returns `true` when landed cleanly
+     * at the window pose (ready for 0-pixel-jump `leave(bridge)`).
+     */
+    suspend fun glideExitToWindow(): Boolean {
+        if (closed) return false
+        hasCompletedInitialEnter = false
+
+        // Transfer any residual pivot velocity into mount velocity so exiting mid-seat-slide keeps
+        // world-space screen momentum 100% continuous while pivot stays anchored steady.
+        mountX = SpringAxisState(mountX.value, mountX.velocity + pivotX.velocity)
+        mountY = SpringAxisState(mountY.value, mountY.velocity + pivotFloorY.velocity)
+        mountZ = SpringAxisState(mountZ.value, mountZ.velocity + pivotScreenZ.velocity)
+        pivotX = SpringAxisState(pivotX.value, 0f)
+        pivotFloorY = SpringAxisState(pivotFloorY.value, 0f)
+        pivotScreenZ = SpringAxisState(pivotScreenZ.value, 0f)
+
+        val liveAnchor = resolveLiveWindowAnchor()
+        val targetWindowPose =
+            liveAnchor?.let { sampleEntityPoseInReference(it, windowVideoLocalOffset, currentOrigin) }
+                ?: fallbackWindowPoseInReference()
+        val targetMountX = targetWindowPose.position.x - pivotX.value
+        val targetMountY = targetWindowPose.position.y - pivotFloorY.value
+        val targetMountZ = targetWindowPose.position.z - pivotScreenZ.value
+        val targetMountRot = targetWindowPose.rotation.normalized()
+        val targetScale = 1f
+
+        val durationSec = STAGE_EXIT_DURATION_SEC
+        val startWorldPos = StageVec3(pivotX.value + mountX.value, pivotFloorY.value + mountY.value, pivotScreenZ.value + mountZ.value)
+        val startScale = mountScale.value
+        val rotStart = curMountRot.normalized()
+        var rotProgress = SpringAxisState(0f, 0f)
+        val startAlpha = sceneryVisibilityAlpha
+        var fadeProgress = SpringAxisState(0f, 0f)
+
+        val startWallMs = SystemClock.elapsedRealtime()
+        Log.i(
+            SCENE_HOST_TAG,
+            String.format(
+                Locale.US,
+                "transition[exit] start from=(%.2f,%.2f,%.2f,s=%.2f) to=(%.2f,%.2f,%.2f,s=1.00) dur=%dms",
+                startWorldPos.x,
+                startWorldPos.y,
+                startWorldPos.z,
+                startScale,
+                targetWindowPose.position.x,
+                targetWindowPose.position.y,
+                targetWindowPose.position.z,
+                (durationSec * 1000f).toInt(),
+            ),
+        )
+
+        var lastNanos = 0L
+        var frames = 0
+        var elapsedSec = 0f
+        var interrupted = true
+        // Cap cleanly below STAGE_EXIT_AWAIT_TIMEOUT_MS (950 ms) at ~99.94% spring convergence.
+        val maxElapsedSec = durationSec * 1.56f
+        try {
+            while (!closed) {
+                val frameNanos = withFrameNanos { it }
+                val dtSec =
+                    if (lastNanos == 0L) {
+                        STAGE_SPRING_FIRST_FRAME_DT_SEC
+                    } else {
+                        ((frameNanos - lastNanos) * 1e-9).toFloat().coerceIn(0f, STAGE_SPRING_MAX_DT_SEC)
+                    }
+                lastNanos = frameNanos
+                frames++
+                elapsedSec += dtSec
+
+                mountX = stepCriticallyDampedSpring(mountX, targetMountX, durationSec, dtSec)
+                mountY = stepCriticallyDampedSpring(mountY, targetMountY, durationSec, dtSec)
+                mountZ = stepCriticallyDampedSpring(mountZ, targetMountZ, durationSec, dtSec)
+                mountScale = stepCriticallyDampedSpring(mountScale, targetScale, durationSec, dtSec)
+                rotProgress = stepCriticallyDampedSpring(rotProgress, 1f, durationSec, dtSec)
+                curMountRot = slerpStageQuat(rotStart, targetMountRot, rotProgress.value.coerceIn(0f, 1f))
+
+                fadeProgress = stepCriticallyDampedSpring(fadeProgress, 1f, durationSec, dtSec)
+                applySceneryAlpha(startAlpha * computeExitSceneryAlpha(fadeProgress.value.coerceIn(0f, 1f)))
+                applyMountTransform(reportWidthToPresenter = true)
+
+                val settled =
+                    elapsedSec >= maxElapsedSec ||
+                        (isSpringAxisSettled(mountX, targetMountX, 0.004f, 0.03f) &&
+                            isSpringAxisSettled(mountY, targetMountY, 0.004f, 0.03f) &&
+                            isSpringAxisSettled(mountZ, targetMountZ, 0.004f, 0.03f) &&
+                            isSpringAxisSettled(mountScale, targetScale, 0.003f, 0.025f) &&
+                            stageQuatAngleRad(curMountRot, targetMountRot) <= 0.004f)
+                if (settled) {
+                    mountX = SpringAxisState(targetMountX, 0f)
+                    mountY = SpringAxisState(targetMountY, 0f)
+                    mountZ = SpringAxisState(targetMountZ, 0f)
+                    mountScale = SpringAxisState(targetScale, 0f)
+                    curMountRot = targetMountRot
+                    applySceneryAlpha(0f)
+                    applyMountTransform(reportWidthToPresenter = false)
+                    interrupted = false
+                    return true
+                }
+            }
+            return false
+        } finally {
+            val endPos = StageVec3(pivotX.value + mountX.value, pivotFloorY.value + mountY.value, pivotScreenZ.value + mountZ.value)
+            Log.i(
+                SCENE_HOST_TAG,
+                String.format(
+                    Locale.US,
+                    "transition[exit] end ms=%d frames=%d pos=(%.2f,%.2f,%.2f) scale=%.2f alpha=%.2f interrupted=%s",
+                    SystemClock.elapsedRealtime() - startWallMs,
+                    frames,
+                    endPos.x,
+                    endPos.y,
+                    endPos.z,
+                    mountScale.value,
+                    sceneryVisibilityAlpha,
+                    interrupted,
+                ),
+            )
         }
     }
 
@@ -616,14 +1020,25 @@ internal class StageVideoBridge(
         ) {
             return false
         }
+        val expectedCenter =
+            StageVec3(
+                pivotX.value + mountX.value,
+                pivotFloorY.value + mountY.value,
+                pivotScreenZ.value + mountZ.value,
+            )
+        val localHalfW = meshWidth * 0.5f
+        val localHalfH = meshWidth * (placement.screenHeight / placement.screenWidth) * 0.5f
+        val curScale = mountScale.value.coerceAtLeast(0.05f)
+        val expectedCorner =
+            expectedCenter + curMountRot.normalized().rotate(StageVec3(localHalfW * curScale, localHalfH * curScale, 0f))
+
         val center = video.convertPositionTo(Vector3(0f, 0f, 0f), root)
-        val halfHeight = meshWidth * placement.screenHeight / placement.screenWidth * 0.5f
-        val corner = video.convertPositionTo(Vector3(meshWidth * 0.5f, halfHeight, 0f), root)
-        return abs(center.x) < 0.05f &&
-            abs(center.y - placement.screenY) < 0.05f &&
-            abs(center.z - placement.screenZ) < 0.05f &&
-            abs(corner.x - placement.screenWidth * 0.5f) < 0.05f &&
-            abs(corner.y - placement.screenY - placement.screenHeight * 0.5f) < 0.05f
+        val corner = video.convertPositionTo(Vector3(localHalfW, localHalfH, 0f), root)
+        val cornerErr = StageVec3(corner.x, corner.y, corner.z).distanceTo(expectedCorner)
+        return abs(center.x - expectedCenter.x) < 0.08f &&
+            abs(center.y - expectedCenter.y) < 0.08f &&
+            abs(center.z - expectedCenter.z) < 0.08f &&
+            cornerErr < 0.12f
     }
 
     fun placeCaptions(panel: Entity, scale: Float, zMeters: Float): Boolean {
@@ -647,17 +1062,21 @@ internal class StageVideoBridge(
         return panel.valid && panel.getParent() === root && panel.scene === root.scene
     }
 
-    private fun restore(panel: Entity, parent: Entity) {
+    private fun restore(panel: Entity, parent: Entity, keepVisible: Boolean) {
         if (!panel.valid || panel.getParent()?.let { it !== mount && it !== parent } == true) return
-        panel.enabled = false
+        if (!keepVisible) panel.enabled = false
         val restored = runCatching { parent.valid && panel.setParent(parent) }.getOrDefault(false)
-        if (!restored) {
-            runCatching { window.addEntity(panel) }
-                .onFailure { Log.w(SCENE_HOST_TAG, "Window entity restore failed", it) }
+        if (restored) {
+            if (keepVisible) panel.enabled = true
+        } else {
+            runCatching {
+                window.addEntity(panel)
+                if (keepVisible) panel.enabled = true
+            }.onFailure { Log.w(SCENE_HOST_TAG, "Window entity restore failed", it) }
         }
     }
 
-    fun close() {
+    fun close(keepPanelsVisible: Boolean = false) {
         if (closed) return
         closed = true
         // Never recursively destroy borrowed video/vignette entities during Stage/Screen teardown races.
@@ -666,7 +1085,7 @@ internal class StageVideoBridge(
         }
         mount?.let { anchor ->
             for ((panel, parent) in originalParents) {
-                runCatching { restore(panel, parent) }
+                runCatching { restore(panel, parent, keepVisible = keepPanelsVisible) }
                     .onFailure { Log.w(SCENE_HOST_TAG, "Window entity restore failed", it) }
             }
             runCatching { anchor.removeFromParent() }
@@ -716,44 +1135,90 @@ internal object CinemaSceneHost {
 
     private var stage by mutableStateOf<StageHostHandle?>(null)
     private var activePresentation by mutableStateOf<ActivePresentation?>(null)
-    private var borrowing: StageVideoBridge? = null
+    private var transitionStateTick by mutableIntStateOf(0)
     private var captionFallback by mutableStateOf<StageVideoBridge?>(null)
     private var danmakuFallback by mutableStateOf<StageVideoBridge?>(null)
+    private val coordinator =
+        StageTransitionCoordinator<Session, StageVideoBridge>(
+            onStateChanged = { transitionStateTick++ },
+        )
     internal var recenterSeq by mutableIntStateOf(0)
         private set
+
+    val isExiting: Boolean
+        get() {
+            transitionStateTick
+            return coordinator.isExiting
+        }
 
     internal fun notifyRecenter(container: String) {
         recenterSeq += 1
         Log.i(SCENE_HOST_TAG, "onRecenter container=$container seq=$recenterSeq active=${activePresentation != null}")
     }
 
-    fun isAwaitingStageScene(a: Session?): Boolean =
-        a?.resolvedScene?.ownsScreenGeometry == true && stage != null
+    fun isAwaitingStageScene(a: Session?): Boolean {
+        transitionStateTick
+        return a?.resolvedScene?.ownsScreenGeometry == true && stage != null
+    }
 
     /**
-     * Suppresses near-window captions whenever a Stage-owning scene is mounting or mounted,
-     * falling back automatically to the window ONLY if Stage `AttachmentPanel` attachment fails.
+     * Returns `true` whenever [a] is entering, presenting, OR smoothly gliding out of a Stage
+     * theater so `Screen.kt` keeps `videoEntity` and `CinemaSceneHost.Present` alive without
+     * rebuilding surfaces until the Exit Glide lands cleanly in `WindowContainer`.
+     */
+    fun isHoldingStage(a: Session?): Boolean {
+        transitionStateTick
+        return coordinator.isHoldingStage(
+            session = a,
+            hasStageHandle = stage != null,
+            wantsStageScene = a?.resolvedScene?.ownsScreenGeometry == true,
+        )
+    }
+
+    /**
+     * Suspends until any active/pending Exit Glide returns `videoEntity` to `WindowContainer`
+     * (returns immediately in 0 ms if no Stage theater is active).
+     */
+    suspend fun awaitExitComplete(timeoutMs: Long = STAGE_EXIT_AWAIT_TIMEOUT_MS): Boolean {
+        val settled = coordinator.awaitExitComplete(timeoutMs)
+        if (!settled) {
+            Log.w(SCENE_HOST_TAG, "awaitExitComplete timed out after ${timeoutMs}ms; forcing bridge release")
+            val stale = coordinator.exitingBridge ?: coordinator.activeBridge ?: coordinator.borrowing
+            if (stale != null) leave(stale, keepPanelsVisible = true)
+        }
+        return settled
+    }
+
+    /**
+     * Suppresses near-window captions whenever a Stage-owning scene is mounting, mounted, or
+     * gliding back to the window, falling back automatically ONLY if Stage `AttachmentPanel` fails.
      */
     fun useWindowCaptions(a: Session): Boolean =
-        !isAwaitingStageScene(a) ||
+        !isHoldingStage(a) ||
             (captionFallback != null && activePresentation?.bridge === captionFallback)
 
     fun useWindowDanmaku(a: Session): Boolean =
-        !isAwaitingStageScene(a) ||
+        !isHoldingStage(a) ||
             (danmakuFallback != null && activePresentation?.bridge === danmakuFallback)
 
     @Composable
     fun rememberStageHost(stageBackdropReady: Boolean): (SpatialViewContent, Entity, Entity) -> Unit {
         var host by remember { mutableStateOf<StageHostHandle?>(null) }
         val ready = host
-        if (ready != null && stageBackdropReady && CinemaEnvironmentState.target.mode != CinemaEnvMode.PASSTHROUGH) {
+        transitionStateTick
+        val keepAlive =
+            coordinator.shouldKeepStageHost(
+                stageBackdropReady = stageBackdropReady,
+                targetMode = CinemaEnvironmentState.target.mode,
+            )
+        if (ready != null && keepAlive) {
             val recenter = LocalSpatialContainerRecenterManager.current
             DisposableEffect(ready, recenter) {
                 stage = ready
                 val listener =
                     object : SpatialContainerRecenterListener {
                         override fun onRecenter() {
-                            if (activePresentation?.bridge?.stage === ready || borrowing?.stage === ready) {
+                            if (activePresentation?.bridge?.stage === ready || coordinator.borrowing?.stage === ready) {
                                 notifyRecenter("stage")
                             }
                         }
@@ -762,19 +1227,23 @@ internal object CinemaSceneHost {
                 onDispose {
                     recenter.unregister(listener)
                     if (stage === ready) stage = null
-                    borrowing?.takeIf { it.stage === ready }?.let { leave(it) }
+                    val live =
+                        coordinator.exitingBridge?.takeIf { it.stage === ready }
+                            ?: coordinator.activeBridge?.takeIf { it.stage === ready }
+                            ?: coordinator.borrowing?.takeIf { it.stage === ready }
+                    live?.let { leave(it) }
                 }
             }
         }
         return remember { { content, curtain, seal -> host = StageHostHandle(content, curtain, seal) } }
     }
 
-    private fun leave(bridge: StageVideoBridge) {
-        if (borrowing === bridge) borrowing = null
+    private fun leave(bridge: StageVideoBridge, keepPanelsVisible: Boolean = false) {
         if (activePresentation?.bridge === bridge) activePresentation = null
         if (captionFallback === bridge) captionFallback = null
         if (danmakuFallback === bridge) danmakuFallback = null
-        bridge.close()
+        coordinator.releaseBridge(bridge)
+        bridge.close(keepPanelsVisible = keepPanelsVisible)
     }
 
     @Composable
@@ -791,41 +1260,69 @@ internal object CinemaSceneHost {
         aiStereo: Boolean,
     ) {
         val host = stage ?: return
-        if (!resolvedScene.ownsScreenGeometry || width <= 0f || height <= 0f) return
-        val presenter =
-            remember(resolvedScene.sceneId, resolvedScene.plugin) {
-                val plugin = resolvedScene.plugin
-                if (plugin is DeclarativeGlbScenePlugin) {
-                    GlbStageScenePresenter(
-                        manifest = plugin.manifest,
-                        modelSource = plugin.modelSource,
-                        lightingOverrideProvider = { session.directorLightingOverride },
-                    )
+        if (width <= 0f || height <= 0f) return
+        val wantsStage = resolvedScene.ownsScreenGeometry
+        val requestedPresenter =
+            remember(resolvedScene.sceneId, resolvedScene.plugin, wantsStage) {
+                if (!wantsStage) {
+                    null
                 } else {
-                    plugin.createStagePresenter()
+                    val plugin = resolvedScene.plugin
+                    if (plugin is DeclarativeGlbScenePlugin) {
+                        GlbStageScenePresenter(
+                            manifest = plugin.manifest,
+                            modelSource = plugin.modelSource,
+                            lightingOverrideProvider = { session.directorLightingOverride },
+                        )
+                    } else {
+                        plugin.createStagePresenter()
+                    }
                 }
-            } ?: return
+            }
+        var lastPresenter by remember(host, window, video, vignette) { mutableStateOf<StageScenePresenter?>(null) }
+        if (requestedPresenter != null && lastPresenter !== requestedPresenter) {
+            lastPresenter = requestedPresenter
+        }
+        val presenter = requestedPresenter ?: lastPresenter ?: return
+
         val context = LocalContext.current
-        val sceneTitle = resolvedScene.plugin.metadata.title
-        val dynamicLighting = resolvedScene.dynamicLightingActive
+        var lastSceneTitle by remember(host, window, video, vignette) { mutableStateOf(resolvedScene.plugin.metadata.title) }
+        if (wantsStage) lastSceneTitle = resolvedScene.plugin.metadata.title
+        val sceneTitle = lastSceneTitle
+
+        var lastDynamicLighting by remember(host, window, video, vignette) { mutableStateOf(resolvedScene.dynamicLightingActive) }
+        if (wantsStage && lastDynamicLighting != resolvedScene.dynamicLightingActive) {
+            lastDynamicLighting = resolvedScene.dynamicLightingActive
+        }
+        val dynamicLighting = if (wantsStage) resolvedScene.dynamicLightingActive else lastDynamicLighting
+
         // Key StageVideoBridge on (host, window, video, vignette) — NOT presenter — so switching
-        // between two 3D Stage theaters (including Director cues) keeps videoEntity mounted in Stage
-        // with zero black screen, zero audio interruption, and zero StageOrigin reset!
+        // between two 3D Stage theaters (including Director cues) or gliding smoothly out to the
+        // near window keeps videoEntity alive with zero black flash and zero audio interruption!
         val bridge =
             remember(host, window, video, vignette) {
                 StageVideoBridge(host, window, video, vignette, presenter)
             }
-        val layout by
-            rememberUpdatedState(
+        var lastValidLayout by remember(bridge) { mutableStateOf<Layout?>(null) }
+        val currentLayout =
+            if (wantsStage) {
                 Layout(
                     placement = presenter.computePlacement(resolvedScene.params, width / height),
                     meshWidth = width,
                     cropTop = cropTop,
                     cropBottom = cropBottom,
-                )
-            )
-        val latestParams by rememberUpdatedState(resolvedScene.params)
-        val latestSceneId by rememberUpdatedState(resolvedScene.sceneId)
+                ).also { lastValidLayout = it }
+            } else {
+                lastValidLayout ?: return
+            }
+        val layout by rememberUpdatedState(currentLayout)
+        val latestWantsStage by rememberUpdatedState(wantsStage)
+        var lastValidParams by remember(bridge) { mutableStateOf(resolvedScene.params) }
+        if (wantsStage) lastValidParams = resolvedScene.params
+        val latestParams by rememberUpdatedState(lastValidParams)
+        var lastValidSceneId by remember(bridge) { mutableStateOf(resolvedScene.sceneId) }
+        if (wantsStage) lastValidSceneId = resolvedScene.sceneId
+        val latestSceneId by rememberUpdatedState(lastValidSceneId)
         val windowRecenter = LocalSpatialContainerRecenterManager.current
 
         DisposableEffect(bridge) { onDispose { leave(bridge) } }
@@ -845,26 +1342,38 @@ internal object CinemaSceneHost {
 
         LaunchedEffect(bridge) {
             try {
-                if (stage !== host || !session.resolvedScene.ownsScreenGeometry) return@LaunchedEffect
+                if (stage !== host || !latestWantsStage) return@LaunchedEffect
                 val initial = layout
-                borrowing = bridge
+                coordinator.beginBorrow(bridge)
                 val origin = bridge.sampleEntryOrigin(fallbackOrigin = session.stageOrigin).also { session.stageOrigin = it }
-                bridge.enter(initial.placement, initial.meshWidth, origin)
+                bridge.enter(initial.placement, initial.meshWidth, origin, animateEnter = true)
                 for (attempt in 0..6) {
-                    if (borrowing !== bridge) return@LaunchedEffect
+                    if (coordinator.borrowing !== bridge) return@LaunchedEffect
                     if (bridge.isAttached(initial.placement, initial.meshWidth)) break
                     check(attempt < 6) { "Stage did not receive video at the requested size" }
                     delay(16L)
                 }
                 bridge.reveal()
-                snapshotFlow { layout }.collectLatest { next ->
-                    activePresentation = ActivePresentation(latestSceneId, bridge, session, next)
-                    bridge.moveTo(next.placement, next.meshWidth)
+                coordinator.markActive(bridge, session)
+                activePresentation = ActivePresentation(latestSceneId, bridge, session, initial)
+                snapshotFlow { Pair(latestWantsStage, layout) }.collectLatest { (want, next) ->
+                    if (want) {
+                        coordinator.cancelExit(bridge)
+                        coordinator.markActive(bridge, session)
+                        activePresentation = ActivePresentation(latestSceneId, bridge, session, next)
+                        bridge.glideTo(next.placement, next.meshWidth)
+                    } else {
+                        coordinator.markExiting(bridge, session)
+                        val landed = bridge.glideExitToWindow()
+                        if (landed) {
+                            leave(bridge, keepPanelsVisible = true)
+                        }
+                    }
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Exception) {
-                Log.w(SCENE_HOST_TAG, "Stage scene setup failed for ${resolvedScene.sceneId}", error)
+                Log.w(SCENE_HOST_TAG, "Stage scene setup failed for $latestSceneId", error)
                 leave(bridge)
                 session.sceneSceneryUnavailable = true
                 Toast.makeText(context, "无法打开${sceneTitle}，已恢复普通银幕", Toast.LENGTH_SHORT).show()
@@ -881,7 +1390,7 @@ internal object CinemaSceneHost {
             for (delayMs in STAGE_RECENTER_CONVERGENCE_DELAYS_MS) {
                 val waitMs = delayMs - (SystemClock.elapsedRealtime() - burstStartMs)
                 if (waitMs > 0L) delay(waitMs)
-                if (activePresentation?.bridge !== bridge) return@LaunchedEffect
+                if (activePresentation?.bridge !== bridge || coordinator.exitingBridge === bridge) return@LaunchedEffect
                 val obs =
                     bridge.sampleWindowAlignedOrigin(
                         sampleHmdSeatDistance = true,
@@ -908,6 +1417,7 @@ internal object CinemaSceneHost {
             while (true) {
                 delay(STAGE_WINDOW_SYNC_INTERVAL_MS)
                 if (activePresentation?.bridge !== bridge) break
+                if (coordinator.exitingBridge === bridge) continue
                 val obs =
                     bridge.sampleWindowAlignedOrigin(
                         sampleHmdSeatDistance = false,
@@ -941,7 +1451,7 @@ internal object CinemaSceneHost {
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Exception) {
-                Log.w(SCENE_HOST_TAG, "Stage scenery/lighting failed for ${resolvedScene.sceneId}", error)
+                Log.w(SCENE_HOST_TAG, "Stage scenery/lighting failed for $latestSceneId", error)
                 if (dynamicLighting) {
                     session.sceneDynamicLightUnavailable = true
                     session.flashShortcutHud("已恢复静态光影")
@@ -959,6 +1469,8 @@ internal object CinemaSceneHost {
      */
     @Composable
     fun stageGestureModifier(): Modifier {
+        transitionStateTick
+        if (coordinator.isExiting) return Modifier
         val current = activePresentation ?: return Modifier
         val context = LocalContext.current
         val density = LocalDensity.current.density
@@ -1002,6 +1514,8 @@ internal object CinemaSceneHost {
      */
     @Composable
     fun stageOverlayPanel(): StageOverlayPanel? {
+        transitionStateTick
+        if (coordinator.isExiting) return null
         val current = activePresentation ?: return null
         val (_, bridge, a, layout) = current
         val dm = resolveDanmakuOverlayPosition(a.supportsSpatialDanmaku, a.p)

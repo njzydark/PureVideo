@@ -63,12 +63,15 @@ internal class GrandCinemaSurfaces : AutoCloseable {
     private val resources = mutableListOf<Resource>()
     private val floorLights = ArrayList<UnlitMaterial>()
     private val ceilingLights = ArrayList<UnlitMaterial>()
+    private val backingEntities = ArrayList<Entity>()
     private var strips: Entity? = null
     private var ceilingBacking: Entity? = null
     private var ceilingStrips: Entity? = null
     private var mountedCeilingY: Float = 0f
     private var mountedFloorY: Float = 0f
     private var previousDiffused: GrandCinemaRoomLight? = null
+    private var lastRawLight: GrandCinemaRoomLight? = null
+    private var visibilityAlpha: Float = 1f
 
     private fun <T : Resource> own(resource: T): T {
         resources.add(resource)
@@ -148,6 +151,9 @@ internal class GrandCinemaSurfaces : AutoCloseable {
                     )
                 }
                 check(root.addChild(child)) { "Cannot attach cinema room surface" }
+                if (strip == null) {
+                    backingEntities.add(child)
+                }
             } catch (error: Exception) {
                 runCatching { child.destroy() }
                 throw error
@@ -194,22 +200,44 @@ internal class GrandCinemaSurfaces : AutoCloseable {
         ceilingStrips?.surfaceTransform?.setPosition(Vector3(0f, deltaY, 0f))
     }
 
+    fun setVisibilityAlpha(alpha: Float) {
+        val clamped = if (alpha.isFinite()) alpha.coerceIn(0f, 1f) else 1f
+        val changed = kotlin.math.abs(clamped - visibilityAlpha) > 1e-4f
+        visibilityAlpha = clamped
+        val show = clamped > 0.005f
+        strips?.takeIf { it.valid }?.enabled = show
+        for (entity in backingEntities) {
+            if (entity.valid) entity.enabled = show
+        }
+        if (changed) {
+            lastRawLight?.let { applyLight(it, force = true) }
+        }
+    }
+
     fun setLight(light: GrandCinemaRoomLight) {
+        applyLight(light, force = false)
+    }
+
+    private fun applyLight(light: GrandCinemaRoomLight, force: Boolean) {
+        lastRawLight = light
         val diffused =
             GrandCinemaRoomLight(
                 ceiling = diffuseHorizontalZones(light.ceiling),
                 floor = diffuseHorizontalZones(light.floor),
             )
+        val alpha = visibilityAlpha
+        val ceilGain = CINEMA_CEILING_LIGHT_GAIN * alpha
+        val floorGain = CINEMA_FLOOR_LIGHT_GAIN * alpha
         fun update(materials: List<UnlitMaterial>, next: List<Rgb>, last: List<Rgb>?, gain: Float) {
             for (i in materials.indices) {
                 val c = next[i]
-                if (c != last?.get(i)) {
+                if (force || c != last?.get(i)) {
                     materials[i].setBaseColor(linearRgbToUnlitColor4(c, gain))
                 }
             }
         }
-        update(ceilingLights, diffused.ceiling, previousDiffused?.ceiling, CINEMA_CEILING_LIGHT_GAIN)
-        update(floorLights, diffused.floor, previousDiffused?.floor, CINEMA_FLOOR_LIGHT_GAIN)
+        update(ceilingLights, diffused.ceiling, previousDiffused?.ceiling, ceilGain)
+        update(floorLights, diffused.floor, previousDiffused?.floor, floorGain)
         previousDiffused = diffused
     }
 
@@ -218,6 +246,9 @@ internal class GrandCinemaSurfaces : AutoCloseable {
         ceilingBacking = null
         ceilingStrips = null
         previousDiffused = null
+        lastRawLight = null
+        visibilityAlpha = 1f
+        backingEntities.clear()
         floorLights.clear()
         ceilingLights.clear()
         // Release materials before their textures even on partial/failed mount.

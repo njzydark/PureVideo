@@ -457,8 +457,16 @@ fun Screen(
     val glowActive = !p.native && p.glowEnabled && p.glow > 0.01f
     val envTintActive = !p.native && !p.pureBlack && p.envDim > 0.01f && p.envTint
     val aiStereoActive = !isMvc3d && !p.native && p.mode == "2D" && p.aiStereoEnabled
-    val sceneOwnsScreenGeometry = resolvedScene?.ownsScreenGeometry == true && stageSceneSession != null
-    val sceneDynamicLightingActive = sceneOwnsScreenGeometry && resolvedScene?.dynamicLightingActive == true
+    val holdingStageScene = CinemaSceneHost.isHoldingStage(stageSceneSession)
+    val sceneOwnsScreenGeometry =
+        (resolvedScene?.ownsScreenGeometry == true || holdingStageScene) && stageSceneSession != null
+    var lastStageDynamicLighting by remember(stageSceneSession) { mutableStateOf(false) }
+    if (resolvedScene?.ownsScreenGeometry == true) {
+        lastStageDynamicLighting = resolvedScene.dynamicLightingActive
+    }
+    val sceneDynamicLightingActive =
+        sceneOwnsScreenGeometry &&
+            (if (resolvedScene?.ownsScreenGeometry == true) resolvedScene.dynamicLightingActive else lastStageDynamicLighting)
     val frameStyle = resolveEffectiveScreenFrameStyle(p, sceneOwnsScreenGeometry)
     val featherActive = frameStyle.featherActive
     val wants2dAutoCropScan =
@@ -1429,7 +1437,7 @@ fun Screen(
                 )
 
                 val window = videoWindow
-                if (!CinemaSceneHost.isAwaitingStageScene(stageSceneSession)) {
+                if (!CinemaSceneHost.isHoldingStage(stageSceneSession)) {
                     LaunchedEffect(videoEntity) {
                         videoEntity.enabled = true
                         vignetteEntity?.enabled = true

@@ -1638,7 +1638,7 @@ fun CinemaEnvironmentStage() {
     val texOptHolder = remember { arrayOfNulls<TextureCreateOption>(1) }
 
     val sealPureBlack = shouldSealPureBlackVoidDome(active, dim, pureBlackBlend, sweepProgress)
-    val attachSceneHost = CinemaSceneHost.rememberStageHost(sealPureBlack)
+    val attachSceneHost = CinemaSceneHost.rememberStageHost(sealPureBlack || CinemaSceneHost.isExiting)
     val stageOverlay = CinemaSceneHost.stageOverlayPanel()
     AttachKeyboardShortcutWindowBridge()
 
@@ -2345,6 +2345,7 @@ fun CinemaEnvironmentStageController() {
                             perceptualBlackFade = false,
                         )
                     }
+                    CinemaSceneHost.awaitExitComplete(timeoutMs = 950L)
                     CinemaEnvironmentState.clear()
                     closeAllCinemaStagesAndVerifySharedSpace()
                 }

@@ -127,6 +127,9 @@ class GlbStageScenePresenter(
 
     @Volatile private var activeRig: MountedRig? = null
     @Volatile private var activeFallback: StageScenePresenter? = null
+    @Volatile private var visibilityAlpha: Float = 1f
+    @Volatile private var mountedDynamicMode: Boolean = false
+    @Volatile private var lastDynamicLight: GrandCinemaRoomLight = GrandCinemaLightFilter.idle
 
     override fun computePlacement(params: Map<String, String>, videoAspect: Float): StageScreenPlacement {
         val seat = manifest.resolveSeat(params)
@@ -148,6 +151,7 @@ class GlbStageScenePresenter(
             if (fallbackFactory == null) throw err
             Log.w(GLB_PRESENTER_TAG, "GLB mount failed for ${manifest.id}; engaging procedural fallback", err)
             val fallback = fallbackFactory()
+            fallback.setSceneryVisibilityAlpha(visibilityAlpha)
             activeFallback = fallback
             val fbHandle = fallback.mountScenery(sceneryParent, placement, params, dynamicLighting)
             AutoCloseable {
@@ -172,10 +176,10 @@ class GlbStageScenePresenter(
                     // canonical (0, 0, 0) in pivot space (screen center-bottom floor datum, z = 0).
                     val hallRoot = Entity()
                     hallRoot.components[TransformComponent::class.java]
-                        ?.setPosition(Vector3(0f, placement.floorY, placement.screenZ))
+                        ?.setPosition(Vector3(placement.screenX, placement.floorY, placement.screenZ))
                     check(sceneryParent.addChild(hallRoot)) { "Cannot attach GLB hallRoot to sceneryParent" }
 
-                    loadedRoot.enabled = true
+                    loadedRoot.enabled = visibilityAlpha > 0.005f
                     loadedRoot.components[TransformComponent::class.java]
                         ?.setPosition(Vector3(0f, 0f, 0f))
                     // Suppress external passthrough room IBL (e.g. sunlit living room in StageStyle.Mixed)
@@ -240,8 +244,10 @@ class GlbStageScenePresenter(
                     }
 
                     val built = MountedRig(loadedRoot, pointLights, emissives)
-                    if (dynamicLighting && manifest.lighting.supportsDynamic) {
-                        applyDynamicLightOnMain(built, GrandCinemaLightFilter.idle)
+                    mountedDynamicMode = dynamicLighting && manifest.lighting.supportsDynamic
+                    lastDynamicLight = GrandCinemaLightFilter.idle
+                    if (mountedDynamicMode) {
+                        applyDynamicLightOnMain(built, lastDynamicLight)
                     } else {
                         applyStaticLightOnMain(built)
                     }
@@ -273,6 +279,26 @@ class GlbStageScenePresenter(
         activeFallback?.onScreenWidthChanged(screenWidthMeters)
     }
 
+    override fun setSceneryVisibilityAlpha(alpha: Float) {
+        val clamped = if (alpha.isFinite()) alpha.coerceIn(0f, 1f) else 1f
+        val changed = kotlin.math.abs(clamped - visibilityAlpha) > 1e-4f
+        visibilityAlpha = clamped
+        activeFallback?.setSceneryVisibilityAlpha(clamped)
+        val rig = activeRig
+        if (rig != null && changed) {
+            runCatching {
+                if (rig.modelRoot.valid) {
+                    rig.modelRoot.enabled = clamped > 0.005f
+                }
+                if (mountedDynamicMode) {
+                    applyDynamicLightOnMain(rig, lastDynamicLight)
+                } else {
+                    applyStaticLightOnMain(rig)
+                }
+            }
+        }
+    }
+
     override suspend fun runDynamicLightingLoop(
         ambientFieldProvider: () -> AmbientField,
         isPlayingProvider: () -> Boolean,
@@ -288,6 +314,7 @@ class GlbStageScenePresenter(
         val filter = GrandCinemaLightFilter(ambientFieldProvider(), aiStereoActive)
         var lastOverride: SceneLightingRuntimeOverride? = lightingOverrideProvider()
         var lastLight = GrandCinemaLightFilter.idle
+        lastDynamicLight = lastLight
         activeRig?.let { rig ->
             withContext(Dispatchers.Main) { applyDynamicLightOnMain(rig, lastLight) }
         }
@@ -301,7 +328,10 @@ class GlbStageScenePresenter(
             val overrideNow = lightingOverrideProvider()
             val overrideChanged = overrideNow != lastOverride
             if (next != null || overrideChanged) {
-                if (next != null) lastLight = next
+                if (next != null) {
+                    lastLight = next
+                    lastDynamicLight = next
+                }
                 lastOverride = overrideNow
                 val rig = activeRig
                 if (rig != null) {
@@ -332,7 +362,12 @@ class GlbStageScenePresenter(
     }
 
     private fun applyStaticLightOnMain(rig: MountedRig) {
-        val (gain, overrideTint) = effectiveLightingScaleAndTint()
+        val alpha = visibilityAlpha
+        val (rawGain, overrideTint) = effectiveLightingScaleAndTint()
+        val gain = rawGain * alpha
+        if (rig.modelRoot.valid) {
+            rig.modelRoot.enabled = alpha > 0.005f
+        }
         for (pl in rig.pointLights) {
             if (!pl.entity.valid) continue
             val c = pl.staticTint.multiply(overrideTint)
@@ -348,7 +383,12 @@ class GlbStageScenePresenter(
     }
 
     private fun applyDynamicLightOnMain(rig: MountedRig, roomLight: GrandCinemaRoomLight) {
-        val (gain, overrideTint) = effectiveLightingScaleAndTint()
+        val alpha = visibilityAlpha
+        val (rawGain, overrideTint) = effectiveLightingScaleAndTint()
+        val gain = rawGain * alpha
+        if (rig.modelRoot.valid) {
+            rig.modelRoot.enabled = alpha > 0.005f
+        }
         for (pl in rig.pointLights) {
             if (!pl.entity.valid) continue
             if (pl.spec.zone.equals("accent", ignoreCase = true)) {

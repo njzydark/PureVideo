@@ -4688,7 +4688,7 @@ fun Cinema(l: Library, t: PlaybackTarget) {
             allow2dAutoCrop = true,
             aiStereoSeekEpoch = a.aiStereoSeekEpoch,
             resolvedScene = activeScene,
-            stageSceneSession = a.takeIf { activeScene.ownsScreenGeometry },
+            stageSceneSession = a.takeIf { activeScene.ownsScreenGeometry || CinemaSceneHost.isHoldingStage(a) },
             onDetectedBars = { leftF, topF, rightF, botF ->
                 if (isAutoCropEnabledForMode(a.p, a.isMvc3d) && a.p.aspect == 0) {
                     if (

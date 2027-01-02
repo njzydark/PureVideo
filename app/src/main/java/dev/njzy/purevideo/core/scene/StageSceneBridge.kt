@@ -196,6 +196,7 @@ data class StageScreenPlacement(
     val floorY: Float,
     val ceilingY: Float,
     val domeRadius: Float = 20f,
+    val screenX: Float = 0f,
 )
 
 /**
@@ -270,12 +271,19 @@ interface StageScenePresenter {
     fun computePlacement(params: Map<String, String>, videoAspect: Float): StageScreenPlacement
 
     fun transitionDurationMs(from: StageScreenPlacement, to: StageScreenPlacement): Long =
-        if (abs(to.screenZ - from.screenZ) > 3f) 440L else 340L
+        (resolveStageSeatTransitionDurationSec(from, to) * 1000f).toLong()
 
     fun transitionProgress(elapsedMs: Long, durationMs: Long): Float {
         val t = (elapsedMs.toFloat() / durationMs.coerceAtLeast(1L)).coerceIn(0f, 1f)
         return t * t * (3f - 2f * t)
     }
+
+    /**
+     * Smoothly scales theater scenery illumination (`0f..1f`) during enter/exit spatial glides so
+     * floor/ceiling bounce and 3D `.glb` lights bloom on entry and extinguish on exit without
+     * rebuilding meshes or causing black flashes.
+     */
+    fun setSceneryVisibilityAlpha(alpha: Float) {}
 
     /**
      * Builds scenery under [sceneryParent] (off-screen child of pivot) and returns a handle that
