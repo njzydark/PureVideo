@@ -72,7 +72,7 @@ class GrandCinemaLightTest {
             val gray = i / 20f
             val result = light { _, _ -> Rgb(gray, gray, gray) }
             val c = result.floor.first()
-            assertEquals(List(6) { c }, result.floor)
+            assertEquals(List(ROOM_ZONES) { c }, result.floor)
             assertEquals(result.ceiling, result.floor)
             assertEquals(c.r, c.g, 1e-6f)
             assertEquals(c.r, c.b, 1e-6f)
@@ -141,5 +141,30 @@ class GrandCinemaLightTest {
             GrandCinemaRoomLight.uniform(Rgb()),
             roomLight(extractAmbientFieldFromRgba(bytes, width, height)),
         )
+    }
+
+    @Test
+    fun twelveZonesAndSideWallBounceGiveHighContrastLocalSeparation() {
+        assertEquals(12, ROOM_ZONES)
+        // Bright white vertical stroke on left third (like Apple Vision Pro "D") inside active frame, right side dark
+        val dStroke =
+            light { x, _ ->
+                when {
+                    x in 4..7 -> white
+                    x == 0 || x == AmbientField.GRID_W - 1 -> Rgb(0.04f, 0.04f, 0.04f) // active frame bounds (not pillarboxed)
+                    else -> Rgb()
+                }
+            }
+        assertTrue(dStroke.floor[2].r > 0.35f)
+        assertTrue(dStroke.floor[3].r > 0.35f)
+        assertEquals(Rgb(), dStroke.floor[1])
+        assertEquals(Rgb(), dStroke.floor[8])
+
+        // Outer edge light illuminates only the matching minimalist matte side wall at restrained gain
+        val leftEdge = light { x, _ -> if (x in 0..3) white else Rgb() }
+        val leftWall = sideWallBounce(leftEdge, rightSide = false)
+        val rightWall = sideWallBounce(leftEdge, rightSide = true)
+        assertTrue(leftWall.r in 0.05f..0.15f)
+        assertEquals(Rgb(), rightWall)
     }
 }

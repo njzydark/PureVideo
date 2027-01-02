@@ -6,6 +6,8 @@ internal const val CINEMA_FRAME_WIDTH = 14f
 internal const val CINEMA_FRAME_HEIGHT = CINEMA_FRAME_WIDTH / 2.39f
 internal const val CINEMA_CLEARANCE = 0.6f
 internal const val CINEMA_DOME_RADIUS = 20f
+/** Minimalist architectural box half-width framing the 14 m screen with crisp perspective creases. */
+internal const val CINEMA_BOX_HALF_WIDTH = 8.2f
 
 internal enum class GrandCinemaSeat(
     val paramValue: String,
@@ -47,6 +49,7 @@ internal data class GrandCinemaRoomGeometry(
     val halfRoomWidth: Float,
     val frontZ: Float,
     val backZ: Float,
+    val boxHalfWidth: Float = CINEMA_BOX_HALF_WIDTH,
 ) {
     fun toStagePlacement(): StageScreenPlacement =
         StageScreenPlacement(

@@ -140,14 +140,32 @@ internal class GrandCinemaStagePresenter : StageScenePresenter {
         val geometry = grandCinemaRoom(seat, aspect, level)
         lastGeometry = geometry
 
-        val (floor, ceiling) =
+        val (floor, ceiling, sideWall, broadFloor, broadCeiling) =
             withContext(Dispatchers.Default) {
-                GrandCinemaTextures.surface(ceiling = false, dynamic = dynamicLighting) to
-                    GrandCinemaTextures.surface(ceiling = true, dynamic = dynamicLighting)
+                val f = GrandCinemaTextures.surface(ceiling = false, dynamic = dynamicLighting)
+                val c = GrandCinemaTextures.surface(ceiling = true, dynamic = dynamicLighting)
+                val sw = GrandCinemaTextures.sideWallSurface(dynamic = dynamicLighting)
+                val bf = if (dynamicLighting) GrandCinemaTextures.broadBounceSurface(ceiling = false) else null
+                val bc = if (dynamicLighting) GrandCinemaTextures.broadBounceSurface(ceiling = true) else null
+                arrayOf(f, c, sw, bf, bc)
             }
+        val floorBmp = floor as android.graphics.Bitmap
+        val ceilingBmp = ceiling as android.graphics.Bitmap
+        val sideWallBmp = sideWall as android.graphics.Bitmap
+        val broadFloorBmp = broadFloor as? android.graphics.Bitmap
+        val broadCeilingBmp = broadCeiling as? android.graphics.Bitmap
         val surfaces = GrandCinemaSurfaces()
         try {
-            surfaces.mount(sceneryParent, geometry, floor, ceiling, dynamicLighting)
+            surfaces.mount(
+                parent = sceneryParent,
+                geometry = geometry,
+                floor = floorBmp,
+                ceiling = ceilingBmp,
+                sideWall = sideWallBmp,
+                broadFloor = broadFloorBmp,
+                broadCeiling = broadCeilingBmp,
+                dynamic = dynamicLighting,
+            )
             surfaces.matchWidth(geometry.screenWidth)
             if (dynamicLighting) {
                 surfaces.setLight(GrandCinemaLightFilter.idle)
@@ -156,8 +174,11 @@ internal class GrandCinemaStagePresenter : StageScenePresenter {
             surfaces.close()
             throw error
         } finally {
-            floor.recycle()
-            ceiling.recycle()
+            floorBmp.recycle()
+            ceilingBmp.recycle()
+            sideWallBmp.recycle()
+            broadFloorBmp?.recycle()
+            broadCeilingBmp?.recycle()
         }
         activeSurfaces = surfaces
         return AutoCloseable {
